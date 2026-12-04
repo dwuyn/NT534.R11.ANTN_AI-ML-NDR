@@ -66,6 +66,7 @@ zeek-logs/
 *.keras
 models/saved/
 models/
+models-lab/
 artifacts/smoke/
 
 # Editor / IDE

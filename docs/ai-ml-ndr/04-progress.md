@@ -1,6 +1,6 @@
 # Tiến độ triển khai NDR + AI/ML
 
-> Cập nhật lần cuối: 2026-11-25  
+> Cập nhật lần cuối: 2026-12-05  
 > Nguồn phase/detector: [`03-implementation-plan.md`](./03-implementation-plan.md) (P0–P4, D1–D9)  
 > Quy ước trạng thái: `Chưa bắt đầu` · `Đang làm` · `Hoàn thành (synthetic)` · `Hoàn thành (lab)` · `Tạm hoãn`
 
@@ -60,6 +60,7 @@
 | 2026-11-19 | LLM provider OpenAI-compatible/ngrok | Thêm `OpenAICompatibleProvider`, CLI `--provider openai`, env `NDR_LLM_*`, test request/auth/error/guardrail; runbook Kaggle+ngrok | `uv run pytest -q tests/unit/test_llm_provider.py`; `uv run ndr llm-eval --help` |
 | 2026-11-25 | Dataset-first public training + Docker inference | 216 tests; `dataset-prep` D1 72 / D2 78 / D3 12 / D4 12 / D5 51 / D6 12 / D7 36; train 7/7 model; `ndr-ml:0.2.0` smoke D3=1, D7=6, 3 alerts; image `sha256:086af15b...`; package `dist/ndr-ml-0.2.0.tar.gz` sha256 `4170e18a...` | `uv run pytest -q`; `uv run ndr dataset-prep --root data/datasets --out data/runs`; `uv run ndr dataset-train --runs data/runs --models models`; `docker build -t ndr-ml:0.2.0 .`; `docker run --rm -v /tmp/ndr-smoke-out:/work ndr-ml:0.2.0 infer --runs /opt/ndr/smoke/runs --models /models --workdir /work` |
 | 2026-11-25 | PVE benign collection lab | PVE `100.109.237.28`; CT 200 `ndr-victim` `10.77.0.10`, CT 201 `ndr-attacker` `10.77.0.20`, CT 202 `ndr-service` `10.77.0.30`; all `/32` via host gateway `10.77.0.1`; split internal/external tcpdump on `vmbr1`; benign generator + 24h capture; 6-min smoke: D7 8 non-alert, D5 1 FP (DNS periodic) | `pct list`; `systemctl status ndr-benign`; `tcpdump -i vmbr1 -Q in` (internal), `tcpdump -i vmbr1` (external); replay via `scripts/zeek-docker`; `uv run ndr infer --runs /tmp/benign-runs --models models` |
+| 2026-12-05 | Lab attack corpus + lab models | 26h laptop benign split 6 runs; 24 attack runs (D2/D3/D5/D7); D1 lab model threshold 1.0; D5 lab threshold 0.8 (6/6 attack windows, 3/4917 benign windows); D7 public backbone + lab calibration threshold 0.95 (9/9 attack, 0/3560 benign); D2/D3 public baseline retained; `ndr-ml:lab` smoke 10 detections / 2 alerts | `build_attack_dataset.py`; `train_lab_models.py`; `score_dns`/`score_beacon`; `docker build --build-arg MODELS_DIR=models-lab -t ndr-ml:lab .`; `docker run ... infer --runs /opt/ndr/smoke/runs` |
 
 ### Ghi chú dataset-first + Docker
 

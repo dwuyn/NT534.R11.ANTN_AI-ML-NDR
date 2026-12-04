@@ -7,6 +7,7 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY ndr ./ndr
 RUN pip install --no-cache-dir .
-COPY models /models
+ARG MODELS_DIR=models
+COPY ${MODELS_DIR} /models
 COPY artifacts/smoke /opt/ndr/smoke
 ENTRYPOINT ["ndr"]
