@@ -3,6 +3,8 @@
 > Tài liệu này chuyển thiết kế trong [`02-system-design.md`](./02-system-design.md) thành kế hoạch thực hiện theo pha, backlog, tiêu chí nghiệm thu, kế hoạch test/đánh giá và kịch bản demo.  
 > Bối cảnh nghiên cứu: [`01-research-report.md`](./01-research-report.md).
 
+> **Split và metric đã đổi:** §5.4 và §10.2 được thay bởi [`09-ml-redesign.md`](./09-ml-redesign.md) §7.
+
 ---
 
 ## 1. Mục tiêu và phạm vi

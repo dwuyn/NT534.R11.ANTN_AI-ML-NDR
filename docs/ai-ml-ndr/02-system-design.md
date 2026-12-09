@@ -3,6 +3,8 @@
 > Tài liệu này mô tả thiết kế chi tiết để bổ sung lớp AI/ML vào hệ thống NDR Zeek–ELK hiện có.  
 > Cơ sở nghiên cứu: [`01-research-report.md`](./01-research-report.md). Kế hoạch thực hiện: [`03-implementation-plan.md`](./03-implementation-plan.md).
 
+> **Lớp ML đã được thiết kế lại:** §2.3–2.4 (bus/feature store), §5.4, §6, §7.2 (`base`), §10.2–10.6 được thay bởi [`09-ml-redesign.md`](./09-ml-redesign.md). Khi hai tài liệu mâu thuẫn, theo 09.
+
 ---
 
 ## 1. Mục tiêu, phạm vi, nguyên tắc

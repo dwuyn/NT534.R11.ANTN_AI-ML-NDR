@@ -42,6 +42,7 @@ Thư mục này là bộ tài liệu thiết kế cho việc bổ sung lớp AI/
 | [`02-system-design.md`](./02-system-design.md) | Thiết kế chi tiết: kiến trúc, data contract, feature, model card, risk fusion, deployment, MLOps, bảo mật | Kỹ sư triển khai |
 | [`03-implementation-plan.md`](./03-implementation-plan.md) | Kế hoạch triển khai theo pha, backlog, test, đánh giá, demo, traceability, risk register | Nhóm đồ án, người review |
 | [`04-progress.md`](./04-progress.md) | Theo dõi tiến độ P0–P4, detector D1–D9, milestone log, việc tiếp theo | Nhóm đồ án, người review |
+| [`09-ml-redesign.md`](./09-ml-redesign.md) | Thiết kế lại lớp ML v2: score theo benign-percentile, ngưỡng theo FP/ngày, heuristic-first, giao thức đánh giá, nguồn dữ liệu | Kỹ sư triển khai, người review |
 
 ## 4. Phạm vi tối thiểu (MVP) và bản đầy đủ
 

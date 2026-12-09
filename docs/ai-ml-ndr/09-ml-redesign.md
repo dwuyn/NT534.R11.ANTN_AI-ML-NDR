@@ -1,0 +1,323 @@
+# Thiết kế lại lớp ML (v2)
+
+> Cập nhật: 2026-12-10 · Trạng thái: **đề xuất, chờ review**  
+> Thay thế trong [`02-system-design.md`](./02-system-design.md): §2.3–2.4 (phần bus/feature store), §5.4, §6.1–6.12, §7.2 (công thức `base`), §10.2–10.6.  
+> Thay thế trong [`03-implementation-plan.md`](./03-implementation-plan.md): §5.4 (split), §10.2 (cách tính metric).  
+> Các phần còn lại của 02/03 (contract Zeek, MITRE, response guardrail, LLM, bảo mật) giữ nguyên.
+
+---
+
+## 1. Vì sao phải sửa
+
+Bằng chứng từ artifact hiện tại (`models-lab/`, `models/`, `data/lab/`):
+
+| # | Vấn đề | Bằng chứng | Hệ quả |
+|---|---|---|---|
+| P1 | Benign và attack khác môi trường | Benign = laptop nhà (`192.168.1.67`, IPv6); attack = pcap PVE chỉ chứa `10.77.0.20 → 10.77.0.30` | Model tách theo môi trường/IP, không theo hành vi; "6/6, 0 FP" không chứng minh gì |
+| P2 | Quá ít mẫu dương | D5 lab `positive_windows: 4`; synthetic test 1 benign + 2 attack run | LightGBM 300 cây không học được; metric 1.00 là nhiễu |
+| P3 | Isotonic suy biến | Calibrator D5 lab `X=[0,1,1]→y=[0,0,1]`; D7 `proba ≥ 1e-4 → 1.0` | Score thành 0/1; D8 `risk = 100·score` mất thứ tự ưu tiên |
+| P4 | Ngưỡng D1 dính trần clip | `train.py` clip p1–p99.9 về [0,1], quantile 0.99968 → threshold = 1.0 | Mọi điểm > p99.9 bằng nhau; không phân biệt mức bất thường |
+| P5 | FP/ngày tính sai | `windows_per_day = 86400/window × n_entities` | D1: giả định 30.8k window/ngày, thực tế ~1.1k; quantile và `test_fp_per_day` sai |
+| P6 | Ngưỡng chọn trên tập báo cáo | `lab_threshold_reason: selected from lab benign/attack score separation`, `lab_eval` trên cùng dữ liệu | Leakage; số liệu lạc quan |
+| P7 | Window tumbling, beacon 600s | `group_host_pair_windows` cắt cứng; `BEACON_MIN_EVENTS=6` | Tấn công vắt qua biên bị chia đôi; beacon chu kỳ > 100 s không bao giờ đủ 6 event |
+| P8 | Không tái lập | `train_lab_models.py`, `build_attack_dataset.py` không có trong repo | Không ai train lại được `models-lab/` |
+| P9 | Hạ tầng thiết kế quá lớn | 02 §2.4: Kafka/Redis, online store, MinIO, MLflow, FastAPI; code thực tế là batch cron | Tài liệu và hệ thống lệch nhau; tốn công không tạo giá trị cho đồ án |
+
+**Kết luận:** thuật toán không phải nút thắt. Nút thắt là **ngữ nghĩa score, cách chọn ngưỡng, dữ liệu cùng môi trường và giao thức đánh giá**.
+
+## 2. Mục tiêu và phi mục tiêu
+
+**Mục tiêu**
+
+1. Mỗi detector xuất một score có nghĩa vận hành: "benign trong môi trường này vượt mức này bao nhiêu lần/ngày".
+2. Ngưỡng chọn theo ngân sách FP/ngày trên **benign cùng môi trường**, trên tập tách biệt với tập báo cáo.
+3. Chỉ dùng supervised khi đủ dữ liệu; mặc định dùng scorer heuristic minh bạch + anomaly.
+4. Đánh giá theo run/biến thể, FP/ngày theo thời gian quan sát thật, có baseline rule/heuristic để so sánh.
+5. Toàn bộ train/eval chạy được bằng CLI trong repo từ manifest đã commit.
+
+**Phi mục tiêu (giai đoạn này)**
+
+- Streaming thật (Kafka/Redis), online feature store, MLflow, FastAPI.
+- Deep learning, GNN, KitNET.
+- Auto-block.
+- Beacon chu kỳ > 5 phút (ghi là hạn chế, xem §5.3).
+
+## 3. Kiến trúc v2
+
+```mermaid
+flowchart LR
+  Z[Zeek JSON trên sensor] -->|rsync/Filebeat file output| L[(Log dir trên ML VM)]
+  L --> B[ndr infer — cron mỗi 60 s, lookback = window lớn nhất]
+  B --> F[Sliding window + feature]
+  F --> S[Scorer: heuristic / iforest / lgbm]
+  S --> C[Benign-percentile calibrator]
+  C --> DET[DetectionEvent + rarity]
+  DET --> D8[D8 risk fusion]
+  D8 --> ES[(Elasticsearch ndr-alerts)]
+  D8 --> D9[D9 LLM triage]
+  D8 --> RESP[Response simulator]
+```
+
+| Quyết định | v1 (02) | v2 | Lý do |
+|---|---|---|---|
+| Vận chuyển | Filebeat → Redis/Kafka | Zeek JSON → thư mục trên ML VM (rsync hoặc Filebeat file output) | Đúng với `runtime.py`/`deploy/run-infer.sh` đang có; đủ cho lưu lượng lab |
+| Xử lý | Feature worker stateful + online store | Micro-batch: mỗi lần chạy đọc lại `lookback` log | Không có state để hỏng; replay = chạy lại cùng input |
+| Registry | MLflow | Thư mục model + `MANIFEST.json` + `SHA256SUMS` (đã có) + split manifest | Đủ để tái lập và audit |
+| Latency | < 15–60 s | MTTD ≤ thời gian cần đủ bằng chứng + 60 s | Cron 60 s; giới hạn thật là window, không phải bus |
+
+Kafka/MLflow vẫn là hướng production ở 02 §9.5; không triển khai trong đồ án.
+
+## 4. Ngữ nghĩa score và ngưỡng (thay 02 §6.12)
+
+### 4.1 Scorer
+
+Mỗi detector có một hàm `raw_score(snapshot) -> float` (càng lớn càng đáng ngờ). Ba loại:
+
+| Loại | Dùng khi | Raw score |
+|---|---|---|
+| `heuristic` | Mặc định | Công thức minh bạch trên feature (xem §5) |
+| `iforest` | Phát hiện lệch baseline | `-decision_function` (không clip, không min-max) |
+| `lgbm` | Chỉ khi qua gate §4.4 | log-odds của LightGBM (`raw_score=True`), không isotonic |
+
+Bỏ hoàn toàn: `IsotonicRegression`, `ensure_above_benign`, min-max clip p1–p99.9 (`normalize_anomaly`).
+
+### 4.2 Benign-percentile calibrator
+
+Lưu `B` = mảng raw score đã sắp xếp của **tập calibration benign** (cùng môi trường, khác thời gian với train và report), cùng `T_cal` = số ngày quan sát của tập đó (từ `start_ts/end_ts` của run).
+
+Với raw score `s`:
+
+```text
+k        = #{b ∈ B : b ≥ s}
+p        = (k + 1) / (|B| + 1)            # conformal p-value, không bao giờ = 0
+W_day    = |B| / T_cal                    # số window benign thực tế mỗi ngày
+efp_day  = p × W_day                      # "benign vượt mức này ~efp lần/ngày"
+score    = 1 − p                          # DetectionEvent.score, ∈ [0, 1)
+```
+
+Ngưỡng theo ngân sách `F` FP/ngày cho từng detector:
+
+```text
+alpha     = min(F / W_day, alpha_max)     # alpha_max = 0.01: luôn ít nhất top 1%
+threshold = 1 − alpha
+is_alert  = score ≥ threshold  AND  guard_rule(snapshot)
+```
+
+- `guard_rule` là điều kiện tối thiểu có nghĩa nghiệp vụ (ví dụ D3 `auth_fail_count ≥ 5`), tránh alert chỉ vì detector có quá ít window benign.
+- Độ phân giải: cần `|B| ≥ 2/alpha`. Ví dụ D1 với `W_day ≈ 1100`, `F = 5` → `alpha ≈ 0.0045` → cần ≥ 440 window benign, tức chưa tới nửa ngày. Train phải báo lỗi nếu `|B| < 2/alpha`.
+- `k = 0` (vượt mọi benign đã thấy) thêm reason `beyond_benign_range`.
+
+### 4.3 Kết hợp nhiều thành phần
+
+Detector có nhiều scorer (ví dụ D5 = heuristic + iforest) calibrate **từng thành phần** rồi gộp:
+
+```text
+p = min(1, m × min_i p_i)     # Bonferroni, m = số thành phần
+```
+
+Bỏ trọng số cố định `0.7 × supervised + 0.3 × anomaly`.
+
+### 4.4 Gate cho supervised
+
+Chỉ bật `lgbm` cho một detector khi tập train **cùng môi trường** có:
+
+- ≥ 10 attack run, ≥ 3 biến thể, ≥ 30 window dương;
+- benign chứa hard negative của kịch bản đó (§6.2).
+
+Khi bật, lgbm phải thắng `heuristic` trong leave-one-run-out trên Train + Calibration: tại cùng ngân sách FP, phát hiện thêm ≥ 1 attack run và không tăng FP/ngày. Không thắng → giữ heuristic. Quyết định này không dùng tập Report. `params` LightGBM giảm theo cỡ dữ liệu: `n_estimators ≤ 100`, `num_leaves ≤ 8`, `min_child_samples ≥ 5`.
+
+### 4.5 Contract
+
+`DetectionEvent` thêm trường tùy chọn (additive, giữ `schema_version 1.0`):
+
+```json
+"rarity": {"p_value": 0.0009, "expected_fp_per_day": 0.98, "beyond_benign_range": false}
+```
+
+`ModelMetadata` thêm: `scorer`, `calibration = {"n_benign", "days", "windows_per_day", "fp_budget_per_day", "alpha"}`; mảng `B` lưu `calibration.npy` cạnh model.
+
+## 5. Detector (thay 02 §6.2–6.8, §5.4)
+
+### 5.1 Window
+
+Chuyển từ tumbling sang **sliding**: window `W`, bước `H`. Snapshot lặp lại giữa các window chồng nhau được D8 dedup theo `(rule, entity)` trong 30 phút (đã có).
+
+| ID | Entity | W / H | Min events | Scorer mặc định | Guard rule |
+|---|---|---|---|---|---|
+| D1 | host | 5m / 1m | 1 | iforest | — (chỉ corroboration) |
+| D2 | src | 5m / 1m | 10 conn | heuristic | `unique_dst_ports ≥ 10` hoặc `unique_dst_hosts ≥ 10` |
+| D3 | (src, service) | 5m / 1m | 5 auth | heuristic | `auth_fail_count ≥ 5` |
+| D4 | file/HTTP txn | per transaction | 1 | heuristic | file thực thi/script/archive |
+| D5 | (src, dst, port) | 15m / 5m (suspicion), 1h / 5m (confirmed) | 8 conn | heuristic + iforest | `conn_count ≥ 8` |
+| D6 | src | 10m / 1m | 3 SMB/DCE | rule chuỗi + heuristic | có `ADMIN$`/`C$` write hoặc `svcctl/atsvc` |
+| D7 | (src, registered domain) | 5m / 1m | 10 query | lgbm lexical (public) + heuristic | `unique_subdomains ≥ 10` |
+
+`lookback` của `ndr infer` = W lớn nhất (1h).
+
+### 5.2 D2 scan, D3 brute — heuristic
+
+```text
+D2 raw = log1p(scan_unique_ports) + log1p(scan_unique_hosts)
+       + 2 × scan_failed_ratio + 1 × scan_syn_ratio + 1 × scan_new_host_ratio
+D3 raw = log1p(auth_fail_count) + 2 × auth_fail_ratio
+       + 1 × (auth_interval_cv < 0.3) + 2 × auth_success_after_fail
+```
+
+Trọng số là điểm khởi đầu, cố định trong code, ghi vào model card; không fit trên tập report. Giải thích = đóng góp từng số hạng (thay SHAP).
+
+### 5.3 D5 beacon — heuristic kiểu RITA + iforest
+
+Raw score heuristic trên chuỗi khoảng thời gian `Δt` và kích thước `bytes` của một host pair trong window:
+
+```text
+ts_skew   = 1 − |Bowley skew(Δt)|
+ts_madm   = 1 − min(1, MAD(Δt) / median(Δt))
+ts_conn   = min(1, conn_count / (W / median(Δt)))       # độ phủ: beacon thì đều suốt window
+ds_skew   = 1 − |Bowley skew(bytes)|
+ds_madm   = 1 − min(1, MAD(bytes) / 32)
+raw = (ts_skew + ts_madm + ts_conn) / 3 × 0.7 + (ds_skew + ds_madm) / 2 × 0.3
+```
+
+- Hai mức: window 15m → `suspicion`; window 1h → `confirmed`.
+- iforest train trên benign cùng môi trường, dùng feature hiện có (`dst_rarity`, `fft_peak_ratio`, ...), gộp p-value theo §4.3.
+- Allowlist hard negative: NTP, update, monitoring scrape (giảm risk ở D8, không xóa detection).
+- **Hạn chế:** chu kỳ > 450 s (< 8 conn/1h) không bắt; cần window 6h–24h, để giai đoạn sau.
+
+### 5.4 D7 DNS — giữ lgbm lexical
+
+Feature lexical (entropy, độ dài, tỷ lệ ký tự) chuyển giao tốt giữa môi trường, và đã có dữ liệu public đủ lớn (GraphTunnel + CIC benign). Giữ lgbm train trên public, nhưng:
+
+- bỏ isotonic; raw = log-odds;
+- calibrate §4.2 trên benign DNS **của lab**;
+- gộp với heuristic `log1p(unique_subdomains) × mean_entropy` theo §4.3;
+- đánh giá `unknownTunnel` (17 run) và `wildcard` (13 run) như tập robustness/hard-negative, không train.
+
+### 5.5 D1, D4, D6
+
+- **D1:** iforest per-host, raw = `-decision_function`, calibrate §4.2. Chỉ cộng điểm corroboration ở D8, không làm `base`.
+- **D4:** heuristic `host_rarity + user_agent_rarity + file_ext_executable/script + content_type_mismatch + first_seen_file`, intel match qua D8 bonus. Supervised hoãn tới khi có lab malware.
+- **D6:** rule chuỗi `SMB write ADMIN$/C$ → svcctl CreateService/atsvc` trong 10 phút + heuristic graph novelty. Supervised hoãn tới khi có Windows victim.
+
+## 6. Dữ liệu
+
+### 6.1 Nguyên tắc
+
+1. **Ngưỡng và mọi con số FP/ngày chỉ lấy từ benign của môi trường mục tiêu.** Không có ngoại lệ.
+2. **Attack phải chạy chồng lên benign cùng môi trường:** host bị khai thác cũng là host đang có traffic benign; không dùng pcap chỉ chứa attack.
+3. **Feature không mã hóa danh tính IP/subnet.** Novelty/rarity tính so với baseline của chính môi trường đó, từ dữ liệu *trước* thời điểm window.
+4. Public dataset chỉ dùng cho: phát triển feature, pretrain ranking (D7), hard negative, robustness test với biến thể lạ. Không dùng để báo cáo FP/ngày.
+
+### 6.2 Nguồn chính — PVE lab (target)
+
+Topology có sẵn: CT 200 `ndr-victim 10.77.0.10`, CT 201 `ndr-attacker 10.77.0.20`, CT 202 `ndr-service 10.77.0.30`. Bổ sung:
+
+| Hạng mục | Yêu cầu |
+|---|---|
+| Benign | Chạy liên tục **≥ 7 ngày** trên cả 3 CT (kể cả attacker: duyệt web, apt, DNS) để attacker không phải "host mới" |
+| Hard negative | NTP, `apt update` định kỳ, monitoring scrape 15–60 s, backup `rsync` qua SSH ban đêm, admin SSH thỉnh thoảng gõ sai mật khẩu, nmap/ping monitoring hợp lệ, DNS tới CDN |
+| Windows victim | 1 VM Windows Server eval cho D6 (SMB/DCE-RPC) |
+| Attack | Mỗi kịch bản ≥ 10 run, ≥ 3 biến thể, tham số ngẫu nhiên; implant chạy **trên CT 200** (host có benign) |
+| Nhãn | `run.json` thêm `attacker_ip`, `victim_ip`, `start_ts/end_ts`; window = 1 nếu entity khớp cặp tấn công và chồng lấn thời gian; cùng attacker IP nhưng khác đích trong lúc chạy → loại khỏi metric |
+
+Công cụ attack đề xuất:
+
+| ID | Biến thể |
+|---|---|
+| D2 | nmap `-sS` nhanh, `-T1/-T2` chậm, horizontal 1 port nhiều host, masscan rate thấp |
+| D3 | hydra/medusa/ncrack SSH & FTP, spray nhiều host, slow 1 attempt/30 s, success-after-fail |
+| D5 | Sliver/Mythic/Havoc (HTTP/HTTPS) với sleep 5–300 s, jitter 0–50 %; script beacon tự viết |
+| D6 | impacket `psexec`, `smbexec`, `wmiexec`, `atexec` |
+| D7 | iodine, dnscat2, dns2tcp; exfil chậm 1 query/10 s |
+
+Lịch: ngày 1–4 baseline/train, ngày 5 calibration, ngày 6–7 report. Attack cho report chỉ chạy trong ngày 6–7.
+
+### 6.3 Nguồn phụ — public
+
+| Detector | Dataset | Định dạng | Dùng cho | Lưu ý |
+|---|---|---|---|---|
+| D2 | [IoT-23](https://www.stratosphereips.org/datasets-iot23) | Zeek `conn.log.labeled` | Feature dev, robustness | Nhãn `PartOfAHorizontalPortScan`; môi trường IoT |
+| D2 | [UWF-ZeekData24](https://datasets.uwf.edu/data/UWF-ZeekData24/csv/) (đã có) | Zeek conn CSV | Feature dev | Chỉ conn; scan thưa → recall public 0.0 |
+| D3 | [CIC-IDS-2017](https://www.unb.ca/cic/datasets/ids-2017.html) Tuesday (đã có) | PCAP → Zeek | Robustness FTP/SSH-Patator | Nhãn gốc có lỗi; dùng nhãn sửa của [Engelen et al. 2021](https://intrusion-detection.distrinet-research.be/WTMC2021/) |
+| D4 | [Malware-Traffic-Analysis](https://malware-traffic-analysis.net/) (đã có) | PCAP | Attack mẫu, feature dev | Chứa malware thật; chỉ xử lý trong VM cô lập |
+| D5 | [IoT-23](https://www.stratosphereips.org/datasets-iot23) | Zeek `conn.log.labeled` | Robustness C2 thật | Nhãn `C&C`, `C&C-HeartBeat`; heartbeat IoT ≠ implant Windows |
+| D5 | [Stratosphere malware captures / CTU-13](https://www.stratosphereips.org/datasets) | PCAP → Zeek | Robustness C2 dài hạn | CIC Bot đã chứng minh không có beacon đều (recall 0.003) — bỏ |
+| D6 | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) | PCAP + Zeek | Robustness lateral SMB/WinRM | Không có nhãn; tự gán theo timeline emulation |
+| D7 | [GraphTunnel](https://github.com/ggyggy666/DNS-Tunnel-Datasets) (đã có) + CIC benign | PCAP → Zeek | Pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Không dùng `wildcard` làm benign train (FP tăng, xem 07) |
+
+## 7. Giao thức đánh giá (thay 03 §5.4, §10.2)
+
+### 7.1 Ba tập tách biệt
+
+| Tập | Nội dung | Dùng để |
+|---|---|---|
+| Train | Benign ngày 1–4 (+ attack train nếu supervised) | Fit iforest/lgbm, baseline rarity |
+| Calibration | Benign ngày 5 | Mảng `B`, `W_day`, threshold |
+| Report | Benign ngày 6–7 + attack chạy trong ngày 6–7 | **Chỉ** báo cáo; không chỉnh gì dựa trên tập này |
+
+Chỉnh tham số heuristic/guard rule chỉ dựa vào Train + Calibration. Mỗi lần sửa sau khi đã nhìn Report phải ghi lại và báo cáo lại trên một Report mới.
+
+Supervised (nếu qua gate): chọn hyperparameter bằng leave-one-run-out trên Train, nhóm theo run.
+
+### 7.2 Metric
+
+| Metric | Cách tính |
+|---|---|
+| Recall theo run | Run phát hiện = có ≥ 1 alert chồng lấn `[start_ts, end_ts]` trên đúng entity; báo theo biến thể |
+| FP/ngày (detector) | `#window benign is_alert` / số ngày quan sát của Report |
+| FP/ngày (alert) | `#AlertEvent benign sau D8 dedup` / số ngày quan sát — **con số chính** |
+| MTTD | `first alert ts − run start_ts` |
+| PR-AUC | Mức window, chỉ báo cáo phụ |
+| CI 95% | Wilson cho recall; Poisson cho FP/ngày |
+
+Bỏ hoàn toàn công thức `86400 / window × n_entities`.
+
+### 7.3 So sánh bắt buộc
+
+Mỗi bảng kết quả có 3 dòng: **rule-only** (Zeek/Suricata hiện có) · **heuristic v2** · **ML** (nếu có). Đó là bằng chứng ML đóng góp gì.
+
+### 7.4 Ngưỡng nghiệm thu đồ án
+
+- Mỗi kịch bản trong phạm vi lab: recall theo run ≥ 0.8 với ≥ 10 run report.
+- FP/ngày (alert) ≤ 5 tổng cộng trên Report benign.
+- D5 và D7 có cải thiện so với rule-only (recall hoặc FP).
+
+## 8. D8 risk (thay 02 §7.2 phần `base`)
+
+```text
+base = clamp(70 − 15 × log10(max(efp_day, 0.01)), 0, 100)
+       # efp 10/ngày → 55 · 1/ngày → 70 · 0.1/ngày → 85 · ≤ 0.01/ngày → 100
+risk = base(seed detection mạnh nhất)
+     + 10 nếu D1 cùng host vượt ngưỡng trong 30 phút   # D1 không còn làm base
+     + 10 intel · +10 asset critical · +10 detector agree · +5 kill chain
+     − 10 allowlist · −10 historical FP > 0.5
+```
+
+Mức critical/high/medium/low giữ nguyên. Risk giờ mang nghĩa "hiếm cỡ nào so với benign của chính mạng này".
+
+## 9. Tái lập
+
+- `ndr lab-train --runs data/lab/runs --splits configs/lab-splits.json --out models-lab`: một lệnh train + calibrate cả 7 detector.
+- `ndr lab-eval --splits configs/lab-splits.json` chỉ chạy trên tập Report.
+- `configs/lab-splits.json` (commit vào git): danh sách run theo Train/Calibration/Report, sha256 từng `conn/dns/...jsonl`.
+- `MANIFEST.json` ghi commit, sha256 split file, `scorer`, `calibration` của từng detector.
+- Xóa model card cũ "Synthetic data only"; sinh card từ metadata thật.
+
+## 10. Thay đổi code dự kiến
+
+| Vùng | Thay đổi |
+|---|---|
+| `ndr/features/calibration.py` | Thay `ensure_above_benign` bằng `BenignCalibrator` (§4.2–4.3) |
+| `ndr/features/windows.py` | Sliding window `(W, H)`; D5 hai mức 15m/1h |
+| `ndr/*/train.py` | Bỏ isotonic, min-max clip, `windows_per_day` theo entity; scorer theo §5; gate §4.4 |
+| `ndr/*/score.py` | Đọc `calibration.npy`, xuất `rarity` |
+| `ndr/contracts.py` | `DetectionEvent.rarity`, `ModelMetadata.scorer/calibration` |
+| `ndr/risk/engine.py` | `base` theo `efp_day`; D1 thành bonus |
+| `ndr/lab.py`, `ndr/cli.py` | `lab-train`, `lab-eval --splits`, metric §7.2 |
+| `tests/` | Test calibrator (p-value, độ phân giải, `alpha_max`), sliding window, D8 base; bỏ các assert recall 1.00/FP 0 trên synthetic |
+| Synthetic | Giữ làm test pipeline/hợp đồng, không báo cáo như kết quả |
+
+## 11. Câu hỏi còn mở
+
+1. Có tạo được Windows VM trên PVE cho D6 không? Nếu không, D6 giữ synthetic và ghi rõ là không đánh giá.
+2. Ngân sách FP/ngày từng detector (đề xuất: D2 1, D3 1, D5 1, D7 1, D4 0.5, D6 0.5; tổng ≤ 5).
+3. Có chấp nhận hạn chế beacon chu kỳ > 450 s ở giai đoạn này không.
