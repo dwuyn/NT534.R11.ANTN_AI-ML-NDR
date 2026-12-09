@@ -12,15 +12,17 @@ from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
 from ndr.features.windows import (
     DNS_MIN_EVENTS,
+    DNS_WINDOW_HOP_SECONDS,
     DNS_WINDOW_SECONDS,
     group_dns_windows,
+    window_type,
 )
 from ndr.zeek import DnsRecord
 
 if TYPE_CHECKING:
     from ndr.features.dns_baseline import DnsBaselineProfile
 
-DNS_FEATURE_SET_VERSION = "v0.3.0"
+DNS_FEATURE_SET_VERSION = "v0.4.0"
 
 DNS_FEATURE_NAMES: tuple[str, ...] = (
     "query_count",
@@ -137,6 +139,7 @@ def compute_dns_features(
     records: Sequence[DnsRecord],
     baseline: DnsBaselineProfile,
     start_ts: float,
+    window_sec: int = DNS_WINDOW_SECONDS,
 ) -> dict[str, float]:
     if not records:
         raise ValueError("cannot compute dns features for an empty window")
@@ -156,7 +159,7 @@ def compute_dns_features(
 
     query_len_mean = float(fmean(query_lengths))
     entropy_mean = float(fmean(item["entropy"] for item in lexical))
-    query_rate = count / DNS_WINDOW_SECONDS
+    query_rate = count / window_sec
     unique_subdomain_ratio = unique_subdomains / count
     parent = parent_domain(records[0].query)
 
@@ -221,21 +224,27 @@ def build_dns_snapshots(
     records: Iterable[DnsRecord],
     baseline: DnsBaselineProfile,
     min_events: int = DNS_MIN_EVENTS,
+    window_sec: int = DNS_WINDOW_SECONDS,
+    hop_sec: int = DNS_WINDOW_HOP_SECONDS,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
-    for key, window_records in group_dns_windows(records):
+    for key, window_records in group_dns_windows(
+        records, window_sec=window_sec, hop_sec=hop_sec
+    ):
         if len(window_records) < min_events:
             continue
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
-                    f"fs-dns-{int(key.start_ts)}-{key.src_ip}-{key.parent_domain}"
+                    f"fs-dns-{int(key.start_ts)}-{window_sec}-"
+                    f"{key.src_ip}-{key.parent_domain}"
                 ),
                 feature_set_version=DNS_FEATURE_SET_VERSION,
                 window=Window(
                     start=_utc(key.start_ts),
-                    end=_utc(key.start_ts + DNS_WINDOW_SECONDS),
-                    size_sec=DNS_WINDOW_SECONDS,
+                    end=_utc(key.start_ts + window_sec),
+                    size_sec=window_sec,
+                    type=window_type(window_sec, hop_sec),
                 ),
                 entity=Entity(
                     type="host_domain",
@@ -243,7 +252,7 @@ def build_dns_snapshots(
                     domain=key.parent_domain,
                 ),
                 features=compute_dns_features(
-                    window_records, baseline, key.start_ts
+                    window_records, baseline, key.start_ts, window_sec
                 ),
                 context={
                     "query_count": len(window_records),

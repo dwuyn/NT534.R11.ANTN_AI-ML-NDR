@@ -45,7 +45,9 @@ def _baseline() -> BaselineProfile:
 
 
 def test_golden_beacon_window_features() -> None:
-    features = compute_beacon_features(_records(), _baseline(), 0.0)
+    features = compute_beacon_features(
+        _records(), _baseline(), 0.0, window_sec=600
+    )
     assert features["conn_count"] == pytest.approx(20)
     assert features["conn_rate"] == pytest.approx(20 / 600)
     assert features["interval_mean"] == pytest.approx(30)
@@ -70,6 +72,11 @@ def test_golden_beacon_window_features() -> None:
     assert 0.3 < features["periodicity_score"] <= 1.0
 
 
+def test_beacon_features_default_to_nine_minute_windows() -> None:
+    features = compute_beacon_features(_records(), _baseline(), 0.0)
+    assert features["conn_rate"] == pytest.approx(20 / 900)
+
+
 def test_autocorr_lag1_edges() -> None:
     assert autocorr_lag1([1, 2, 1, 2]) == pytest.approx(-0.75)
     assert autocorr_lag1([5, 5, 5]) == 0.0
@@ -80,11 +87,13 @@ def test_build_beacon_snapshots_entity_and_min_events() -> None:
     baseline = _baseline()
     assert build_beacon_snapshots(_records()[:5], baseline) == []
     snapshots = build_beacon_snapshots(_records(), baseline)
-    assert len(snapshots) == 1
+    assert len(snapshots) == 4
+    assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
     entity = snapshots[0].entity
     assert entity.type == "host_pair"
     assert entity.src_ip == "10.0.0.1"
     assert entity.dst_ip == "10.0.0.2"
     assert entity.dst_port == 443
     assert entity.proto == "tcp"
-    assert snapshots[0].window.size_sec == 600
+    assert snapshots[0].feature_set_version == "v0.3.0"
+    assert snapshots[0].window.size_sec == 900

@@ -104,15 +104,18 @@ def test_ftp_window_features() -> None:
 
 
 def test_build_brute_snapshots_drops_small_windows() -> None:
-    assert build_brute_snapshots(_ssh_records(9), _baseline()) == []
+    assert build_brute_snapshots(_ssh_records(4), _baseline()) == []
     snapshots = build_brute_snapshots(_ssh_records(10), _baseline())
-    assert len(snapshots) == 1
+    assert len(snapshots) == 5
+    assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
+    assert len({snapshot.snapshot_id for snapshot in snapshots}) == 5
     snapshot = snapshots[0]
+    assert snapshot.feature_set_version == "v0.6.0"
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"
     assert snapshot.context["service"] == "ssh"
-    assert snapshot.context["auth_events"] == 10
-    assert snapshot.snapshot_id == "fs-brute-0-10.0.0.1-ssh"
+    assert {item.context["auth_events"] for item in snapshots} == {6, 10}
+    assert snapshot.snapshot_id == "fs-brute--240-300-10.0.0.1-ssh"
 
 
 def test_load_auth_records_joins_conn_bytes(tmp_path: Path) -> None:

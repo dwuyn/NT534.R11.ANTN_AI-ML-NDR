@@ -14,11 +14,13 @@ import numpy as np
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
+from ndr.features.windows import record_window_starts, window_type
 from ndr.zeek import iter_conn_jsonl, iter_ftp_jsonl, iter_ssh_jsonl
 
 BRUTE_WINDOW_SECONDS = 300
-BRUTE_MIN_EVENTS = 10
-BRUTE_FEATURE_SET_VERSION = "v0.5.0"
+BRUTE_WINDOW_HOP_SECONDS = 60
+BRUTE_MIN_EVENTS = 5
+BRUTE_FEATURE_SET_VERSION = "v0.6.0"
 
 BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "auth_fail_count",
@@ -118,17 +120,19 @@ class AuthKey:
 
 
 def group_auth_windows(
-    records: Iterable[AuthRecord], window_sec: int = BRUTE_WINDOW_SECONDS
+    records: Iterable[AuthRecord],
+    window_sec: int = BRUTE_WINDOW_SECONDS,
+    hop_sec: int | None = None,
 ) -> Iterator[tuple[AuthKey, list[AuthRecord]]]:
     buckets: dict[AuthKey, list[AuthRecord]] = {}
     for record in records:
-        start = math.floor(record.ts / window_sec) * window_sec
-        key = AuthKey(
-            src_ip=record.src_ip,
-            service=record.service,
-            start_ts=float(start),
-        )
-        buckets.setdefault(key, []).append(record)
+        for start in record_window_starts(record.ts, window_sec, hop_sec):
+            key = AuthKey(
+                src_ip=record.src_ip,
+                service=record.service,
+                start_ts=start,
+            )
+            buckets.setdefault(key, []).append(record)
 
     for key in sorted(
         buckets, key=lambda item: (item.start_ts, item.src_ip, item.service)
@@ -193,20 +197,27 @@ def build_brute_snapshots(
     records: Iterable[AuthRecord],
     baseline: "BruteBaselineProfile",
     min_events: int = BRUTE_MIN_EVENTS,
+    window_sec: int = BRUTE_WINDOW_SECONDS,
+    hop_sec: int = BRUTE_WINDOW_HOP_SECONDS,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
-    for key, window_records in group_auth_windows(records):
+    for key, window_records in group_auth_windows(
+        records, window_sec=window_sec, hop_sec=hop_sec
+    ):
         if len(window_records) < min_events:
             continue
         start = key.start_ts
         snapshots.append(
             FeatureSnapshot(
-                snapshot_id=f"fs-brute-{int(start)}-{key.src_ip}-{key.service}",
+                snapshot_id=(
+                    f"fs-brute-{int(start)}-{window_sec}-{key.src_ip}-{key.service}"
+                ),
                 feature_set_version=BRUTE_FEATURE_SET_VERSION,
                 window=Window(
                     start=_utc(start),
-                    end=_utc(start + BRUTE_WINDOW_SECONDS),
-                    size_sec=BRUTE_WINDOW_SECONDS,
+                    end=_utc(start + window_sec),
+                    size_sec=window_sec,
+                    type=window_type(window_sec, hop_sec),
                 ),
                 entity=Entity(src_ip=key.src_ip),
                 features=compute_brute_features(window_records, baseline),

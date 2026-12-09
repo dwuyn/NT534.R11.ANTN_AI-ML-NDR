@@ -4,12 +4,40 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, Literal
 
 from ndr.zeek import ConnRecord, DnsRecord
 
 WINDOW_SECONDS = 300
-MIN_EVENTS = 20
+WINDOW_HOP_SECONDS = 60
+MIN_EVENTS = 1
+
+
+def window_starts(ts: float, window_sec: int, hop_sec: int) -> list[float]:
+    """Every start ``s = k * hop_sec`` whose window contains ``ts``.
+
+    A window starting at ``s`` covers ``[s, s + window_sec)``, so overlapping
+    windows are included and the result is sorted ascending.
+    """
+    first_k = math.floor((ts - window_sec) / hop_sec) + 1
+    last_k = math.floor(ts / hop_sec)
+    return [float(k * hop_sec) for k in range(first_k, last_k + 1)]
+
+
+def window_type(
+    window_sec: int, hop_sec: int | None
+) -> Literal["tumbling", "sliding"]:
+    if hop_sec is not None and 0 < hop_sec < window_sec:
+        return "sliding"
+    return "tumbling"
+
+
+def record_window_starts(
+    ts: float, window_sec: int, hop_sec: int | None
+) -> tuple[float, ...]:
+    if hop_sec is None or hop_sec >= window_sec:
+        return (float(math.floor(ts / window_sec) * window_sec),)
+    return tuple(window_starts(ts, window_sec, hop_sec))
 
 
 @dataclass(frozen=True)
@@ -19,20 +47,23 @@ class WindowKey:
 
 
 def group_windows(
-    records: Iterable[ConnRecord], window_sec: int = WINDOW_SECONDS
+    records: Iterable[ConnRecord],
+    window_sec: int = WINDOW_SECONDS,
+    hop_sec: int | None = None,
 ) -> Iterator[tuple[WindowKey, list[ConnRecord]]]:
     buckets: dict[WindowKey, list[ConnRecord]] = {}
     for record in records:
-        start = math.floor(record.ts / window_sec) * window_sec
-        key = WindowKey(src_ip=record.orig_h, start_ts=float(start))
-        buckets.setdefault(key, []).append(record)
+        for start in record_window_starts(record.ts, window_sec, hop_sec):
+            key = WindowKey(src_ip=record.orig_h, start_ts=start)
+            buckets.setdefault(key, []).append(record)
 
     for key in sorted(buckets, key=lambda item: (item.start_ts, item.src_ip)):
         yield key, sorted(buckets[key], key=lambda record: (record.ts, record.uid))
 
 
-BEACON_WINDOW_SECONDS = 600
-BEACON_MIN_EVENTS = 6
+BEACON_WINDOW_SECONDS = 900
+BEACON_WINDOW_HOP_SECONDS = 300
+BEACON_MIN_EVENTS = 8
 
 
 @dataclass(frozen=True)
@@ -45,19 +76,21 @@ class HostPairKey:
 
 
 def group_host_pair_windows(
-    records: Iterable[ConnRecord], window_sec: int = BEACON_WINDOW_SECONDS
+    records: Iterable[ConnRecord],
+    window_sec: int = BEACON_WINDOW_SECONDS,
+    hop_sec: int | None = None,
 ) -> Iterator[tuple[HostPairKey, list[ConnRecord]]]:
     buckets: dict[HostPairKey, list[ConnRecord]] = {}
     for record in records:
-        start = math.floor(record.ts / window_sec) * window_sec
-        key = HostPairKey(
-            src_ip=record.orig_h,
-            dst_ip=record.resp_h,
-            dst_port=record.resp_p,
-            proto=record.proto,
-            start_ts=float(start),
-        )
-        buckets.setdefault(key, []).append(record)
+        for start in record_window_starts(record.ts, window_sec, hop_sec):
+            key = HostPairKey(
+                src_ip=record.orig_h,
+                dst_ip=record.resp_h,
+                dst_port=record.resp_p,
+                proto=record.proto,
+                start_ts=start,
+            )
+            buckets.setdefault(key, []).append(record)
 
     for key in sorted(
         buckets,
@@ -75,6 +108,7 @@ def group_host_pair_windows(
 
 
 DNS_WINDOW_SECONDS = 300
+DNS_WINDOW_HOP_SECONDS = 60
 DNS_MIN_EVENTS = 10
 
 
@@ -86,19 +120,22 @@ class DnsKey:
 
 
 def group_dns_windows(
-    records: Iterable[DnsRecord], window_sec: int = DNS_WINDOW_SECONDS
+    records: Iterable[DnsRecord],
+    window_sec: int = DNS_WINDOW_SECONDS,
+    hop_sec: int | None = None,
 ) -> Iterator[tuple[DnsKey, list[DnsRecord]]]:
     from ndr.features.dns import parent_domain
 
     buckets: dict[DnsKey, list[DnsRecord]] = {}
     for record in records:
-        start = math.floor(record.ts / window_sec) * window_sec
-        key = DnsKey(
-            src_ip=record.orig_h,
-            parent_domain=parent_domain(record.query),
-            start_ts=float(start),
-        )
-        buckets.setdefault(key, []).append(record)
+        parent = parent_domain(record.query)
+        for start in record_window_starts(record.ts, window_sec, hop_sec):
+            key = DnsKey(
+                src_ip=record.orig_h,
+                parent_domain=parent,
+                start_ts=start,
+            )
+            buckets.setdefault(key, []).append(record)
 
     for key in sorted(
         buckets, key=lambda item: (item.start_ts, item.src_ip, item.parent_domain)

@@ -72,10 +72,12 @@ def test_build_scan_snapshots_entity_and_min_events() -> None:
     assert build_scan_snapshots(_records()[:5], baseline) == []
 
     snapshots = build_scan_snapshots(_records(), baseline)
-    assert len(snapshots) == 1
+    assert len(snapshots) == 4
+    assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
+    assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
-    assert snapshot.snapshot_id == "fs-scan-900-10.0.0.1"
-    assert snapshot.feature_set_version == "v0.4.0"
+    assert snapshot.snapshot_id == "fs-scan-720-300-10.0.0.1"
+    assert snapshot.feature_set_version == "v0.5.0"
     assert snapshot.window.size_sec == 300
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"

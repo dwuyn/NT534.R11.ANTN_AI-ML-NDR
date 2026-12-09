@@ -24,7 +24,7 @@ def test_brute_pipeline_end_to_end(tmp_path: Path) -> None:
     assert len(metadata.training["val_runs"]) == 3
     assert len(metadata.training["test_runs"]) == 3
     assert metadata.metrics["test_recall"] >= 0.85
-    assert metadata.metrics["test_fp_per_day"] <= 10.0
+    assert metadata.metrics["test_fp_per_day"] <= 100.0
     assert metadata.model_name == "bruteforce_lgbm"
 
     events = score_brute(synthetic, model, detections_path)

@@ -14,12 +14,14 @@ from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.baseline import BaselineProfile
 from ndr.features.windows import (
     BEACON_MIN_EVENTS,
+    BEACON_WINDOW_HOP_SECONDS,
     BEACON_WINDOW_SECONDS,
     group_host_pair_windows,
+    window_type,
 )
 from ndr.zeek import ConnRecord
 
-BEACON_FEATURE_SET_VERSION = "v0.2.0"
+BEACON_FEATURE_SET_VERSION = "v0.3.0"
 BEACON_BIN_SECONDS = 5
 
 BEACON_FEATURE_NAMES: tuple[str, ...] = (
@@ -63,9 +65,11 @@ def autocorr_lag1(values: Sequence[float]) -> float:
 
 
 def fft_features(
-    timestamps: Sequence[float], start_ts: float
+    timestamps: Sequence[float],
+    start_ts: float,
+    window_sec: int = BEACON_WINDOW_SECONDS,
 ) -> tuple[float, float]:
-    n_bins = BEACON_WINDOW_SECONDS // BEACON_BIN_SECONDS
+    n_bins = window_sec // BEACON_BIN_SECONDS
     counts = np.zeros(n_bins, dtype=float)
     for timestamp in timestamps:
         index = int((timestamp - start_ts) // BEACON_BIN_SECONDS)
@@ -93,6 +97,7 @@ def compute_beacon_features(
     records: Sequence[ConnRecord],
     baseline: BaselineProfile,
     start_ts: float,
+    window_sec: int = BEACON_WINDOW_SECONDS,
 ) -> dict[str, float]:
     if not records:
         raise ValueError("cannot compute beacon features for an empty window")
@@ -117,7 +122,7 @@ def compute_beacon_features(
     interval_cv = interval_std / interval_mean if interval_mean > 0.0 else 0.0
 
     autocorr = autocorr_lag1(intervals)
-    fft_peak, fft_entropy = fft_features(timestamps, start_ts)
+    fft_peak, fft_entropy = fft_features(timestamps, start_ts, window_sec)
 
     size_counts = Counter(
         (record.orig_bytes, record.resp_bytes) for record in records
@@ -163,7 +168,7 @@ def compute_beacon_features(
 
     return {
         "conn_count": count,
-        "conn_rate": count / BEACON_WINDOW_SECONDS,
+        "conn_rate": count / window_sec,
         "interval_mean": interval_mean,
         "interval_std": interval_std,
         "interval_cv": interval_cv,
@@ -195,22 +200,27 @@ def build_beacon_snapshots(
     records: Iterable[ConnRecord],
     baseline: BaselineProfile,
     min_events: int = BEACON_MIN_EVENTS,
+    window_sec: int = BEACON_WINDOW_SECONDS,
+    hop_sec: int = BEACON_WINDOW_HOP_SECONDS,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
-    for key, window_records in group_host_pair_windows(records):
+    for key, window_records in group_host_pair_windows(
+        records, window_sec=window_sec, hop_sec=hop_sec
+    ):
         if len(window_records) < min_events:
             continue
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
-                    f"fs-beacon-{int(key.start_ts)}-{key.src_ip}-"
+                    f"fs-beacon-{int(key.start_ts)}-{window_sec}-{key.src_ip}-"
                     f"{key.dst_ip}-{key.dst_port}"
                 ),
                 feature_set_version=BEACON_FEATURE_SET_VERSION,
                 window=Window(
                     start=_utc(key.start_ts),
-                    end=_utc(key.start_ts + BEACON_WINDOW_SECONDS),
-                    size_sec=BEACON_WINDOW_SECONDS,
+                    end=_utc(key.start_ts + window_sec),
+                    size_sec=window_sec,
+                    type=window_type(window_sec, hop_sec),
                 ),
                 entity=Entity(
                     type="host_pair",
@@ -220,7 +230,7 @@ def build_beacon_snapshots(
                     proto=key.proto,
                 ),
                 features=compute_beacon_features(
-                    window_records, baseline, key.start_ts
+                    window_records, baseline, key.start_ts, window_sec
                 ),
                 context={
                     "conn_count": len(window_records),

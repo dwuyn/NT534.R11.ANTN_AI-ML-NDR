@@ -106,13 +106,16 @@ def test_missing_durations_are_zero() -> None:
     assert features["duration_std"] == 0.0
 
 
-def test_build_snapshots_requires_min_events() -> None:
+def test_build_snapshots_min_events_and_sliding_windows() -> None:
     baseline = _baseline()
-    assert build_snapshots(_records()[:19], baseline) == []
+    assert build_snapshots(_records()[:19], baseline, min_events=20) == []
     snapshots = build_snapshots(_records(), baseline)
-    assert len(snapshots) == 1
-    snapshot = snapshots[0]
-    assert isinstance(snapshot, FeatureSnapshot)
-    assert snapshot.entity.src_ip == "10.0.0.1"
-    assert snapshot.window.size_sec == 300
-    assert snapshot.context["conn_count"] == 20
+    assert len(snapshots) == 5
+    assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
+    assert len({snapshot.snapshot_id for snapshot in snapshots}) == 5
+    for snapshot in snapshots:
+        assert isinstance(snapshot, FeatureSnapshot)
+        assert snapshot.feature_set_version == "v0.2.0"
+        assert snapshot.entity.src_ip == "10.0.0.1"
+        assert snapshot.window.size_sec == 300
+        assert snapshot.context["conn_count"] == 20

@@ -85,10 +85,13 @@ def test_query_normalization_helpers() -> None:
 def test_build_dns_snapshots_drops_small_windows() -> None:
     assert build_dns_snapshots(_records(9), _baseline()) == []
     snapshots = build_dns_snapshots(_records(10), _baseline())
-    assert len(snapshots) == 1
+    assert len(snapshots) == 4
+    assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
+    assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
+    assert snapshot.feature_set_version == "v0.4.0"
     assert snapshot.entity.type == "host_domain"
     assert snapshot.entity.domain == "example.com"
     assert snapshot.entity.src_ip == "10.0.0.1"
     assert snapshot.context["query_count"] == 10
-    assert snapshot.snapshot_id == "fs-dns-0-10.0.0.1-example.com"
+    assert snapshot.snapshot_id == "fs-dns--180-300-10.0.0.1-example.com"
