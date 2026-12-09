@@ -1,14 +1,13 @@
-"""Score brute-force auth windows with the D3 LightGBM model."""
+"""Score brute-force auth windows with the D3 heuristic scorer."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import joblib
 import numpy as np
 
 from ndr.anomaly.train import discover_runs
-from ndr.beacon.model import shap_matrix, top_features
+from ndr.beacon.model import top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
 from ndr.features.brute import (
     BRUTE_FEATURE_NAMES,
@@ -17,6 +16,13 @@ from ndr.features.brute import (
     build_brute_snapshots,
     load_auth_records,
     load_brute_profile,
+)
+from ndr.features.calibration import BenignCalibrator, score_rows
+from ndr.features.heuristics import (
+    brute_contributions,
+    brute_guard,
+    contribution_vector,
+    raw_score,
 )
 
 
@@ -34,9 +40,8 @@ def score_brute(
     if list(metadata.features) != list(BRUTE_FEATURE_NAMES):
         raise ValueError("model feature order does not match BRUTE_FEATURE_NAMES")
 
-    baseline = load_brute_profile(model_dir / "brute_baseline.json")
-    lgbm = joblib.load(model_dir / "lgbm.joblib")
-    calibrator = joblib.load(model_dir / "calibrator.joblib")
+    baseline = load_brute_profile(model_dir / "baseline.json")
+    calibrator = BenignCalibrator.load(model_dir / "calibration.npz")
     min_events = int(metadata.training.get("min_events", BRUTE_MIN_EVENTS))
 
     events: list[DetectionEvent] = []
@@ -48,19 +53,21 @@ def score_brute(
         )
         if not snapshots:
             continue
-        matrix = np.asarray(
-            [
-                [snapshot.features[name] for name in BRUTE_FEATURE_NAMES]
-                for snapshot in snapshots
-            ],
-            dtype=float,
+        contributions = [
+            brute_contributions(snapshot.features) for snapshot in snapshots
+        ]
+        raw = np.asarray(
+            [raw_score(row) for row in contributions], dtype=float
         )
-        scores = np.clip(
-            calibrator.predict(lgbm.predict_proba(matrix)[:, 1]), 0.0, 1.0
+        ids = [snapshot.snapshot_id for snapshot in snapshots]
+        rows = score_rows(
+            calibrator,
+            calibrator.p_values(raw, ids),
+            metadata.threshold,
+            [brute_guard(snapshot.features) for snapshot in snapshots],
         )
-        contributions = shap_matrix(lgbm, matrix)
 
-        for snapshot, score, row in zip(snapshots, scores, contributions):
+        for snapshot, contribution, row in zip(snapshots, contributions, rows):
             events.append(
                 DetectionEvent(
                     timestamp=snapshot.window.end,
@@ -70,20 +77,24 @@ def score_brute(
                         version=metadata.version,
                     ),
                     model=ModelInfo(
-                        name="bruteforce_lgbm",
+                        name=metadata.model_name,
                         version=metadata.version,
-                        type="classification",
+                        type="scorecard",
                     ),
-                    score=float(score),
+                    score=row.score,
                     threshold=metadata.threshold,
-                    is_alert=bool(score >= metadata.threshold),
+                    is_alert=row.is_alert,
                     top_features=top_features(
-                        snapshot, baseline, row, BRUTE_FEATURE_NAMES
+                        snapshot,
+                        baseline,
+                        contribution_vector(contribution, BRUTE_FEATURE_NAMES),
+                        BRUTE_FEATURE_NAMES,
                     ),
                     entity=snapshot.entity,
                     window=snapshot.window,
                     uids=list(snapshot.context.get("uids", [])),
                     snapshot_id=snapshot.snapshot_id,
+                    rarity=row.rarity,
                 )
             )
 

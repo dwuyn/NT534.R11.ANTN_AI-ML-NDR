@@ -47,6 +47,14 @@ from ndr.synth.scan import generate_scan_corpus
 TARGET_FP_PER_DAY = 10.0
 D1_FP_PER_DAY = 5.0
 
+# The synthetic demo corpora are short: D2's calibration quarter spans 1 h
+# and needs F >= 48 (and >= 200 benign windows), so the demo uses F = 50.
+# D3 needs 18 benign runs to put >= 200 auth windows in its calibration
+# quarter (the http-only benign scenario has no auth events). Production
+# training keeps F = 1 on corpora spanning >= 2 days.
+SYNTH_FP_BUDGET_PER_DAY = 50.0
+BRUTE_BENIGN_RUNS = 18
+
 
 def _metadata(out_dir: Path) -> ModelMetadata:
     return ModelMetadata.model_validate_json(
@@ -107,7 +115,11 @@ def run_prelab(
     d2_model = workdir / "d2" / "model"
     d2_det = detection_dir / "scan.jsonl"
     generate_scan_corpus(out_dir=d2_synth, seed=seed)
-    train_scan(input_dir=d2_synth, out_dir=d2_model, seed=seed)
+    train_scan(
+        ordered_split(d2_synth),
+        d2_model,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+    )
     d2_events = score_scan(input_dir=d2_synth, model_dir=d2_model, out_path=d2_det)
     d2_report = build_report(
         detections_path=d2_det,
@@ -121,8 +133,14 @@ def run_prelab(
     d3_synth = workdir / "d3" / "synthetic"
     d3_model = workdir / "d3" / "model"
     d3_det = detection_dir / "brute.jsonl"
-    generate_brute_corpus(out_dir=d3_synth, seed=seed)
-    train_brute(input_dir=d3_synth, out_dir=d3_model, seed=seed)
+    generate_brute_corpus(
+        out_dir=d3_synth, seed=seed, benign_runs=BRUTE_BENIGN_RUNS
+    )
+    train_brute(
+        ordered_split(d3_synth),
+        d3_model,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+    )
     d3_events = score_brute(input_dir=d3_synth, model_dir=d3_model, out_path=d3_det)
     d3_report = build_report(
         detections_path=d3_det,

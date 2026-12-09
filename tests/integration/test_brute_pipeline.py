@@ -1,57 +1,75 @@
+from __future__ import annotations
+
 from pathlib import Path
 
-import pytest
-
-from ndr.anomaly.report import build_report
+from ndr.anomaly.train import discover_runs
 from ndr.brute.score import score_brute
 from ndr.brute.train import train_brute
-from ndr.contracts import DetectionEvent
-from ndr.features.brute import BRUTE_FEATURE_NAMES
+from ndr.contracts import ModelMetadata
+from ndr.features.brute import (
+    build_brute_snapshots,
+    load_auth_records,
+    load_brute_profile,
+)
+from ndr.features.heuristics import brute_guard
+from ndr.splits import ordered_split
 from ndr.synth.brute import generate_brute_corpus
 
+# 18 benign runs put 5 auth-rich runs (>= 200 benign windows) in the
+# calibration quarter; the benign scenarios without auth events contribute
+# no windows. The 2.5 h calibration quarter needs F >= 19.2, so this
+# synthetic corpus trains with F = 50 while production keeps F = 1 on
+# corpora spanning >= 2 days.
+BENIGN_RUNS = 18
+FP_BUDGET_PER_DAY = 50.0
 
-def test_brute_pipeline_end_to_end(tmp_path: Path) -> None:
-    synthetic = tmp_path / "synth"
-    model = tmp_path / "model"
-    detections_path = tmp_path / "detections.jsonl"
-    report_path = tmp_path / "report.md"
 
-    generate_brute_corpus(synthetic, seed=7)
-    metadata = train_brute(synthetic, model, seed=7)
+def snapshot_features(
+    corpus: Path, model_dir: Path
+) -> dict[str, dict[str, float]]:
+    """Rebuild brute-force snapshots with the model baseline, keyed by id."""
 
-    assert metadata.features == list(BRUTE_FEATURE_NAMES)
-    assert len(metadata.training["train_runs"]) == 6
-    assert len(metadata.training["val_runs"]) == 3
-    assert len(metadata.training["test_runs"]) == 3
-    assert metadata.metrics["test_recall"] >= 0.85
-    assert metadata.metrics["test_fp_per_day"] <= 100.0
-    assert metadata.model_name == "bruteforce_lgbm"
+    baseline = load_brute_profile(model_dir / "baseline.json")
+    metadata = ModelMetadata.model_validate_json(
+        (model_dir / "metadata.json").read_text(encoding="utf-8")
+    )
+    min_events = int(metadata.training["min_events"])
 
-    events = score_brute(synthetic, model, detections_path)
-    assert events
-    for line in detections_path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            DetectionEvent.model_validate_json(line)
+    features: dict[str, dict[str, float]] = {}
+    for _, ssh_path in discover_runs(corpus, "ssh.jsonl"):
+        snapshots = build_brute_snapshots(
+            load_auth_records(ssh_path.parent),
+            baseline,
+            min_events=min_events,
+        )
+        for snapshot in snapshots:
+            features[snapshot.snapshot_id] = snapshot.features
+    return features
 
-    assert all(event.rule.id == "NDR-ML-BRUTE-001" for event in events)
-    assert any(
-        feature.shap is not None
-        for event in events
-        for feature in event.top_features
+
+def test_brute_heuristic_pipeline(tmp_path: Path) -> None:
+    corpus = tmp_path / "s"
+    model = tmp_path / "m"
+    generate_brute_corpus(
+        corpus, seed=7, benign_runs=BENIGN_RUNS, attack_runs=6
     )
 
-    summary = build_report(
-        detections_path,
-        synthetic,
-        report_path,
-        title="D3 brute-force report (synthetic)",
-        target_fp_per_day=10.0,
-        run_filename="ssh.jsonl",
+    meta = train_brute(
+        ordered_split(corpus),
+        model,
+        fp_budget_per_day=FP_BUDGET_PER_DAY,
     )
-    assert summary["runs"]["brute-11-attack_mixed_ssh_ftp-mixed"]["detected"]
-    assert summary["attack_recall"] == pytest.approx(1.0)
 
-    report_text = report_path.read_text(encoding="utf-8")
-    assert "D3 brute-force report" in report_text
-    assert "attack_ssh_hydra" in report_text
-    assert "FP/day" in report_text
+    assert meta.scorer == "heuristic"
+    assert not (model / "lgbm.joblib").exists()
+    assert not (model / "calibrator.joblib").exists()
+    for artifact in ("baseline.json", "calibration.npz", "metadata.json"):
+        assert (model / artifact).is_file()
+    assert meta.calibration["fp_budget_per_day"] == FP_BUDGET_PER_DAY
+
+    events = score_brute(corpus, model, tmp_path / "d3.jsonl")
+    alerts = [event for event in events if event.is_alert]
+    features_of = snapshot_features(corpus, model)
+    assert alerts
+    assert all(brute_guard(features_of[event.snapshot_id]) for event in alerts)
+    assert all(event.top_features[0].shap is not None for event in alerts)

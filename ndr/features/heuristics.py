@@ -9,7 +9,7 @@ fit on the report corpus.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 BEACON_TIME_WEIGHT = 0.7
 BEACON_SIZE_WEIGHT = 0.3
@@ -61,6 +61,18 @@ def dns_contributions(f: Mapping[str, float]) -> dict[str, float]:
 
 def raw_score(contrib: Mapping[str, float]) -> float:
     return float(sum(contrib.values()))
+
+
+def contribution_vector(
+    contrib: Mapping[str, float], names: Sequence[str]
+) -> list[float]:
+    """Align a contribution dict with a feature-name order, zero-filling.
+
+    Heuristic scorers use a subset of the detector feature set; the vector
+    keeps ``TopFeature.shap`` aligned with the model's declared features.
+    """
+
+    return [float(contrib.get(name, 0.0)) for name in names]
 
 
 def scan_guard(f: Mapping[str, float]) -> bool:

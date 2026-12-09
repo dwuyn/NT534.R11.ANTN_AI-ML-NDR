@@ -1158,6 +1158,13 @@ def train_datasets(
     _ensure_empty(models_dir, "models directory")
     models_dir.mkdir(parents=True, exist_ok=True)
 
+    # The public lab corpora are shorter than the 2/F days a production
+    # budget needs: D2's calibration quarter mixes 10-minute benign windows
+    # (~0.44 day, so F >= 4.6) and D3 holds six 20-minute benign windows
+    # (~0.028 day, so F >= 72). Use the smallest budget with margin.
+    d2_fp_budget_per_day = 5.0
+    d3_fp_budget_per_day = 80.0
+
     metadata = {
         "D1": train(
             ordered_split(runs_dir / "d1"),
@@ -1165,14 +1172,14 @@ def train_datasets(
             seed=seed,
         ),
         "D2": train_scan(
-            input_dir=runs_dir / "d2",
+            ordered_split(runs_dir / "d2"),
             out_dir=models_dir / "scan",
-            seed=seed,
+            fp_budget_per_day=d2_fp_budget_per_day,
         ),
         "D3": train_brute(
-            input_dir=runs_dir / "d3",
+            ordered_split(runs_dir / "d3"),
             out_dir=models_dir / "brute",
-            seed=seed,
+            fp_budget_per_day=d3_fp_budget_per_day,
             min_events=3,
         ),
         "D4": train_malware(

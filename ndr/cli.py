@@ -558,13 +558,16 @@ def _add_detector_commands(
     generate_fn,
     train_fn,
     score_fn,
+    train_split: bool = False,
+    target_fp_default: float = 10.0,
+    benign_runs_default: int = 6,
 ) -> None:
     synth = subparsers.add_parser(
         f"{prefix}-synth", help=f"generate the synthetic {prefix} corpus"
     )
     synth.add_argument("--out", default=synth_default)
     synth.add_argument("--seed", type=int, default=42)
-    synth.add_argument("--benign-runs", type=int, default=6)
+    synth.add_argument("--benign-runs", type=int, default=benign_runs_default)
     synth.add_argument("--attack-runs", type=int, default=6)
 
     def run_synth(args: argparse.Namespace) -> int:
@@ -585,19 +588,28 @@ def _add_detector_commands(
     train_parser.add_argument("--input", default=synth_default)
     train_parser.add_argument("--out", default=model_default)
     train_parser.add_argument("--seed", type=int, default=42)
-    train_parser.add_argument("--target-fp-per-day", type=float, default=10.0)
+    train_parser.add_argument(
+        "--target-fp-per-day", type=float, default=target_fp_default
+    )
 
     def run_train(args: argparse.Namespace) -> int:
-        metadata = train_fn(
-            input_dir=Path(args.input),
-            out_dir=Path(args.out),
-            seed=args.seed,
-            target_fp_per_day=args.target_fp_per_day,
-        )
+        if train_split:
+            metadata = train_fn(
+                ordered_split(Path(args.input)),
+                out_dir=Path(args.out),
+                fp_budget_per_day=args.target_fp_per_day,
+            )
+        else:
+            metadata = train_fn(
+                input_dir=Path(args.input),
+                out_dir=Path(args.out),
+                seed=args.seed,
+                target_fp_per_day=args.target_fp_per_day,
+            )
         print(f"trained {metadata.model_name} {metadata.version} in {args.out}")
         print(
             f"threshold={metadata.threshold:.6f} "
-            f"windows={metadata.training['train_windows']}"
+            f"windows={metadata.training.get('windows', metadata.training.get('train_windows', 0))}"
         )
         print(json.dumps(metadata.metrics, indent=2))
         return 0
@@ -657,8 +669,21 @@ def _add_detector_commands(
         model = workdir / "model"
         detections = workdir / f"{prefix}.jsonl"
         report = workdir / "report.md"
-        generate_fn(out_dir=synthetic, seed=args.seed)
-        train_fn(input_dir=synthetic, out_dir=model, seed=args.seed)
+        if train_split:
+            generate_fn(
+                out_dir=synthetic,
+                seed=args.seed,
+                benign_runs=benign_runs_default,
+                attack_runs=6,
+            )
+            train_fn(
+                ordered_split(synthetic),
+                out_dir=model,
+                fp_budget_per_day=target_fp_default,
+            )
+        else:
+            generate_fn(out_dir=synthetic, seed=args.seed)
+            train_fn(input_dir=synthetic, out_dir=model, seed=args.seed)
         score_fn(input_dir=synthetic, model_dir=model, out_path=detections)
         summary = build_report(
             detections_path=detections,
@@ -874,6 +899,9 @@ def _build_parser() -> argparse.ArgumentParser:
         generate_fn=generate_scan_corpus,
         train_fn=train_scan,
         score_fn=score_scan,
+        train_split=True,
+        # The synthetic calibration quarter spans 1 h and needs F >= 48.
+        target_fp_default=50.0,
     )
     _add_detector_commands(
         subparsers,
@@ -887,6 +915,11 @@ def _build_parser() -> argparse.ArgumentParser:
         generate_fn=generate_brute_corpus,
         train_fn=train_brute,
         score_fn=score_brute,
+        train_split=True,
+        # The synthetic calibration quarter spans 2.5 h and needs F >= 19.2;
+        # 18 benign runs keep >= 200 auth windows in that quarter.
+        target_fp_default=50.0,
+        benign_runs_default=18,
     )
     _add_detector_commands(
         subparsers,

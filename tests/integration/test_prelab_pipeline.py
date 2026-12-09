@@ -13,11 +13,7 @@ def test_prelab_pipeline_end_to_end(tmp_path: Path) -> None:
     for name in ("D2", "D3", "D4", "D6", "D5", "D7"):
         assert name in detectors
         assert detectors[name]["attack_recall"] >= 0.85
-        # D3 regressed under sliding windows with the legacy isotonic
-        # calibrator; the trainer-rewrite task (Task 6) replaces it and
-        # restores the 10 FP/day target.
-        fp_bound = 100.0 if name == "D3" else 10.0
-        assert detectors[name]["test_fp_per_day"] <= fp_bound
+        assert detectors[name]["test_fp_per_day"] <= 10.0
         assert detectors[name]["detections"] > 0
 
     risk = summary["risk"]
