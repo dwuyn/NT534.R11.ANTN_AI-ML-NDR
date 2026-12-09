@@ -25,7 +25,7 @@ class Window(StrictModel):
     start: UtcDatetime
     end: UtcDatetime
     size_sec: int
-    type: Literal["tumbling"] = "tumbling"
+    type: Literal["tumbling", "sliding"] = "tumbling"
 
 
 class Entity(StrictModel):
@@ -67,6 +67,12 @@ class TopFeature(StrictModel):
     shap: float | None = None
 
 
+class Rarity(StrictModel):
+    p_value: float = Field(gt=0.0, le=1.0)
+    expected_fp_per_day: float = Field(ge=0.0)
+    beyond_benign_range: bool
+
+
 class DetectionEvent(StrictModel):
     schema_version: Literal["1.0"] = "1.0"
     timestamp: UtcDatetime
@@ -82,6 +88,7 @@ class DetectionEvent(StrictModel):
     window: Window
     uids: list[str]
     snapshot_id: str
+    rarity: Rarity | None = None
 
 
 class Mitre(StrictModel):
@@ -155,6 +162,8 @@ class ModelMetadata(StrictModel):
     features: list[str]
     threshold: float
     normalization: dict[str, float]
+    scorer: str | None = None
+    calibration: dict[str, float] = Field(default_factory=dict)
     training: dict[str, Any]
     metrics: dict[str, float] = Field(default_factory=dict)
     owner: str = "team-ndr"
