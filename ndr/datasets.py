@@ -1159,9 +1159,16 @@ def train_datasets(
     models_dir.mkdir(parents=True, exist_ok=True)
 
     # The public lab corpora are shorter than the 2/F days a production
-    # budget needs: D2's calibration quarter mixes 10-minute benign windows
-    # (~0.44 day, so F >= 4.6) and D3 holds six 20-minute benign windows
-    # (~0.028 day, so F >= 72). Use the smallest budget with margin.
+    # budget needs, and the conformal calibrator also needs
+    # |B| >= 2/alpha (>= 200 windows at alpha_max = 0.01):
+    # - D2's calibration quarter is 63 UWF 10-minute windows (0.4375 day,
+    #   so F >= 4.57; a fresh prepare yields ~270 benign scan windows).
+    # - D3's calibration quarter holds two 20-minute auth windows
+    #   (0.028 day, so F >= 72), but CIC Tuesday has only 9 benign auth
+    #   buckets outside the patator windows and ~116 distinct benign auth
+    #   snapshots for the whole day, so the public corpus cannot reach the
+    #   200-window floor. train_brute raises there instead of calibrating
+    #   on attack-contaminated windows.
     d2_fp_budget_per_day = 5.0
     d3_fp_budget_per_day = 80.0
 

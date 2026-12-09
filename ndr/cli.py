@@ -561,6 +561,7 @@ def _add_detector_commands(
     train_split: bool = False,
     target_fp_default: float = 10.0,
     benign_runs_default: int = 6,
+    demo_fp_budget_per_day: float | None = None,
 ) -> None:
     synth = subparsers.add_parser(
         f"{prefix}-synth", help=f"generate the synthetic {prefix} corpus"
@@ -679,7 +680,11 @@ def _add_detector_commands(
             train_fn(
                 ordered_split(synthetic),
                 out_dir=model,
-                fp_budget_per_day=target_fp_default,
+                fp_budget_per_day=(
+                    demo_fp_budget_per_day
+                    if demo_fp_budget_per_day is not None
+                    else target_fp_default
+                ),
             )
         else:
             generate_fn(out_dir=synthetic, seed=args.seed)
@@ -900,8 +905,10 @@ def _build_parser() -> argparse.ArgumentParser:
         train_fn=train_scan,
         score_fn=score_scan,
         train_split=True,
-        # The synthetic calibration quarter spans 1 h and needs F >= 48.
-        target_fp_default=50.0,
+        # Production budget; only scan-demo uses the synthetic 50 (its
+        # calibration quarter spans 1 h and needs F >= 48).
+        target_fp_default=1.0,
+        demo_fp_budget_per_day=50.0,
     )
     _add_detector_commands(
         subparsers,
@@ -916,9 +923,11 @@ def _build_parser() -> argparse.ArgumentParser:
         train_fn=train_brute,
         score_fn=score_brute,
         train_split=True,
-        # The synthetic calibration quarter spans 2.5 h and needs F >= 19.2;
-        # 18 benign runs keep >= 200 auth windows in that quarter.
-        target_fp_default=50.0,
+        # Production budget; only brute-demo uses the synthetic 50 (its
+        # calibration quarter spans 2.5 h and needs F >= 19.2). 18 benign
+        # runs keep >= 200 auth windows in that quarter.
+        target_fp_default=1.0,
+        demo_fp_budget_per_day=50.0,
         benign_runs_default=18,
     )
     _add_detector_commands(

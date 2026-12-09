@@ -7,13 +7,13 @@ from pathlib import Path
 
 import numpy as np
 
-from ndr.contracts import GroundTruthRun, ModelMetadata
+from ndr.contracts import ModelMetadata
 from ndr.features.baseline import (
     build_raw_profile,
     finalize_profile,
     save_profile,
 )
-from ndr.features.calibration import BenignCalibrator, score_rows
+from ndr.features.calibration import calibrate_benign, score_rows
 from ndr.features.heuristics import raw_score, scan_contributions, scan_guard
 from ndr.features.scan import (
     SCAN_FEATURE_NAMES,
@@ -22,28 +22,13 @@ from ndr.features.scan import (
     SCAN_WINDOW_SECONDS,
     build_scan_snapshots,
 )
-from ndr.splits import RunSplit, load_runs, observed_days
+from ndr.splits import RunSplit, benign_runs, load_runs
 from ndr.zeek import iter_conn_jsonl
 
 SCAN_MODEL_VERSION = "0.1.0"
 SCAN_MODEL_NAME = "scan_heuristic"
 CALIBRATOR_NAME = "D2"
 DEFAULT_FP_BUDGET_PER_DAY = 1.0
-
-
-def _benign(
-    runs: list[tuple[GroundTruthRun, Path]], section: str
-) -> list[tuple[GroundTruthRun, Path]]:
-    benign = [(run, path) for run, path in runs if run.kind == "benign"]
-    if not benign:
-        raise ValueError(f"no benign runs in split.{section}")
-    if len(benign) != len(runs):
-        ignored = [run.run_id for run, _ in runs if run.kind != "benign"]
-        raise ValueError(
-            f"split.{section} must hold only benign runs, got attack runs: "
-            f"{', '.join(ignored)}"
-        )
-    return benign
 
 
 def raw_scores(snapshots: list) -> np.ndarray:
@@ -74,10 +59,9 @@ def train_scan(
     and hold at least ``2 / alpha`` benign windows.
     """
 
-    train_runs = load_runs(split.train)
-    benign_train = [(run, path) for run, path in train_runs if run.kind == "benign"]
-    if not benign_train:
-        raise ValueError("no benign runs in split.train")
+    benign_train = benign_runs(
+        load_runs(split.train), "train", attacks_allowed=True
+    )
 
     records = []
     for _, conn_path in benign_train:
@@ -94,7 +78,7 @@ def train_scan(
         raise ValueError("benign train runs produced no scan windows")
     profile = finalize_profile(profile, train_snapshots)
 
-    calibration_runs = _benign(load_runs(split.calibration), "calibration")
+    calibration_runs = benign_runs(load_runs(split.calibration), "calibration")
     calibration_snapshots = []
     for _, conn_path in calibration_runs:
         calibration_snapshots.extend(_snapshots_for_run(conn_path, profile))
@@ -102,9 +86,12 @@ def train_scan(
         raise ValueError("calibration runs produced no benign scan windows")
 
     raw_calibration = raw_scores(calibration_snapshots)
-    days = observed_days([run for run, _ in calibration_runs])
-    calibrator = BenignCalibrator.fit(raw_calibration, days, CALIBRATOR_NAME)
-    threshold = calibrator.threshold(fp_budget_per_day)
+    calibrator, threshold = calibrate_benign(
+        raw_calibration,
+        [run for run, _ in calibration_runs],
+        CALIBRATOR_NAME,
+        fp_budget_per_day,
+    )
 
     raw_train = raw_scores(train_snapshots)
     train_ids = [snapshot.snapshot_id for snapshot in train_snapshots]

@@ -18,10 +18,10 @@ from ndr.features.baseline import (
     finalize_profile,
     save_profile,
 )
-from ndr.features.calibration import BenignCalibrator, score_rows
+from ndr.features.calibration import calibrate_benign, score_rows
 from ndr.features.conn import FEATURE_NAMES, FEATURE_SET_VERSION, build_snapshots
 from ndr.features.windows import WINDOW_SECONDS
-from ndr.splits import RunSplit, load_runs, observed_days
+from ndr.splits import RunSplit, benign_runs, load_runs
 from ndr.zeek import iter_conn_jsonl
 
 MODEL_VERSION = "0.1.0"
@@ -47,21 +47,6 @@ def discover_runs(
             raise FileNotFoundError(data_path)
         discovered.append((run, data_path))
     return discovered
-
-
-def _benign(
-    runs: list[tuple[GroundTruthRun, Path]], section: str, attacks_allowed: bool
-) -> list[tuple[GroundTruthRun, Path]]:
-    benign = [(run, path) for run, path in runs if run.kind == "benign"]
-    if not benign:
-        raise ValueError(f"no benign runs in split.{section}")
-    if not attacks_allowed and len(benign) != len(runs):
-        ignored = [run.run_id for run, _ in runs if run.kind != "benign"]
-        raise ValueError(
-            f"split.{section} must hold only benign runs, got attack runs: "
-            f"{', '.join(ignored)}"
-        )
-    return benign
 
 
 def raw_scores(
@@ -92,7 +77,9 @@ def train(
     calibrator raises and the corpus needs more calibration days.
     """
 
-    train_runs = _benign(load_runs(split.train), "train", attacks_allowed=True)
+    train_runs = benign_runs(
+        load_runs(split.train), "train", attacks_allowed=True
+    )
 
     records = []
     for _, conn_path in train_runs:
@@ -127,9 +114,7 @@ def train(
     )
     pipeline.fit(matrix)
 
-    calibration_runs = _benign(
-        load_runs(split.calibration), "calibration", attacks_allowed=False
-    )
+    calibration_runs = benign_runs(load_runs(split.calibration), "calibration")
     calibration_snapshots = []
     for _, conn_path in calibration_runs:
         calibration_snapshots.extend(
@@ -138,9 +123,12 @@ def train(
     if not calibration_snapshots:
         raise ValueError("calibration runs produced no benign windows")
     raw_calibration = raw_scores(pipeline, calibration_snapshots)
-    days = observed_days([run for run, _ in calibration_runs])
-    calibrator = BenignCalibrator.fit(raw_calibration, days, CALIBRATOR_NAME)
-    threshold = calibrator.threshold(fp_budget_per_day)
+    calibrator, threshold = calibrate_benign(
+        raw_calibration,
+        [run for run, _ in calibration_runs],
+        CALIBRATOR_NAME,
+        fp_budget_per_day,
+    )
 
     raw_train = raw_scores(pipeline, snapshots)
     train_ids = [snapshot.snapshot_id for snapshot in snapshots]

@@ -7,7 +7,11 @@ from pathlib import Path
 
 from ndr.contracts import GroundTruthRun
 from ndr.datasets import D1_UWF_BENIGN_RUNS, _d1_runs, _prepare_uwf
+from ndr.features.baseline import build_raw_profile
+from ndr.features.scan import build_scan_snapshots
+from ndr.lab import prepare_lab_runs
 from ndr.splits import observed_days, ordered_split
+from ndr.zeek import iter_conn_jsonl
 
 HEADERS = [
     "community_id",
@@ -174,3 +178,67 @@ def test_d1_corpus_calibration_quarter_covers_two_over_fp_days(
         for path in split.calibration
     ]
     assert observed_days(calibration) >= 0.4
+
+
+def test_d2_corpus_calibration_quarter_holds_conformal_floor(
+    tmp_path: Path,
+) -> None:
+    """The public D2 quarter must hold >= 2/alpha_max benign scan windows."""
+
+    benign = tmp_path / "uwf" / "Benign"
+    recon = tmp_path / "uwf" / "Reconnaissance"
+    benign.mkdir(parents=True)
+    recon.mkdir(parents=True)
+    rows: list[dict[str, str]] = []
+    for index in range(D1_UWF_BENIGN_RUNS):
+        # One UWF 10-minute bucket with a busy host: ~30 connections per
+        # 5-minute scan window, so every window yields a snapshot.
+        base = 1_700_000_000 + index * 600
+        for offset in range(0, 600, 10):
+            row = _row(str(base + offset), f"b{index}-{offset}", "none", "False")
+            row["dest_port_zeek"] = str(80 + (offset // 10) % 20)
+            rows.append(row)
+    _write_csv(benign / "part.csv", rows)
+    _write_csv(
+        recon / "part.csv",
+        [
+            _row(str(1000 + index), f"r{index}", "Reconnaissance", "True")
+            for index in range(12)
+        ],
+    )
+
+    uwf = _prepare_uwf(tmp_path)
+    d3_benign = [_run_stub(f"d3-benign-{index:02d}", 1200) for index in range(6)]
+    d5_benign = [_run_stub(f"d5-benign-{index:02d}", 600) for index in range(6)]
+    runs = _d1_runs(uwf, d3_benign, d5_benign)
+
+    runs_dir = tmp_path / "d1"
+    for run in runs:
+        _write_run_manifest(runs_dir, run)
+    split = ordered_split(runs_dir)
+    calibration_ids = {path.name for path in split.calibration}
+
+    materialized = tmp_path / "materialized"
+    prepare_lab_runs([uwf.raw_root], uwf.benign_runs, materialized)
+    profile = build_raw_profile(
+        list(iter_conn_jsonl(uwf.raw_root / "conn.log"))
+    )
+    calibration_runs = [
+        run for run in uwf.benign_runs if run.run_id in calibration_ids
+    ]
+    # The calibration quarter is entirely UWF 10-minute windows.
+    assert len(calibration_runs) == 63
+    windows = sum(
+        len(
+            build_scan_snapshots(
+                list(
+                    iter_conn_jsonl(
+                        materialized / run.run_id / "conn.jsonl"
+                    )
+                ),
+                profile,
+            )
+        )
+        for run in calibration_runs
+    )
+    assert windows >= 200

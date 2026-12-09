@@ -9,7 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ndr.contracts import Rarity
+from ndr.contracts import GroundTruthRun, Rarity
+from ndr.splits import observed_days
 
 
 def ensure_above_benign(
@@ -158,6 +159,23 @@ class BenignCalibrator:
         if not 0.0 < cap <= 1.0:
             raise ValueError(f"{self.name}: alpha_max must be in (0, 1], got {cap}")
         return min(budget / self.windows_per_day, cap)
+
+
+def calibrate_benign(
+    raw: Sequence[float],
+    runs: Sequence[GroundTruthRun],
+    name: str,
+    fp_budget_per_day: float,
+) -> tuple[BenignCalibrator, float]:
+    """Fit the conformal benign calibrator on held-out runs and get a threshold.
+
+    The observed duration of ``runs`` is the rate denominator, so the alert
+    threshold follows ``alpha = min(F / W_day, alpha_max)`` (spec §4.2).
+    Raises when the benign sample is too small for the requested budget.
+    """
+
+    calibrator = BenignCalibrator.fit(raw, observed_days(runs), name)
+    return calibrator, calibrator.threshold(fp_budget_per_day)
 
 
 def combine_p_values(*p: np.ndarray) -> np.ndarray:

@@ -49,6 +49,30 @@ def load_runs(
     return runs
 
 
+def benign_runs(
+    runs: Sequence[tuple[GroundTruthRun, Path]],
+    section: str,
+    attacks_allowed: bool = False,
+) -> list[tuple[GroundTruthRun, Path]]:
+    """Select benign runs from one split section.
+
+    Calibration sections must hold only benign runs so no attack window can
+    leak into the benign score distribution. Train sections may carry attack
+    runs for supervised baselines; they are filtered out here.
+    """
+
+    benign = [(run, path) for run, path in runs if run.kind == "benign"]
+    if not benign:
+        raise ValueError(f"no benign runs in split.{section}")
+    if not attacks_allowed and len(benign) != len(runs):
+        ignored = [run.run_id for run, _ in runs if run.kind != "benign"]
+        raise ValueError(
+            f"split.{section} must hold only benign runs, got attack runs: "
+            f"{', '.join(ignored)}"
+        )
+    return benign
+
+
 def ordered_split(input_dir: Path) -> RunSplit:
     """Deterministic split by ``run_id``: halves for train, quarters for calibration."""
     manifests = sorted(input_dir.glob(f"*/{MANIFEST_NAME}"))

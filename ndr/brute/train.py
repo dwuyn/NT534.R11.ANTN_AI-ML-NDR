@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ndr.contracts import GroundTruthRun, ModelMetadata
+from ndr.contracts import ModelMetadata
 from ndr.features.brute import (
     BRUTE_FEATURE_NAMES,
     BRUTE_FEATURE_SET_VERSION,
@@ -20,33 +20,18 @@ from ndr.features.brute import (
     load_auth_records,
     save_brute_profile,
 )
-from ndr.features.calibration import BenignCalibrator, score_rows
+from ndr.features.calibration import calibrate_benign, score_rows
 from ndr.features.heuristics import (
     brute_contributions,
     brute_guard,
     raw_score,
 )
-from ndr.splits import RunSplit, observed_days, load_runs
+from ndr.splits import RunSplit, benign_runs, load_runs
 
 BRUTE_MODEL_VERSION = "0.1.0"
 BRUTE_MODEL_NAME = "brute_heuristic"
 CALIBRATOR_NAME = "D3"
 DEFAULT_FP_BUDGET_PER_DAY = 1.0
-
-
-def _benign(
-    runs: list[tuple[GroundTruthRun, Path]], section: str
-) -> list[tuple[GroundTruthRun, Path]]:
-    benign = [(run, path) for run, path in runs if run.kind == "benign"]
-    if not benign:
-        raise ValueError(f"no benign runs in split.{section}")
-    if len(benign) != len(runs):
-        ignored = [run.run_id for run, _ in runs if run.kind != "benign"]
-        raise ValueError(
-            f"split.{section} must hold only benign runs, got attack runs: "
-            f"{', '.join(ignored)}"
-        )
-    return benign
 
 
 def raw_scores(snapshots: list) -> np.ndarray:
@@ -85,10 +70,9 @@ def train_brute(
     and hold at least ``2 / alpha`` benign windows.
     """
 
-    train_runs = load_runs(split.train, "ssh.jsonl")
-    benign_train = [(run, path) for run, path in train_runs if run.kind == "benign"]
-    if not benign_train:
-        raise ValueError("no benign runs in split.train")
+    benign_train = benign_runs(
+        load_runs(split.train, "ssh.jsonl"), "train", attacks_allowed=True
+    )
 
     records = []
     for _, ssh_path in benign_train:
@@ -106,7 +90,9 @@ def train_brute(
         raise ValueError("benign train runs produced no auth windows")
     profile = finalize_brute_profile(profile, train_snapshots)
 
-    calibration_runs = _benign(load_runs(split.calibration, "ssh.jsonl"), "calibration")
+    calibration_runs = benign_runs(
+        load_runs(split.calibration, "ssh.jsonl"), "calibration"
+    )
     calibration_snapshots = []
     for _, ssh_path in calibration_runs:
         calibration_snapshots.extend(
@@ -116,9 +102,12 @@ def train_brute(
         raise ValueError("calibration runs produced no benign auth windows")
 
     raw_calibration = raw_scores(calibration_snapshots)
-    days = observed_days([run for run, _ in calibration_runs])
-    calibrator = BenignCalibrator.fit(raw_calibration, days, CALIBRATOR_NAME)
-    threshold = calibrator.threshold(fp_budget_per_day)
+    calibrator, threshold = calibrate_benign(
+        raw_calibration,
+        [run for run, _ in calibration_runs],
+        CALIBRATOR_NAME,
+        fp_budget_per_day,
+    )
 
     raw_train = raw_scores(train_snapshots)
     train_ids = [snapshot.snapshot_id for snapshot in train_snapshots]
