@@ -1,6 +1,6 @@
 # Thiết kế lại lớp ML (v2)
 
-> Cập nhật: 2026-12-10 · Trạng thái: **đề xuất, chờ review**  
+> Cập nhật: 2026-12-10 · Trạng thái: **đã duyệt**  
 > Thay thế trong [`02-system-design.md`](./02-system-design.md): §2.3–2.4 (phần bus/feature store), §5.4, §6.1–6.12, §7.2 (công thức `base`), §10.2–10.6.  
 > Thay thế trong [`03-implementation-plan.md`](./03-implementation-plan.md): §5.4 (split), §10.2 (cách tính metric).  
 > Các phần còn lại của 02/03 (contract Zeek, MITRE, response guardrail, LLM, bảo mật) giữ nguyên.
@@ -119,10 +119,11 @@ Bỏ trọng số cố định `0.7 × supervised + 0.3 × anomaly`.
 
 ### 4.4 Gate cho supervised
 
-Chỉ bật `lgbm` cho một detector khi tập train **cùng môi trường** có:
+Chỉ bật `lgbm` cho một detector khi dữ liệu train có:
 
-- ≥ 10 attack run, ≥ 3 biến thể, ≥ 30 window dương;
-- benign chứa hard negative của kịch bản đó (§6.2).
+- ≥ 10 attack run, ≥ 3 biến thể, ≥ 30 window dương, đến từ **≥ 2 nguồn độc lập** (ví dụ lab + 1 public, hoặc 2 public);
+- benign chứa hard negative của kịch bản đó (§6.2);
+- nếu có dữ liệu public: feature set qua kiểm tra §6.4.
 
 Khi bật, lgbm phải thắng `heuristic` trong leave-one-run-out trên Train + Calibration: tại cùng ngân sách FP, phát hiện thêm ≥ 1 attack run và không tăng FP/ngày. Không thắng → giữ heuristic. Quyết định này không dùng tập Report. `params` LightGBM giảm theo cỡ dữ liệu: `n_estimators ≤ 100`, `num_leaves ≤ 8`, `min_child_samples ≥ 5`.
 
@@ -188,6 +189,7 @@ raw = (ts_skew + ts_madm + ts_conn) / 3 × 0.7 + (ds_skew + ds_madm) / 2 × 0.3
 Feature lexical (entropy, độ dài, tỷ lệ ký tự) chuyển giao tốt giữa môi trường, và đã có dữ liệu public đủ lớn (GraphTunnel + CIC benign). Giữ lgbm train trên public, nhưng:
 
 - bỏ isotonic; raw = log-odds;
+- vì train trên public nên phải qua §6.4 (`query_count`, `query_rate`, `answer_count_mean`, `ttl_mean` rank-normalize theo nguồn);
 - calibrate §4.2 trên benign DNS **của lab**;
 - gộp với heuristic `log1p(unique_subdomains) × mean_entropy` theo §4.3;
 - đánh giá `unknownTunnel` (17 run) và `wildcard` (13 run) như tập robustness/hard-negative, không train.
@@ -205,7 +207,7 @@ Feature lexical (entropy, độ dài, tỷ lệ ký tự) chuyển giao tốt gi
 1. **Ngưỡng và mọi con số FP/ngày chỉ lấy từ benign của môi trường mục tiêu.** Không có ngoại lệ.
 2. **Attack phải chạy chồng lên benign cùng môi trường:** host bị khai thác cũng là host đang có traffic benign; không dùng pcap chỉ chứa attack.
 3. **Feature không mã hóa danh tính IP/subnet.** Novelty/rarity tính so với baseline của chính môi trường đó, từ dữ liệu *trước* thời điểm window.
-4. Public dataset chỉ dùng cho: phát triển feature, pretrain ranking (D7), hard negative, robustness test với biến thể lạ. Không dùng để báo cáo FP/ngày.
+4. Public dataset được dùng cho: phát triển feature, **train scorer hành vi** (chỉ khi qua §6.4), hard negative, robustness test với biến thể lạ. Không dùng để chọn ngưỡng hay báo cáo FP/ngày.
 
 ### 6.2 Nguồn chính — PVE lab (target)
 
@@ -243,6 +245,27 @@ Lịch: ngày 1–4 baseline/train, ngày 5 calibration, ngày 6–7 report. Att
 | D5 | [Stratosphere malware captures / CTU-13](https://www.stratosphereips.org/datasets) | PCAP → Zeek | Robustness C2 dài hạn | CIC Bot đã chứng minh không có beacon đều (recall 0.003) — bỏ |
 | D6 | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) | PCAP + Zeek | Robustness lateral SMB/WinRM | Không có nhãn; tự gán theo timeline emulation |
 | D7 | [GraphTunnel](https://github.com/ggyggy666/DNS-Tunnel-Datasets) (đã có) + CIC benign | PCAP → Zeek | Pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Không dùng `wildcard` làm benign train (FP tăng, xem 07) |
+
+### 6.4 Học hành vi từ public, không học vẹt môi trường
+
+Bỏ IP chưa đủ. Model vẫn học vẹt qua **biến proxy của môi trường**: thang đo tuyệt đối (bytes, rate, số host), port cụ thể, rarity tính trên toàn dataset, giờ trong ngày, hay công cụ cố định của dataset (attack trong CIC-IDS-2017 chủ yếu phát ra từ cùng một máy Kali). Ví dụ [GTAE-IDS](https://doi.org/10.1109/TIFS.2025.3557741) bỏ IP/port/MAC/payload nhưng vẫn giữ 25 byte header gồm TTL, IP ID, TCP window, seq/ack, vốn phụ thuộc hệ điều hành và topology.
+
+Quy tắc feature cho mọi scorer có dữ liệu public trong tập train (scorer chỉ train trên lab không bị ràng buộc này):
+
+| Cấm | Thay bằng |
+|---|---|
+| IP, subnet, MAC, hostname, ASN, số port làm biến số | Đếm/tỷ lệ: `unique_dst_ports`, `failed_ratio`; service chỉ dùng làm điều kiện lọc (D3 chỉ xét ssh/ftp) |
+| Giá trị tuyệt đối phụ thuộc băng thông/quy mô mạng | Phân vị của giá trị đó trong **benign của chính nguồn** (rank-normalize theo từng dataset) |
+| Rarity/novelty tính trên toàn bộ corpus | Rarity so với lịch sử **của chính entity/nguồn đó**, chỉ dùng dữ liệu trước window |
+| Timestamp tuyệt đối, giờ trong ngày | Thống kê khoảng thời gian (`Δt` CV, MAD, skew) |
+
+Ba kiểm tra bắt buộc trước khi dùng scorer train từ public:
+
+1. **Environment probe:** train một classifier dự đoán *nguồn dataset* từ feature của window benign. Báo cáo ROC-AUC (group k-fold theo run). AUC > 0.75 → feature set còn mã hóa môi trường; xem SHAP của probe, biến đổi hoặc bỏ feature dẫn đầu, lặp lại.
+2. **Leave-one-source-out:** train trên mọi nguồn trừ một, test ranking (PR-AUC, recall tại FP ngân sách) trên nguồn bị giữ lại; lặp lại cho từng nguồn. Lab PVE luôn là một nguồn được giữ lại.
+3. **So với heuristic:** trên mỗi nguồn giữ lại, scorer học phải hơn heuristic §5 cùng detector; nếu không, dùng heuristic.
+
+Qua đủ 3 kiểm tra thì scorer học từ public được dùng; ngưỡng vẫn calibrate trên benign lab theo §4.2.
 
 ## 7. Giao thức đánh giá (thay 03 §5.4, §10.2)
 
@@ -313,6 +336,7 @@ Mức critical/high/medium/low giữ nguyên. Risk giờ mang nghĩa "hiếm c�
 | `ndr/contracts.py` | `DetectionEvent.rarity`, `ModelMetadata.scorer/calibration` |
 | `ndr/risk/engine.py` | `base` theo `efp_day`; D1 thành bonus |
 | `ndr/lab.py`, `ndr/cli.py` | `lab-train`, `lab-eval --splits`, metric §7.2 |
+| `ndr/features/source_norm.py`, `ndr/audit.py` | Rank-normalize theo nguồn; environment probe + leave-one-source-out (§6.4) |
 | `tests/` | Test calibrator (p-value, độ phân giải, `alpha_max`), sliding window, D8 base; bỏ các assert recall 1.00/FP 0 trên synthetic |
 | Synthetic | Giữ làm test pipeline/hợp đồng, không báo cáo như kết quả |
 
