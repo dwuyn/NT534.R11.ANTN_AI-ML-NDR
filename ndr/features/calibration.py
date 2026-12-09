@@ -1,10 +1,15 @@
-"""Threshold helpers shared by supervised detector slices."""
+"""Calibration helpers shared by detector slices."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+from math import ceil
+from pathlib import Path
 
 import numpy as np
+
+from ndr.contracts import Rarity
 
 
 def ensure_above_benign(
@@ -46,3 +51,112 @@ def ensure_above_benign(
             "benign scores reach 1.0"
         )
     return value
+
+
+@dataclass(frozen=True)
+class BenignCalibrator:
+    """Conformal p-values against a held-out benign raw-score sample.
+
+    ``benign`` holds the sorted raw scores observed on a benign calibration
+    slice; ``days`` is the observed duration of that slice. For a raw score
+    ``s`` the conformal p-value is ``(#{b >= s} + 1) / (n + 1)``, so it is
+    never zero and a score tied with the largest benign window still counts
+    as exceeding it.
+    """
+
+    benign: np.ndarray
+    days: float
+    name: str = "calibrator"
+
+    @classmethod
+    def fit(
+        cls, raw: Sequence[float], days: float, name: str
+    ) -> BenignCalibrator:
+        values = np.asarray(raw, dtype=float)
+        if values.size == 0:
+            raise ValueError(f"{name}: no benign windows to calibrate")
+        if not np.all(np.isfinite(values)):
+            raise ValueError(f"{name}: benign scores must be finite")
+        if not days > 0.0:
+            raise ValueError(f"{name}: days must be > 0, got {days}")
+        return cls(benign=np.sort(values), days=float(days), name=name)
+
+    @property
+    def windows_per_day(self) -> float:
+        return float(self.benign.size) / self.days
+
+    def p_values(self, raw: np.ndarray, ids: Sequence[str]) -> np.ndarray:
+        scores = np.asarray(raw, dtype=float)
+        if scores.size != len(ids):
+            raise ValueError(
+                f"{self.name}: raw scores and ids differ in length "
+                f"({scores.size} != {len(ids)})"
+            )
+        bad = ~np.isfinite(scores)
+        if bad.any():
+            index = int(np.flatnonzero(bad)[0])
+            raise ValueError(
+                f"{self.name}: non-finite raw score {scores[index]!r} "
+                f"for {ids[index]}"
+            )
+        k = self.benign.size - np.searchsorted(self.benign, scores, side="left")
+        return (k + 1.0) / (self.benign.size + 1.0)
+
+    def threshold(self, fp_budget_per_day: float, alpha_max: float = 0.01) -> float:
+        alpha = self._alpha(fp_budget_per_day, alpha_max)
+        need = ceil(2.0 / alpha)
+        if self.benign.size < need:
+            raise ValueError(
+                f"{self.name}: need >= {need} benign windows, "
+                f"got {self.benign.size}"
+            )
+        return 1.0 - alpha
+
+    def rarity(self, p: float) -> Rarity:
+        p_value = float(p)
+        return Rarity(
+            p_value=p_value,
+            expected_fp_per_day=p_value * self.windows_per_day,
+            beyond_benign_range=p_value == 1.0 / (self.benign.size + 1.0),
+        )
+
+    def summary(self, fp_budget_per_day: float) -> dict[str, float]:
+        return {
+            "n_benign": float(self.benign.size),
+            "days": self.days,
+            "windows_per_day": self.windows_per_day,
+            "fp_budget_per_day": float(fp_budget_per_day),
+            "alpha": self._alpha(fp_budget_per_day, 0.01),
+        }
+
+    def save(self, path: Path) -> None:
+        np.savez(path, benign=self.benign, days=np.float64(self.days))
+
+    @classmethod
+    def load(cls, path: Path) -> BenignCalibrator:
+        with np.load(path) as data:
+            return cls(
+                benign=np.asarray(data["benign"], dtype=float),
+                days=float(data["days"]),
+            )
+
+    def _alpha(self, fp_budget_per_day: float, alpha_max: float) -> float:
+        budget = float(fp_budget_per_day)
+        if not np.isfinite(budget) or budget <= 0.0:
+            raise ValueError(
+                f"{self.name}: fp_budget_per_day must be > 0, got "
+                f"{fp_budget_per_day}"
+            )
+        cap = float(alpha_max)
+        if not 0.0 < cap <= 1.0:
+            raise ValueError(f"{self.name}: alpha_max must be in (0, 1], got {cap}")
+        return min(budget / self.windows_per_day, cap)
+
+
+def combine_p_values(*p: np.ndarray) -> np.ndarray:
+    """Combine component p-values with a Bonferroni correction."""
+
+    if not p:
+        raise ValueError("combine_p_values needs at least one p-value array")
+    arrays = [np.asarray(values, dtype=float) for values in p]
+    return np.minimum(1.0, len(arrays) * np.stack(arrays).min(axis=0))
