@@ -97,3 +97,29 @@ def test_build_beacon_snapshots_entity_and_min_events() -> None:
     assert entity.proto == "tcp"
     assert snapshots[0].feature_set_version == "v0.3.0"
     assert snapshots[0].window.size_sec == 900
+
+
+def test_snapshot_ids_distinguish_proto_for_same_host_pair_port() -> None:
+    records = [
+        ConnRecord(
+            ts=0.0,
+            uid=uid,
+            orig_h="10.0.0.1",
+            orig_p=50000,
+            resp_h="10.0.0.2",
+            resp_p=443,
+            proto=proto,
+            service=None,
+            duration=0.2,
+            orig_bytes=100,
+            resp_bytes=50,
+            orig_pkts=2,
+            resp_pkts=2,
+            conn_state="SF",
+        )
+        for uid, proto in (("C0", "tcp"), ("C1", "udp"))
+    ]
+    snapshots = build_beacon_snapshots(records, _baseline(), min_events=1)
+    ids = [snapshot.snapshot_id for snapshot in snapshots]
+    assert {snapshot.entity.proto for snapshot in snapshots} == {"tcp", "udp"}
+    assert len(ids) == len(set(ids))

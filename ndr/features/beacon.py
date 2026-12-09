@@ -213,7 +213,7 @@ def build_beacon_snapshots(
             FeatureSnapshot(
                 snapshot_id=(
                     f"fs-beacon-{int(key.start_ts)}-{window_sec}-{key.src_ip}-"
-                    f"{key.dst_ip}-{key.dst_port}"
+                    f"{key.dst_ip}-{key.dst_port}-{key.proto}"
                 ),
                 feature_set_version=BEACON_FEATURE_SET_VERSION,
                 window=Window(

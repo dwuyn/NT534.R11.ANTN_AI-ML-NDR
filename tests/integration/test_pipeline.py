@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from ndr.anomaly.report import build_report
 from ndr.anomaly.score import score
 from ndr.anomaly.train import discover_runs, train
@@ -11,12 +13,17 @@ from ndr.features.conn import FEATURE_NAMES, build_snapshots
 from ndr.synth.generate import generate
 from ndr.zeek import iter_conn_jsonl
 
+FAST_SCAN_RUN = "lab-04-attack_fast_scan-vertical_200_ports"
+SLOW_SCAN_RUN = "lab-05-attack_slow_scan-slow_40_conns"
 
-def test_synthetic_pipeline_end_to_end(tmp_path: Path) -> None:
-    synthetic = tmp_path / "synth"
-    model = tmp_path / "model"
-    detections_path = tmp_path / "detections.jsonl"
-    report_path = tmp_path / "report.md"
+
+@pytest.fixture(scope="module")
+def synthetic_pipeline(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    base = tmp_path_factory.mktemp("d1_pipeline")
+    synthetic = base / "synth"
+    model = base / "model"
+    detections_path = base / "detections.jsonl"
+    report_path = base / "report.md"
 
     generate(
         synthetic,
@@ -26,10 +33,31 @@ def test_synthetic_pipeline_end_to_end(tmp_path: Path) -> None:
         benign_minutes=30,
     )
     metadata = train(synthetic, model, seed=7)
+    events = score(synthetic, model, detections_path)
+    summary = build_report(detections_path, synthetic, report_path)
+    return {
+        "synthetic": synthetic,
+        "model": model,
+        "detections_path": detections_path,
+        "report_path": report_path,
+        "metadata": metadata,
+        "events": events,
+        "summary": summary,
+    }
+
+
+def test_synthetic_pipeline_end_to_end(synthetic_pipeline: dict) -> None:
+    synthetic = synthetic_pipeline["synthetic"]
+    model = synthetic_pipeline["model"]
+    detections_path = synthetic_pipeline["detections_path"]
+    report_path = synthetic_pipeline["report_path"]
+    metadata = synthetic_pipeline["metadata"]
+    events = synthetic_pipeline["events"]
+    summary = synthetic_pipeline["summary"]
+
     assert metadata.features == list(FEATURE_NAMES)
     assert metadata.training["windows"] >= 100
 
-    events = score(synthetic, model, detections_path)
     assert len(events) >= 100
 
     lines = [
@@ -49,9 +77,8 @@ def test_synthetic_pipeline_end_to_end(tmp_path: Path) -> None:
         )
     assert len(events) == expected_snapshots
 
-    summary = build_report(detections_path, synthetic, report_path)
-    assert summary["runs"]["lab-04-attack_fast_scan-vertical_200_ports"]["detected"]
-    assert summary["attack_recall"] >= 0.5
+    assert summary["runs"][FAST_SCAN_RUN]["detected"]
+    assert summary["runs"][SLOW_SCAN_RUN]["detected"]
 
     benign_windows = 0
     benign_alerts = 0
@@ -72,3 +99,18 @@ def test_synthetic_pipeline_end_to_end(tmp_path: Path) -> None:
     assert "attack_fast_scan" in report_text
     assert "attack_exfil" in report_text
     assert "FP/day" in report_text
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "D1 legacy calibrator under sliding windows; fixed by Task 5 "
+        "BenignCalibrator"
+    ),
+)
+def test_legacy_d1_calibrator_misses_exfil_and_beacon(
+    synthetic_pipeline: dict,
+) -> None:
+    summary = synthetic_pipeline["summary"]
+    assert summary["runs"]["lab-07-attack_exfil-burst_20_conns"]["detected"]
+    assert summary["runs"]["lab-06-attack_beacon-6s_interval"]["detected"]
