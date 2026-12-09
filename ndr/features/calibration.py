@@ -54,6 +54,21 @@ def ensure_above_benign(
     return value
 
 
+class InsufficientBenignWindows(ValueError):
+    """The benign calibration sample cannot resolve the requested FP budget.
+
+    Carries ``need`` (the ``2 / alpha`` window floor) and ``got`` (the benign
+    window count) so callers can report or skip a detector without parsing
+    the message.
+    """
+
+    def __init__(self, name: str, need: int, got: int) -> None:
+        self.name = name
+        self.need = need
+        self.got = got
+        super().__init__(f"{name}: need >= {need} benign windows, got {got}")
+
+
 @dataclass(frozen=True)
 class BenignCalibrator:
     """Conformal p-values against a held-out benign raw-score sample.
@@ -107,9 +122,8 @@ class BenignCalibrator:
         alpha = self._alpha(fp_budget_per_day, alpha_max)
         need = ceil(2.0 / alpha)
         if self.benign.size < need:
-            raise ValueError(
-                f"{self.name}: need >= {need} benign windows, "
-                f"got {self.benign.size}"
+            raise InsufficientBenignWindows(
+                self.name, need, int(self.benign.size)
             )
         return 1.0 - alpha
 

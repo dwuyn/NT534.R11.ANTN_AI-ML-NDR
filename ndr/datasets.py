@@ -19,8 +19,9 @@ from pathlib import Path
 from ndr.anomaly.train import train
 from ndr.beacon.train import train_beacon
 from ndr.brute.train import train_brute
-from ndr.contracts import GroundTruthRun
+from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.dns.train import train_dns
+from ndr.features.calibration import InsufficientBenignWindows
 from ndr.lab import prepare_lab_runs
 from ndr.lateral.train import train_lateral
 from ndr.malware.train import train_malware
@@ -1146,6 +1147,38 @@ def prepare_datasets(
                 shutil.rmtree(path, ignore_errors=True)
 
 
+def _train_or_skip_brute(
+    runs_dir: Path, models_dir: Path
+) -> tuple[ModelMetadata | None, dict]:
+    """Train D3, or report why the public corpus cannot calibrate it.
+
+    Public CIC-IDS-2017 lacks enough attack-free benign SSH/FTP windows for
+    the conformal floor, and a public D3 threshold would not transfer to the
+    target environment anyway (spec §6.1 rule 1). A resolution failure skips
+    the detector instead of fabricating a model; other errors propagate.
+    """
+
+    try:
+        model = train_brute(
+            ordered_split(runs_dir / "d3"),
+            out_dir=models_dir / "brute",
+            min_events=3,
+        )
+    except InsufficientBenignWindows as exc:
+        return None, {
+            "status": "skipped",
+            "reason": (
+                "insufficient benign auth windows for calibration: "
+                f"{exc.got} < {exc.need}"
+            ),
+        }
+    return model, {
+        "model": model.model_name,
+        "threshold": model.threshold,
+        "metrics": model.metrics,
+    }
+
+
 def train_datasets(
     runs_dir: Path,
     models_dir: Path,
@@ -1164,13 +1197,11 @@ def train_datasets(
     # - D2's calibration quarter is 63 UWF 10-minute windows (0.4375 day,
     #   so F >= 4.57; a fresh prepare yields ~270 benign scan windows).
     # - D3's calibration quarter holds two 20-minute auth windows
-    #   (0.028 day, so F >= 72), but CIC Tuesday has only 9 benign auth
-    #   buckets outside the patator windows and ~116 distinct benign auth
-    #   snapshots for the whole day, so the public corpus cannot reach the
-    #   200-window floor. train_brute raises there instead of calibrating
-    #   on attack-contaminated windows.
+    #   (0.028 day), but CIC Tuesday has only 9 benign auth buckets outside
+    #   the patator windows and ~116 distinct benign auth snapshots for the
+    #   whole day, so the public corpus cannot reach the window floor.
+    #   _train_or_skip_brute reports the runtime counts and skips D3.
     d2_fp_budget_per_day = 5.0
-    d3_fp_budget_per_day = 80.0
 
     metadata = {
         "D1": train(
@@ -1183,44 +1214,47 @@ def train_datasets(
             out_dir=models_dir / "scan",
             fp_budget_per_day=d2_fp_budget_per_day,
         ),
-        "D3": train_brute(
-            ordered_split(runs_dir / "d3"),
-            out_dir=models_dir / "brute",
-            fp_budget_per_day=d3_fp_budget_per_day,
-            min_events=3,
-        ),
-        "D4": train_malware(
-            input_dir=runs_dir / "d4",
-            out_dir=models_dir / "malware",
-            seed=seed,
-        ),
-        "D5": train_beacon(
-            input_dir=runs_dir / "d5",
-            out_dir=models_dir / "beacon",
-            seed=seed,
-        ),
-        "D6": train_lateral(
-            input_dir=runs_dir / "d6",
-            out_dir=models_dir / "lateral",
-            seed=seed,
-        ),
-        "D7": train_dns(
-            input_dir=runs_dir / "d7",
-            out_dir=models_dir / "dns",
-            seed=seed,
-            min_events=1,
-        ),
     }
-    summary = {
-        "detectors": {
-            key: {
+    d3_model, d3_summary = _train_or_skip_brute(runs_dir, models_dir)
+    if d3_model is not None:
+        metadata["D3"] = d3_model
+    metadata.update(
+        {
+            "D4": train_malware(
+                input_dir=runs_dir / "d4",
+                out_dir=models_dir / "malware",
+                seed=seed,
+            ),
+            "D5": train_beacon(
+                input_dir=runs_dir / "d5",
+                out_dir=models_dir / "beacon",
+                seed=seed,
+            ),
+            "D6": train_lateral(
+                input_dir=runs_dir / "d6",
+                out_dir=models_dir / "lateral",
+                seed=seed,
+            ),
+            "D7": train_dns(
+                input_dir=runs_dir / "d7",
+                out_dir=models_dir / "dns",
+                seed=seed,
+                min_events=1,
+            ),
+        }
+    )
+    detectors: dict[str, dict] = {}
+    for key in DETECTORS:
+        if key == "D3":
+            detectors[key] = d3_summary
+        else:
+            model = metadata[key]
+            detectors[key] = {
                 "model": model.model_name,
                 "threshold": model.threshold,
                 "metrics": model.metrics,
             }
-            for key, model in metadata.items()
-        }
-    }
+    summary = {"detectors": detectors}
     (models_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
     )

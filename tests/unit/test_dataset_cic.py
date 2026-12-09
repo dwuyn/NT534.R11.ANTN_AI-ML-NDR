@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 import csv
+import re
 from pathlib import Path
+
+import pytest
 
 from ndr.datasets import (
     _attack_windows,
     _bot_runs,
     _cic_labels,
     _portscan_runs,
+    _train_or_skip_brute,
 )
+from ndr.features.calibration import InsufficientBenignWindows
+from ndr.synth.brute import generate_brute_corpus
 
 
 def _labels() -> list[dict]:
@@ -119,3 +125,30 @@ def test_cic_bot_runs_require_six_groups() -> None:
     runs = _bot_runs(labels)
     assert len(runs) == 6
     assert all(run.attacker_ip.startswith("192.168.10.") for run in runs)
+
+
+def test_train_or_skip_brute_reports_resolution_skip(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    generate_brute_corpus(runs_dir / "d3", seed=7)  # 6 benign + 6 attack
+
+    model, entry = _train_or_skip_brute(runs_dir, tmp_path / "models")
+
+    assert model is None
+    assert entry["status"] == "skipped"
+    match = re.fullmatch(
+        r"insufficient benign auth windows for calibration: (\d+) < (\d+)",
+        entry["reason"],
+    )
+    assert match, entry["reason"]
+    got, need = int(match.group(1)), int(match.group(2))
+    assert got < need
+    assert not (tmp_path / "models" / "brute").exists()
+
+
+def test_train_or_skip_brute_propagates_corpus_errors(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "d3").mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="no run.json") as info:
+        _train_or_skip_brute(runs_dir, tmp_path / "models")
+    assert not isinstance(info.value, InsufficientBenignWindows)
