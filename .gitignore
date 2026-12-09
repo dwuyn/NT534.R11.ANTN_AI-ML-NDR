@@ -80,3 +80,5 @@ Thumbs.db
 
 # Tool-specific
 .commandcode/
+.worktrees/
+.superpowers/
