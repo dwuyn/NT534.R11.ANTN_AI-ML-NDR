@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from datetime import datetime, timezone
-from statistics import fmean, median, pstdev
+from statistics import fmean, median, pstdev, quantiles
 from typing import Iterable, Sequence
 
 import numpy as np
@@ -23,6 +23,7 @@ from ndr.zeek import ConnRecord
 
 BEACON_FEATURE_SET_VERSION = "v0.3.0"
 BEACON_BIN_SECONDS = 5
+BEACON_SIZE_MAD_SCALE = 32.0
 
 BEACON_FEATURE_NAMES: tuple[str, ...] = (
     "conn_count",
@@ -47,6 +48,11 @@ BEACON_FEATURE_NAMES: tuple[str, ...] = (
     "dst_rarity",
     "host_pair_novelty_ratio",
     "periodicity_score",
+    "ts_skew",
+    "ts_madm",
+    "ts_conn",
+    "ds_skew",
+    "ds_madm",
 )
 
 
@@ -62,6 +68,22 @@ def autocorr_lag1(values: Sequence[float]) -> float:
         for index in range(1, len(values))
     )
     return float(numerator / denominator)
+
+
+def bowley_skew(values: Sequence[float]) -> float:
+    """Bowley quartile skewness, 0 when the interquartile range is zero."""
+    if len(values) < 2:
+        return 0.0
+    q1, q2, q3 = quantiles(values, n=4, method="inclusive")
+    spread = q3 - q1
+    if spread <= 0.0:
+        return 0.0
+    return float((q3 + q1 - 2.0 * q2) / spread)
+
+
+def median_absolute_deviation(values: Sequence[float]) -> float:
+    center = float(median(values))
+    return float(median(abs(value - center) for value in values))
 
 
 def fft_features(
@@ -166,6 +188,25 @@ def compute_beacon_features(
         + 0.2 * max(0.0, 1.0 - min(interval_cv, 1.0))
     )
 
+    # RITA-style timing regularity: a beacon fires on a clock, so intervals are
+    # symmetric (low skew), tight (low MAD/median) and cover the whole window.
+    if len(intervals) >= 2 and interval_median > 0.0:
+        ts_skew = 1.0 - abs(bowley_skew(intervals))
+        ts_madm = 1.0 - min(1.0, interval_mad / interval_median)
+    else:
+        ts_skew = ts_madm = 0.0
+    if interval_median > 0.0:
+        ts_conn = min(1.0, count / (window_sec / interval_median))
+    else:
+        ts_conn = 0.0
+
+    # RITA data size uses per-connection bytes; orig_bytes is the client payload.
+    sizes = [float(record.orig_bytes) for record in records]
+    ds_skew = 1.0 - abs(bowley_skew(sizes)) if len(sizes) >= 2 else 0.0
+    ds_madm = 1.0 - min(
+        1.0, median_absolute_deviation(sizes) / BEACON_SIZE_MAD_SCALE
+    )
+
     return {
         "conn_count": count,
         "conn_rate": count / window_sec,
@@ -189,6 +230,11 @@ def compute_beacon_features(
         "dst_rarity": float(dst_rarity),
         "host_pair_novelty_ratio": novelty_ratio,
         "periodicity_score": periodicity_score,
+        "ts_skew": ts_skew,
+        "ts_madm": ts_madm,
+        "ts_conn": ts_conn,
+        "ds_skew": ds_skew,
+        "ds_madm": ds_madm,
     }
 
 

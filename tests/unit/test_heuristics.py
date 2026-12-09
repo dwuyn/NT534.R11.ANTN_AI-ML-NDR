@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from ndr.features.heuristics import (
+    beacon_contributions,
+    brute_contributions,
+    brute_guard,
+    dns_contributions,
+    dns_guard,
+    raw_score,
+    scan_contributions,
+    scan_guard,
+)
+
+
+def test_scan_contributions_values() -> None:
+    f = {
+        "scan_unique_ports": 99,
+        "scan_unique_hosts": 0,
+        "scan_failed_ratio": 0.5,
+        "scan_syn_ratio": 1.0,
+        "scan_new_host_ratio": 0.0,
+    }
+    assert raw_score(scan_contributions(f)) == pytest.approx(math.log(100) + 1.0 + 1.0)
+
+
+def test_brute_guard() -> None:
+    assert not brute_guard({"auth_fail_count": 4})
+    assert brute_guard({"auth_fail_count": 5})
+
+
+def test_brute_contributions_values() -> None:
+    f = {
+        "auth_fail_count": 99,
+        "auth_fail_ratio": 0.5,
+        "auth_interval_cv": 0.2,
+        "auth_success_after_fail": 1.0,
+    }
+    assert raw_score(brute_contributions(f)) == pytest.approx(
+        math.log(100) + 1.0 + 1.0 + 2.0
+    )
+
+
+def test_beacon_contributions_weights() -> None:
+    f = {"ts_skew": 1.0, "ts_madm": 1.0, "ts_conn": 1.0, "ds_skew": 1.0, "ds_madm": 1.0}
+    assert raw_score(beacon_contributions(f)) == pytest.approx(1.0)
+    assert beacon_contributions(f)["ts_skew"] == pytest.approx(0.7 / 3)
+    assert beacon_contributions(f)["ds_madm"] == pytest.approx(0.3 / 2)
+
+
+def test_dns_contributions_split_heuristic() -> None:
+    contributions = dns_contributions({"unique_subdomains": 99, "entropy_mean": 4.0})
+    heuristic = math.log1p(99) * 4.0
+    assert contributions["unique_subdomains"] == pytest.approx(heuristic / 2)
+    assert contributions["entropy_mean"] == pytest.approx(heuristic / 2)
+    assert raw_score(contributions) == pytest.approx(heuristic)
+
+
+def test_scan_and_dns_guards() -> None:
+    assert not scan_guard({"scan_unique_ports": 9, "scan_unique_hosts": 9})
+    assert scan_guard({"scan_unique_ports": 10, "scan_unique_hosts": 0})
+    assert scan_guard({"scan_unique_ports": 0, "scan_unique_hosts": 10})
+    assert not dns_guard({"unique_subdomains": 9})
+    assert dns_guard({"unique_subdomains": 10})

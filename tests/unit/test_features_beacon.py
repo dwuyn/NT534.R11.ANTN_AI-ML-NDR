@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import random
+
 import pytest
 
 from ndr.features.baseline import BaselineProfile
@@ -8,6 +10,7 @@ from ndr.features.beacon import (
     build_beacon_snapshots,
     compute_beacon_features,
 )
+from ndr.features.heuristics import beacon_contributions, raw_score
 from ndr.zeek import ConnRecord
 
 
@@ -42,6 +45,46 @@ def _baseline() -> BaselineProfile:
         host_pairs={"10.0.0.1|10.0.0.2"},
         dst_host_counts={"10.0.0.2": 100},
     )
+
+
+def _conn(ts: float, uid: str, size: int, resp_bytes: int = 0) -> ConnRecord:
+    return ConnRecord(
+        ts=ts,
+        uid=uid,
+        orig_h="10.0.0.1",
+        orig_p=50000,
+        resp_h="10.0.0.2",
+        resp_p=443,
+        proto="tcp",
+        service="ssl",
+        duration=0.2,
+        orig_bytes=size,
+        resp_bytes=resp_bytes,
+        orig_pkts=2,
+        resp_pkts=1,
+        conn_state="SF",
+    )
+
+
+def records_every(step: float, n: int, size: int = 512) -> list[ConnRecord]:
+    """``n`` connections exactly ``step`` seconds apart, all ``size`` bytes."""
+    return [_conn(index * step, f"E{index}", size) for index in range(n)]
+
+
+def records_jitter(
+    step: float, jitter: float, n: int, seed: int
+) -> list[ConnRecord]:
+    """``n`` connections every ``step`` seconds ± ``jitter`` × ``step``."""
+    rng = random.Random(seed)
+    return [
+        _conn((index + rng.uniform(-jitter, jitter)) * step, f"J{index}", 512)
+        for index in range(n)
+    ]
+
+
+@pytest.fixture()
+def baseline() -> BaselineProfile:
+    return _baseline()
 
 
 def test_golden_beacon_window_features() -> None:
@@ -123,3 +166,19 @@ def test_snapshot_ids_distinguish_proto_for_same_host_pair_port() -> None:
     ids = [snapshot.snapshot_id for snapshot in snapshots]
     assert {snapshot.entity.proto for snapshot in snapshots} == {"tcp", "udp"}
     assert len(ids) == len(set(ids))
+
+
+def test_perfect_beacon_scores_one(baseline: BaselineProfile) -> None:
+    f = compute_beacon_features(
+        records_every(60.0, n=60, size=512), baseline, start_ts=0.0, window_sec=3600
+    )
+    assert f["ts_skew"] == pytest.approx(1.0) and f["ts_madm"] == pytest.approx(1.0)
+    assert f["ts_conn"] == pytest.approx(1.0) and f["ds_madm"] == pytest.approx(1.0)
+    assert raw_score(beacon_contributions(f)) == pytest.approx(1.0)
+
+
+def test_jittered_beacon_below_perfect(baseline: BaselineProfile) -> None:
+    f = compute_beacon_features(
+        records_jitter(60.0, 0.5, n=60, seed=1), baseline, 0.0, window_sec=3600
+    )
+    assert 0.3 < raw_score(beacon_contributions(f)) < 1.0

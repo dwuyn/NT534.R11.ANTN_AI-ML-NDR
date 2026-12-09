@@ -1,0 +1,81 @@
+"""Fixed-weight heuristic raw scores for D2/D3/D5/D7 detectors.
+
+Each ``*_contributions`` function returns the per-feature term of the spec
+formula, so the detector can report the terms as its explanation. The raw
+score is their sum. Weights are starting points fixed in code; they are not
+fit on the report corpus.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+
+BEACON_TIME_WEIGHT = 0.7
+BEACON_SIZE_WEIGHT = 0.3
+
+SCAN_GUARD_THRESHOLD = 10
+BRUTE_GUARD_THRESHOLD = 5
+BEACON_GUARD_THRESHOLD = 8
+DNS_GUARD_THRESHOLD = 10
+
+
+def scan_contributions(f: Mapping[str, float]) -> dict[str, float]:
+    """D2 terms: ``log1p(ports) + log1p(hosts) + 2·failed + syn + new_host``."""
+    return {
+        "scan_unique_ports": math.log1p(f["scan_unique_ports"]),
+        "scan_unique_hosts": math.log1p(f["scan_unique_hosts"]),
+        "scan_failed_ratio": 2.0 * f["scan_failed_ratio"],
+        "scan_syn_ratio": 1.0 * f["scan_syn_ratio"],
+        "scan_new_host_ratio": 1.0 * f["scan_new_host_ratio"],
+    }
+
+
+def brute_contributions(f: Mapping[str, float]) -> dict[str, float]:
+    """D3 terms: ``log1p(fail_count) + 2·fail_ratio + regular + 2·success_after``."""
+    return {
+        "auth_fail_count": math.log1p(f["auth_fail_count"]),
+        "auth_fail_ratio": 2.0 * f["auth_fail_ratio"],
+        "auth_interval_cv": 1.0 if f["auth_interval_cv"] < 0.3 else 0.0,
+        "auth_success_after_fail": 2.0 * f["auth_success_after_fail"],
+    }
+
+
+def beacon_contributions(f: Mapping[str, float]) -> dict[str, float]:
+    """D5 terms: timing features weight 0.7/3 each, size features 0.3/2 each."""
+    return {
+        "ts_skew": (BEACON_TIME_WEIGHT / 3.0) * f["ts_skew"],
+        "ts_madm": (BEACON_TIME_WEIGHT / 3.0) * f["ts_madm"],
+        "ts_conn": (BEACON_TIME_WEIGHT / 3.0) * f["ts_conn"],
+        "ds_skew": (BEACON_SIZE_WEIGHT / 2.0) * f["ds_skew"],
+        "ds_madm": (BEACON_SIZE_WEIGHT / 2.0) * f["ds_madm"],
+    }
+
+
+def dns_contributions(f: Mapping[str, float]) -> dict[str, float]:
+    """D7 heuristic ``log1p(unique_subdomains) × entropy_mean``, split in two."""
+    heuristic = math.log1p(f["unique_subdomains"]) * f["entropy_mean"]
+    half = heuristic / 2.0
+    return {"unique_subdomains": half, "entropy_mean": half}
+
+
+def raw_score(contrib: Mapping[str, float]) -> float:
+    return float(sum(contrib.values()))
+
+
+def scan_guard(f: Mapping[str, float]) -> bool:
+    return f["scan_unique_ports"] >= SCAN_GUARD_THRESHOLD or (
+        f["scan_unique_hosts"] >= SCAN_GUARD_THRESHOLD
+    )
+
+
+def brute_guard(f: Mapping[str, float]) -> bool:
+    return f["auth_fail_count"] >= BRUTE_GUARD_THRESHOLD
+
+
+def beacon_guard(f: Mapping[str, float]) -> bool:
+    return f["conn_count"] >= BEACON_GUARD_THRESHOLD
+
+
+def dns_guard(f: Mapping[str, float]) -> bool:
+    return f["unique_subdomains"] >= DNS_GUARD_THRESHOLD
