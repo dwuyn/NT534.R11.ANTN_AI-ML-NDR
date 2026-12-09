@@ -10,6 +10,7 @@ import numpy as np
 from ndr.anomaly.train import discover_runs
 from ndr.beacon.model import shap_matrix, top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
+from ndr.features.calibration import BenignCalibrator, score_rows
 from ndr.features.lateral import (
     LATERAL_FEATURE_NAMES,
     LATERAL_FEATURE_SET_VERSION,
@@ -37,7 +38,7 @@ def score_lateral(
 
     baseline = load_lateral_profile(model_dir / "lateral_baseline.json")
     lgbm = joblib.load(model_dir / "lgbm.joblib")
-    calibrator = joblib.load(model_dir / "calibrator.joblib")
+    calibrator = BenignCalibrator.load(model_dir / "calibration.npz")
 
     events: list[DetectionEvent] = []
     for _, mapping_path in discover_runs(input_dir, "smb_mapping.jsonl"):
@@ -53,14 +54,19 @@ def score_lateral(
             ],
             dtype=float,
         )
-        scores = np.clip(
-            calibrator.predict(lgbm.predict_proba(matrix)[:, 1]),
-            0.0,
-            1.0,
+        ids = [snapshot.snapshot_id for snapshot in snapshots]
+        rows = score_rows(
+            calibrator,
+            calibrator.p_values(
+                np.asarray(lgbm.predict(matrix, raw_score=True), dtype=float),
+                ids,
+            ),
+            metadata.threshold,
+            [True] * len(snapshots),
         )
         contributions = shap_matrix(lgbm, matrix)
 
-        for snapshot, score, row in zip(snapshots, scores, contributions):
+        for snapshot, row, contribution in zip(snapshots, rows, contributions):
             events.append(
                 DetectionEvent(
                     timestamp=snapshot.window.end,
@@ -70,20 +76,24 @@ def score_lateral(
                         version=metadata.version,
                     ),
                     model=ModelInfo(
-                        name="lateral_lgbm",
+                        name=metadata.model_name,
                         version=metadata.version,
                         type="classification",
                     ),
-                    score=float(score),
+                    score=row.score,
                     threshold=metadata.threshold,
-                    is_alert=bool(score >= metadata.threshold),
+                    is_alert=row.is_alert,
                     top_features=top_features(
-                        snapshot, baseline, row, LATERAL_FEATURE_NAMES
+                        snapshot,
+                        baseline,
+                        contribution,
+                        LATERAL_FEATURE_NAMES,
                     ),
                     entity=snapshot.entity,
                     window=snapshot.window,
                     uids=list(snapshot.context.get("uids", [])),
                     snapshot_id=snapshot.snapshot_id,
+                    rarity=row.rarity,
                 )
             )
 

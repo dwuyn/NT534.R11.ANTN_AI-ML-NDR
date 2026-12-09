@@ -50,10 +50,16 @@ D1_FP_PER_DAY = 5.0
 # The synthetic demo corpora are short: D2's calibration quarter spans 1 h
 # and needs F >= 48 (and >= 200 benign windows), so the demo uses F = 50.
 # D3 needs 18 benign runs to put >= 200 auth windows in its calibration
-# quarter (the http-only benign scenario has no auth events). Production
-# training keeps F = 1 on corpora spanning >= 2 days.
+# quarter (the http-only benign scenario has no auth events); D4 needs 20
+# benign runs, and D6 needs 280 (each run yields ~6 lateral windows).
+# D6 also trains on 18 attack runs so every variant, including credential
+# reuse, appears in the supervised split. Production training keeps the
+# per-detector budget on corpora spanning >= 2 days.
 SYNTH_FP_BUDGET_PER_DAY = 50.0
 BRUTE_BENIGN_RUNS = 18
+MALWARE_BENIGN_RUNS = 20
+LATERAL_BENIGN_RUNS = 280
+LATERAL_ATTACK_RUNS = 18
 
 
 def _metadata(out_dir: Path) -> ModelMetadata:
@@ -155,8 +161,15 @@ def run_prelab(
     d4_synth = workdir / "d4" / "synthetic"
     d4_model = workdir / "d4" / "model"
     d4_det = detection_dir / "malware.jsonl"
-    generate_malware_corpus(out_dir=d4_synth, seed=seed)
-    train_malware(input_dir=d4_synth, out_dir=d4_model, seed=seed)
+    generate_malware_corpus(
+        out_dir=d4_synth, seed=seed, benign_runs=MALWARE_BENIGN_RUNS
+    )
+    train_malware(
+        ordered_split(d4_synth),
+        out_dir=d4_model,
+        seed=seed,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+    )
     d4_events = score_malware(
         input_dir=d4_synth, model_dir=d4_model, out_path=d4_det
     )
@@ -190,8 +203,18 @@ def run_prelab(
     d6_synth = workdir / "d6" / "synthetic"
     d6_model = workdir / "d6" / "model"
     d6_det = detection_dir / "lateral.jsonl"
-    generate_lateral_corpus(out_dir=d6_synth, seed=seed)
-    train_lateral(input_dir=d6_synth, out_dir=d6_model, seed=seed)
+    generate_lateral_corpus(
+        out_dir=d6_synth,
+        seed=seed,
+        benign_runs=LATERAL_BENIGN_RUNS,
+        attack_runs=LATERAL_ATTACK_RUNS,
+    )
+    train_lateral(
+        ordered_split(d6_synth),
+        out_dir=d6_model,
+        seed=seed,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+    )
     d6_events = score_lateral(
         input_dir=d6_synth, model_dir=d6_model, out_path=d6_det
     )
@@ -209,7 +232,12 @@ def run_prelab(
     d7_model = workdir / "d7" / "model"
     d7_det = detection_dir / "dns.jsonl"
     generate_dns_corpus(out_dir=d7_synth, seed=seed)
-    train_dns(input_dir=d7_synth, out_dir=d7_model, seed=seed)
+    train_dns(
+        ordered_split(d7_synth),
+        out_dir=d7_model,
+        seed=seed,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+    )
     d7_events = score_dns(input_dir=d7_synth, model_dir=d7_model, out_path=d7_det)
     d7_report = build_report(
         detections_path=d7_det,

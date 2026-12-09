@@ -11,8 +11,9 @@ from ndr.datasets import (
     _bot_runs,
     _cic_labels,
     _portscan_runs,
-    _train_or_skip_brute,
+    _train_or_skip,
 )
+from ndr.brute.train import train_brute
 from ndr.features.calibration import InsufficientBenignWindows
 from ndr.synth.brute import generate_brute_corpus
 
@@ -131,12 +132,17 @@ def test_train_or_skip_brute_reports_resolution_skip(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     generate_brute_corpus(runs_dir / "d3", seed=7)  # 6 benign + 6 attack
 
-    model, entry = _train_or_skip_brute(runs_dir, tmp_path / "models")
+    model, entry = _train_or_skip(
+        runs_dir / "d3",
+        tmp_path / "models" / "brute",
+        train_brute,
+        min_events=3,
+    )
 
     assert model is None
     assert entry["status"] == "skipped"
     match = re.fullmatch(
-        r"insufficient benign auth windows for calibration: (\d+) < (\d+)",
+        r"insufficient benign windows for calibration: (\d+) < (\d+)",
         entry["reason"],
     )
     assert match, entry["reason"]
@@ -150,5 +156,10 @@ def test_train_or_skip_brute_propagates_corpus_errors(tmp_path: Path) -> None:
     (runs_dir / "d3").mkdir(parents=True)
 
     with pytest.raises(ValueError, match="no run.json") as info:
-        _train_or_skip_brute(runs_dir, tmp_path / "models")
+        _train_or_skip(
+            runs_dir / "d3",
+            tmp_path / "models" / "brute",
+            train_brute,
+            min_events=3,
+        )
     assert not isinstance(info.value, InsufficientBenignWindows)

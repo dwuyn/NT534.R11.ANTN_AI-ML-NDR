@@ -53,6 +53,11 @@ from ndr.synth.lateral import generate_lateral_corpus
 from ndr.synth.malware import generate_malware_corpus
 from ndr.synth.scan import generate_scan_corpus
 
+# Synthetic corpora span only a few hours, so demo pipelines pass an explicit
+# FP budget that resolves the conformal floor there; production commands keep
+# each detector's budget (D1 5, D2/D3 1, D4/D6 0.5, D7 1).
+SYNTH_FP_BUDGET_PER_DAY = 50.0
+
 
 def _cmd_synth(args: argparse.Namespace) -> int:
     runs = generate(
@@ -181,15 +186,15 @@ def _cmd_dns_synth(args: argparse.Namespace) -> int:
 
 def _cmd_dns_train(args: argparse.Namespace) -> int:
     metadata = train_dns(
-        input_dir=Path(args.input),
+        ordered_split(Path(args.input)),
         out_dir=Path(args.out),
         seed=args.seed,
-        target_fp_per_day=args.target_fp_per_day,
+        fp_budget_per_day=args.target_fp_per_day,
     )
     print(f"trained {metadata.model_name} {metadata.version} in {args.out}")
     print(
         f"threshold={metadata.threshold:.6f} "
-        f"windows={metadata.training['train_windows']}"
+        f"windows={metadata.training['windows']}"
     )
     print(json.dumps(metadata.metrics, indent=2))
     return 0
@@ -227,7 +232,12 @@ def _cmd_dns_demo(args: argparse.Namespace) -> int:
     report = workdir / "report.md"
 
     generate_dns_corpus(out_dir=synthetic, seed=args.seed)
-    train_dns(input_dir=synthetic, out_dir=model, seed=args.seed)
+    train_dns(
+        ordered_split(synthetic),
+        out_dir=model,
+        seed=args.seed,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+    )
     score_dns(input_dir=synthetic, model_dir=model, out_path=detections)
     summary = build_report(
         detections_path=detections,
@@ -300,9 +310,10 @@ def _cmd_risk_demo(args: argparse.Namespace) -> int:
 
     generate_dns_corpus(out_dir=workdir / "d7" / "synthetic", seed=args.seed)
     train_dns(
-        input_dir=workdir / "d7" / "synthetic",
+        ordered_split(workdir / "d7" / "synthetic"),
         out_dir=workdir / "d7" / "model",
         seed=args.seed,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
     )
     score_dns(
         input_dir=workdir / "d7" / "synthetic",
@@ -561,6 +572,7 @@ def _add_detector_commands(
     train_split: bool = False,
     target_fp_default: float = 10.0,
     benign_runs_default: int = 6,
+    attack_runs_default: int = 6,
     demo_fp_budget_per_day: float | None = None,
 ) -> None:
     synth = subparsers.add_parser(
@@ -569,7 +581,7 @@ def _add_detector_commands(
     synth.add_argument("--out", default=synth_default)
     synth.add_argument("--seed", type=int, default=42)
     synth.add_argument("--benign-runs", type=int, default=benign_runs_default)
-    synth.add_argument("--attack-runs", type=int, default=6)
+    synth.add_argument("--attack-runs", type=int, default=attack_runs_default)
 
     def run_synth(args: argparse.Namespace) -> int:
         runs = generate_fn(
@@ -598,6 +610,7 @@ def _add_detector_commands(
             metadata = train_fn(
                 ordered_split(Path(args.input)),
                 out_dir=Path(args.out),
+                seed=args.seed,
                 fp_budget_per_day=args.target_fp_per_day,
             )
         else:
@@ -675,11 +688,12 @@ def _add_detector_commands(
                 out_dir=synthetic,
                 seed=args.seed,
                 benign_runs=benign_runs_default,
-                attack_runs=6,
+                attack_runs=attack_runs_default,
             )
             train_fn(
                 ordered_split(synthetic),
                 out_dir=model,
+                seed=args.seed,
                 fp_budget_per_day=(
                     demo_fp_budget_per_day
                     if demo_fp_budget_per_day is not None
@@ -842,7 +856,9 @@ def _build_parser() -> argparse.ArgumentParser:
     dns_train.add_argument("--input", default="data/dns-synth")
     dns_train.add_argument("--out", default="data/model/dns")
     dns_train.add_argument("--seed", type=int, default=42)
-    dns_train.add_argument("--target-fp-per-day", type=float, default=10.0)
+    dns_train.add_argument(
+        "--target-fp-per-day", type=float, default=1.0
+    )
     dns_train.set_defaults(func=_cmd_dns_train)
 
     dns_score = subparsers.add_parser(
@@ -908,7 +924,7 @@ def _build_parser() -> argparse.ArgumentParser:
         # Production budget; only scan-demo uses the synthetic 50 (its
         # calibration quarter spans 1 h and needs F >= 48).
         target_fp_default=1.0,
-        demo_fp_budget_per_day=50.0,
+        demo_fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
     )
     _add_detector_commands(
         subparsers,
@@ -927,7 +943,7 @@ def _build_parser() -> argparse.ArgumentParser:
         # calibration quarter spans 2.5 h and needs F >= 19.2). 18 benign
         # runs keep >= 200 auth windows in that quarter.
         target_fp_default=1.0,
-        demo_fp_budget_per_day=50.0,
+        demo_fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
         benign_runs_default=18,
     )
     _add_detector_commands(
@@ -942,6 +958,12 @@ def _build_parser() -> argparse.ArgumentParser:
         generate_fn=generate_malware_corpus,
         train_fn=train_malware,
         score_fn=score_malware,
+        train_split=True,
+        # Production budget; the demo corpus keeps >= 200 benign downloads
+        # in its 2.5 h calibration quarter and uses F = 50.
+        target_fp_default=0.5,
+        demo_fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+        benign_runs_default=20,
     )
     _add_detector_commands(
         subparsers,
@@ -955,6 +977,13 @@ def _build_parser() -> argparse.ArgumentParser:
         generate_fn=generate_lateral_corpus,
         train_fn=train_lateral,
         score_fn=score_lateral,
+        train_split=True,
+        # Production budget; each run yields ~6 windows, so the demo keeps
+        # 280 benign runs (>= 200 calibration windows) and F = 50.
+        target_fp_default=0.5,
+        demo_fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+        benign_runs_default=280,
+        attack_runs_default=18,
     )
 
     llm_triage = subparsers.add_parser(

@@ -1147,28 +1147,29 @@ def prepare_datasets(
                 shutil.rmtree(path, ignore_errors=True)
 
 
-def _train_or_skip_brute(
-    runs_dir: Path, models_dir: Path
+def _train_or_skip(
+    runs: Path,
+    out_dir: Path,
+    train_fn,
+    **train_kwargs,
 ) -> tuple[ModelMetadata | None, dict]:
-    """Train D3, or report why the public corpus cannot calibrate it.
+    """Train a supervised detector, or report why the corpus cannot calibrate.
 
-    Public CIC-IDS-2017 lacks enough attack-free benign SSH/FTP windows for
-    the conformal floor, and a public D3 threshold would not transfer to the
-    target environment anyway (spec §6.1 rule 1). A resolution failure skips
-    the detector instead of fabricating a model; other errors propagate.
+    Public corpora are shorter than the 2/F days a production budget needs,
+    and the conformal calibrator also needs ``|B| >= 2/alpha`` (>= 200 windows
+    at ``alpha_max = 0.01``). A resolution failure skips the detector with the
+    runtime counts instead of fabricating a model; other errors propagate.
     """
 
     try:
-        model = train_brute(
-            ordered_split(runs_dir / "d3"),
-            out_dir=models_dir / "brute",
-            min_events=3,
+        model = train_fn(
+            ordered_split(runs), out_dir=out_dir, **train_kwargs
         )
     except InsufficientBenignWindows as exc:
         return None, {
             "status": "skipped",
             "reason": (
-                "insufficient benign auth windows for calibration: "
+                "insufficient benign windows for calibration: "
                 f"{exc.got} < {exc.need}"
             ),
         }
@@ -1200,7 +1201,9 @@ def train_datasets(
     #   (0.028 day), but CIC Tuesday has only 9 benign auth buckets outside
     #   the patator windows and ~116 distinct benign auth snapshots for the
     #   whole day, so the public corpus cannot reach the window floor.
-    #   _train_or_skip_brute reports the runtime counts and skips D3.
+    # - D4/D6/D7 keep their production budgets (0.5/0.5/1.0); their public
+    #   calibration quarters may not resolve them, in which case
+    #   _train_or_skip records the runtime counts and skips the detector.
     d2_fp_budget_per_day = 5.0
 
     metadata = {
@@ -1214,39 +1217,44 @@ def train_datasets(
             out_dir=models_dir / "scan",
             fp_budget_per_day=d2_fp_budget_per_day,
         ),
+        "D5": train_beacon(
+            input_dir=runs_dir / "d5",
+            out_dir=models_dir / "beacon",
+            seed=seed,
+        ),
     }
-    d3_model, d3_summary = _train_or_skip_brute(runs_dir, models_dir)
-    if d3_model is not None:
-        metadata["D3"] = d3_model
-    metadata.update(
-        {
-            "D4": train_malware(
-                input_dir=runs_dir / "d4",
-                out_dir=models_dir / "malware",
-                seed=seed,
-            ),
-            "D5": train_beacon(
-                input_dir=runs_dir / "d5",
-                out_dir=models_dir / "beacon",
-                seed=seed,
-            ),
-            "D6": train_lateral(
-                input_dir=runs_dir / "d6",
-                out_dir=models_dir / "lateral",
-                seed=seed,
-            ),
-            "D7": train_dns(
-                input_dir=runs_dir / "d7",
-                out_dir=models_dir / "dns",
-                seed=seed,
-                min_events=1,
-            ),
-        }
-    )
+    summaries: dict[str, dict] = {}
+    for key, runs_name, model_name, train_fn, train_kwargs in (
+        (
+            "D3",
+            "d3",
+            "brute",
+            train_brute,
+            {"min_events": 3},
+        ),
+        ("D4", "d4", "malware", train_malware, {"seed": seed}),
+        ("D6", "d6", "lateral", train_lateral, {"seed": seed}),
+        (
+            "D7",
+            "d7",
+            "dns",
+            train_dns,
+            {"seed": seed, "min_events": 1},
+        ),
+    ):
+        model, summaries[key] = _train_or_skip(
+            runs_dir / runs_name,
+            models_dir / model_name,
+            train_fn,
+            **train_kwargs,
+        )
+        if model is not None:
+            metadata[key] = model
+
     detectors: dict[str, dict] = {}
     for key in DETECTORS:
-        if key == "D3":
-            detectors[key] = d3_summary
+        if key in summaries:
+            detectors[key] = summaries[key]
         else:
             model = metadata[key]
             detectors[key] = {

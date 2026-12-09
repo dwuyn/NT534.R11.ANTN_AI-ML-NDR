@@ -20,6 +20,10 @@ from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.dns import generate_dns_corpus
 from ndr.synth.generate import D1_BENIGN_RUNS, generate
 
+# The synthetic D7 calibration quarter spans 1 h; F = 50 resolves the
+# conformal budget there while production keeps F = 1 on >= 2 days.
+SYNTH_FP_BUDGET_PER_DAY = 50.0
+
 
 def test_risk_pipeline_end_to_end(tmp_path: Path) -> None:
     detections_dir = tmp_path / "detections"
@@ -56,9 +60,10 @@ def test_risk_pipeline_end_to_end(tmp_path: Path) -> None:
 
     generate_dns_corpus(out_dir=tmp_path / "d7" / "synthetic", seed=42)
     train_dns(
-        input_dir=tmp_path / "d7" / "synthetic",
+        ordered_split(tmp_path / "d7" / "synthetic"),
         out_dir=tmp_path / "d7" / "model",
         seed=42,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
     )
     score_dns(
         input_dir=tmp_path / "d7" / "synthetic",

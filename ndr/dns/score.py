@@ -1,4 +1,4 @@
-"""Score DNS windows with the D7 LightGBM model."""
+"""Score DNS windows with the D7 LightGBM + heuristic combination."""
 
 from __future__ import annotations
 
@@ -10,13 +10,15 @@ import numpy as np
 from ndr.anomaly.train import discover_runs
 from ndr.beacon.model import shap_matrix, top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
-from ndr.dns.train import LEXICAL_WEIGHT
+from ndr.dns.train import heuristic_raw_scores, lgbm_raw_scores
+from ndr.features.calibration import BenignCalibrator, combine_p_values, score_rows
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
     DNS_FEATURE_SET_VERSION,
     build_dns_snapshots,
 )
 from ndr.features.dns_baseline import load_dns_profile
+from ndr.features.heuristics import dns_guard
 from ndr.features.windows import DNS_MIN_EVENTS
 from ndr.zeek import iter_dns_jsonl
 
@@ -37,9 +39,13 @@ def score_dns(
 
     baseline = load_dns_profile(model_dir / "dns_baseline.json")
     lgbm = joblib.load(model_dir / "lgbm.joblib")
-    calibrator = joblib.load(model_dir / "calibrator.joblib")
+    calibrator_lgbm = BenignCalibrator.load(
+        model_dir / "calibration_lgbm.npz"
+    )
+    calibrator_heuristic = BenignCalibrator.load(
+        model_dir / "calibration_heuristic.npz"
+    )
     min_events = int(metadata.training.get("min_events", DNS_MIN_EVENTS))
-    tunnel_index = DNS_FEATURE_NAMES.index("tunnel_score")
 
     events: list[DetectionEvent] = []
     for _, dns_path in discover_runs(input_dir, "dns.jsonl"):
@@ -57,18 +63,24 @@ def score_dns(
             ],
             dtype=float,
         )
-        calibrated = np.clip(
-            calibrator.predict(lgbm.predict_proba(matrix)[:, 1]), 0.0, 1.0
+        ids = [snapshot.snapshot_id for snapshot in snapshots]
+        p_values = combine_p_values(
+            calibrator_lgbm.p_values(
+                lgbm_raw_scores(lgbm, matrix), ids
+            ),
+            calibrator_heuristic.p_values(
+                heuristic_raw_scores(snapshots), ids
+            ),
         )
-        scores = np.clip(
-            (1.0 - LEXICAL_WEIGHT) * calibrated
-            + LEXICAL_WEIGHT * matrix[:, tunnel_index],
-            0.0,
-            1.0,
+        rows = score_rows(
+            calibrator_lgbm,
+            p_values,
+            metadata.threshold,
+            [dns_guard(snapshot.features) for snapshot in snapshots],
         )
         contributions = shap_matrix(lgbm, matrix)
 
-        for snapshot, score, row in zip(snapshots, scores, contributions):
+        for snapshot, row, contribution in zip(snapshots, rows, contributions):
             events.append(
                 DetectionEvent(
                     timestamp=snapshot.window.end,
@@ -78,20 +90,24 @@ def score_dns(
                         version=metadata.version,
                     ),
                     model=ModelInfo(
-                        name="dns_tunnel_lgbm",
+                        name=metadata.model_name,
                         version=metadata.version,
                         type="classification",
                     ),
-                    score=float(score),
+                    score=row.score,
                     threshold=metadata.threshold,
-                    is_alert=bool(score >= metadata.threshold),
+                    is_alert=row.is_alert,
                     top_features=top_features(
-                        snapshot, baseline, row, DNS_FEATURE_NAMES
+                        snapshot,
+                        baseline,
+                        contribution,
+                        DNS_FEATURE_NAMES,
                     ),
                     entity=snapshot.entity,
                     window=snapshot.window,
                     uids=list(snapshot.context.get("uids", [])),
                     snapshot_id=snapshot.snapshot_id,
+                    rarity=row.rarity,
                 )
             )
 
