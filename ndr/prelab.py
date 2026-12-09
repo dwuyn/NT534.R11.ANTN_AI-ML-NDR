@@ -35,6 +35,7 @@ from ndr.risk.engine import (
 from ndr.risk.report import build_risk_report
 from ndr.scan.score import score_scan
 from ndr.scan.train import train_scan
+from ndr.splits import ordered_split
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.brute import generate_brute_corpus
 from ndr.synth.dns import generate_dns_corpus
@@ -44,6 +45,10 @@ from ndr.synth.malware import generate_malware_corpus
 from ndr.synth.scan import generate_scan_corpus
 
 TARGET_FP_PER_DAY = 10.0
+# D1 is calibrated against held-out benign runs; 12 calibration runs (0.5 day,
+# Fp = 5/day) are the minimum that resolves the conformal threshold.
+D1_BENIGN_RUNS = 48
+D1_FP_PER_DAY = 5.0
 
 
 def _metadata(out_dir: Path) -> ModelMetadata:
@@ -84,15 +89,20 @@ def run_prelab(
     d1_synth = workdir / "d1" / "synthetic"
     d1_model = workdir / "d1" / "model"
     d1_det = detection_dir / "anomaly.jsonl"
-    generate(out_dir=d1_synth, seed=seed, benign_runs=4, attack_runs=4)
-    train(input_dir=d1_synth, out_dir=d1_model, seed=seed)
+    generate(out_dir=d1_synth, seed=seed, benign_runs=D1_BENIGN_RUNS, attack_runs=4)
+    train(
+        ordered_split(d1_synth),
+        out_dir=d1_model,
+        seed=seed,
+        fp_budget_per_day=D1_FP_PER_DAY,
+    )
     d1_events = score(input_dir=d1_synth, model_dir=d1_model, out_path=d1_det)
     d1_report = build_report(
         detections_path=d1_det,
         input_dir=d1_synth,
         out_path=reports_dir / "d1.md",
         title="D1 anomaly report (synthetic)",
-        target_fp_per_day=TARGET_FP_PER_DAY,
+        target_fp_per_day=D1_FP_PER_DAY,
     )
     detectors["D1"] = _detector_entry(d1_events, d1_report, d1_model)
 

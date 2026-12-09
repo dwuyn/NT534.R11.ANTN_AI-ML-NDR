@@ -10,6 +10,7 @@ from ndr.features.calibration import (
     BenignCalibrator,
     combine_p_values,
     ensure_above_benign,
+    score_rows,
 )
 
 
@@ -82,3 +83,29 @@ def test_save_load_roundtrip(tmp_path: Path) -> None:
     c.save(tmp_path / "c.npz")
     d = BenignCalibrator.load(tmp_path / "c.npz")
     assert d.benign.tolist() == [1.0, 2.0, 3.0] and d.days == 0.5
+
+
+def test_save_load_preserves_detector_name(tmp_path: Path) -> None:
+    c = BenignCalibrator.fit([1.0, 2.0, 3.0], days=0.5, name="D1")
+    c.save(tmp_path / "c.npz")
+    assert BenignCalibrator.load(tmp_path / "c.npz").name == "D1"
+
+
+def test_score_rows_maps_p_value_and_guard() -> None:
+    c = cal(np.arange(99, dtype=float), days=2.0)  # W_day = 49.5
+    rows = score_rows(
+        c,
+        np.array([1 / 100, 0.5, 0.02]),
+        threshold=0.99,
+        guards=[True, True, False],
+    )
+    assert [row.score for row in rows] == pytest.approx([0.99, 0.5, 0.98])
+    assert [row.is_alert for row in rows] == [True, False, False]
+    assert rows[0].rarity.p_value == pytest.approx(1 / 100)
+    assert rows[0].rarity.beyond_benign_range is True
+
+
+def test_score_rows_rejects_length_mismatch() -> None:
+    c = cal(np.zeros(10))
+    with pytest.raises(ValueError, match="guard"):
+        score_rows(c, np.array([0.5, 0.4]), threshold=0.99, guards=[True])

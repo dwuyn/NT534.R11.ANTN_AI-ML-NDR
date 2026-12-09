@@ -25,6 +25,7 @@ from ndr.lab import prepare_lab_runs
 from ndr.lateral.train import train_lateral
 from ndr.malware.train import train_malware
 from ndr.scan.train import train_scan
+from ndr.splits import ordered_split
 from ndr.synth.lateral import generate_lateral_corpus
 from ndr.zeek import iter_conn_jsonl, iter_dns_jsonl, iter_files_jsonl, iter_http_jsonl
 
@@ -1144,7 +1145,7 @@ def train_datasets(
 
     metadata = {
         "D1": train(
-            input_dir=runs_dir / "d1",
+            ordered_split(runs_dir / "d1"),
             out_dir=models_dir / "anomaly",
             seed=seed,
         ),

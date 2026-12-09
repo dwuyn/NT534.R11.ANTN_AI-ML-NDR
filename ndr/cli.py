@@ -44,6 +44,7 @@ from ndr.risk.engine import (
 from ndr.risk.report import build_risk_report
 from ndr.scan.score import score_scan
 from ndr.scan.train import train_scan
+from ndr.splits import ordered_split
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.brute import generate_brute_corpus
 from ndr.synth.dns import generate_dns_corpus
@@ -67,11 +68,11 @@ def _cmd_synth(args: argparse.Namespace) -> int:
 
 def _cmd_train(args: argparse.Namespace) -> int:
     metadata = train(
-        input_dir=Path(args.input),
-        out_dir=Path(args.out),
-        contamination=args.contamination,
+        ordered_split(Path(args.input)),
+        Path(args.out),
         seed=args.seed,
-        target_fp_per_day=args.target_fp_per_day,
+        fp_budget_per_day=args.target_fp_per_day,
+        contamination=args.contamination,
     )
     print(f"trained {metadata.model_name} {metadata.version} in {args.out}")
     print(f"threshold={metadata.threshold:.6f} windows={metadata.training['windows']}")
@@ -268,12 +269,12 @@ def _cmd_risk_demo(args: argparse.Namespace) -> int:
     generate(
         out_dir=workdir / "d1" / "synthetic",
         seed=args.seed,
-        benign_runs=4,
+        benign_runs=48,
         attack_runs=4,
         benign_minutes=60,
     )
     train(
-        input_dir=workdir / "d1" / "synthetic",
+        ordered_split(workdir / "d1" / "synthetic"),
         out_dir=workdir / "d1" / "model",
         seed=args.seed,
     )
@@ -346,7 +347,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         attack_runs=args.attack_runs,
         benign_minutes=args.benign_minutes,
     )
-    train(input_dir=synthetic, out_dir=model, seed=args.seed)
+    train(ordered_split(synthetic), model, seed=args.seed)
     score(input_dir=synthetic, model_dir=model, out_path=detections)
     summary = build_report(
         detections_path=detections, input_dir=synthetic, out_path=report
@@ -730,9 +731,14 @@ def _build_parser() -> argparse.ArgumentParser:
     train_parser = subparsers.add_parser("train", help="train the D1 Isolation Forest")
     train_parser.add_argument("--input", default="data/synthetic")
     train_parser.add_argument("--out", default="data/model/anomaly")
-    train_parser.add_argument("--contamination", type=float, default=0.01)
+    train_parser.add_argument(
+        "--contamination",
+        type=float,
+        default=0.01,
+        help="IsolationForest offset (conformal p-values are shift-invariant)",
+    )
     train_parser.add_argument("--seed", type=int, default=42)
-    train_parser.add_argument("--target-fp-per-day", type=float, default=10.0)
+    train_parser.add_argument("--target-fp-per-day", type=float, default=5.0)
     train_parser.set_defaults(func=_cmd_train)
 
     score_parser = subparsers.add_parser("score", help="score snapshots")
@@ -1014,7 +1020,7 @@ def _build_parser() -> argparse.ArgumentParser:
     demo = subparsers.add_parser("demo", help="run the full synthetic pipeline")
     demo.add_argument("--workdir", default="data/demo")
     demo.add_argument("--seed", type=int, default=42)
-    demo.add_argument("--benign-runs", type=int, default=4)
+    demo.add_argument("--benign-runs", type=int, default=48)
     demo.add_argument("--attack-runs", type=int, default=4)
     demo.add_argument("--benign-minutes", type=int, default=60)
     demo.set_defaults(func=_cmd_demo)

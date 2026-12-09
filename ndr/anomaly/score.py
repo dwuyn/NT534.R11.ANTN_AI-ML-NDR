@@ -1,4 +1,4 @@
-"""Score feature snapshots with the trained D1 model."""
+"""Score feature snapshots with the trained D1 model and its benign calibration."""
 
 from __future__ import annotations
 
@@ -6,9 +6,8 @@ from pathlib import Path
 from typing import Sequence
 
 import joblib
-import numpy as np
 
-from ndr.anomaly.train import discover_runs
+from ndr.anomaly.train import discover_runs, raw_scores
 from ndr.contracts import (
     DetectionEvent,
     ModelInfo,
@@ -17,26 +16,9 @@ from ndr.contracts import (
     TopFeature,
 )
 from ndr.features.baseline import BaselineProfile, load_profile
+from ndr.features.calibration import BenignCalibrator, score_rows
 from ndr.features.conn import FEATURE_NAMES, FEATURE_SET_VERSION, build_snapshots
 from ndr.zeek import iter_conn_jsonl
-
-
-def _normalized_scores(
-    snapshots: Sequence, pipeline, metadata: ModelMetadata
-) -> np.ndarray:
-    matrix = np.asarray(
-        [
-            [snapshot.features[name] for name in metadata.features]
-            for snapshot in snapshots
-        ],
-        dtype=float,
-    )
-    raw = -pipeline.decision_function(matrix)
-    low = float(metadata.normalization["lo"])
-    high = float(metadata.normalization["hi"])
-    if high <= low:
-        high = low + 1.0
-    return np.clip((raw - low) / (high - low), 0.0, 1.0)
 
 
 def score_snapshots(
@@ -44,14 +26,21 @@ def score_snapshots(
     pipeline,
     metadata: ModelMetadata,
     baseline: BaselineProfile,
+    calibrator: BenignCalibrator,
 ) -> list[DetectionEvent]:
     if not snapshots:
         return []
 
-    scores = _normalized_scores(snapshots, pipeline, metadata)
+    raw = raw_scores(pipeline, snapshots, metadata.features)
+    ids = [snapshot.snapshot_id for snapshot in snapshots]
+    rows = score_rows(
+        calibrator,
+        calibrator.p_values(raw, ids),
+        metadata.threshold,
+        [True] * len(snapshots),
+    )
     events: list[DetectionEvent] = []
-    for snapshot, raw_score in zip(snapshots, scores):
-        score = float(raw_score)
+    for snapshot, row in zip(snapshots, rows):
         top = sorted(
             (
                 TopFeature(
@@ -83,14 +72,15 @@ def score_snapshots(
                     version=metadata.version,
                     type="anomaly",
                 ),
-                score=score,
+                score=row.score,
                 threshold=metadata.threshold,
-                is_alert=bool(score >= metadata.threshold),
+                is_alert=row.is_alert,
                 top_features=top,
                 entity=snapshot.entity,
                 window=snapshot.window,
                 uids=list(snapshot.context.get("uids", [])),
                 snapshot_id=snapshot.snapshot_id,
+                rarity=row.rarity,
             )
         )
     return events
@@ -110,12 +100,15 @@ def score(input_dir: Path, model_dir: Path, out_path: Path) -> list[DetectionEve
 
     baseline = load_profile(model_dir / "baseline.json")
     pipeline = joblib.load(model_dir / "model.joblib")
+    calibrator = BenignCalibrator.load(model_dir / "calibration.npz")
 
     events: list[DetectionEvent] = []
     for _, conn_path in discover_runs(input_dir):
         records = list(iter_conn_jsonl(conn_path))
         snapshots = build_snapshots(records, baseline)
-        events.extend(score_snapshots(snapshots, pipeline, metadata, baseline))
+        events.extend(
+            score_snapshots(snapshots, pipeline, metadata, baseline, calibrator)
+        )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as handle:

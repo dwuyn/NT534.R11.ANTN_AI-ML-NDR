@@ -15,6 +15,7 @@ from ndr.risk.engine import (
     write_alerts,
 )
 from ndr.risk.report import build_risk_report
+from ndr.splits import ordered_split
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.dns import generate_dns_corpus
 from ndr.synth.generate import generate
@@ -26,12 +27,13 @@ def test_risk_pipeline_end_to_end(tmp_path: Path) -> None:
     generate(
         out_dir=tmp_path / "d1" / "synthetic",
         seed=42,
-        benign_runs=4,
+        # 12 calibration runs = 0.5 day, enough for Fp = 5 FP/day.
+        benign_runs=48,
         attack_runs=4,
         benign_minutes=60,
     )
     train(
-        input_dir=tmp_path / "d1" / "synthetic",
+        ordered_split(tmp_path / "d1" / "synthetic"),
         out_dir=tmp_path / "d1" / "model",
         seed=42,
     )

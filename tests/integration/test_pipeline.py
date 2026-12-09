@@ -10,11 +10,18 @@ from ndr.anomaly.train import discover_runs, train
 from ndr.contracts import DetectionEvent
 from ndr.features.baseline import load_profile
 from ndr.features.conn import FEATURE_NAMES, build_snapshots
+from ndr.splits import ordered_split
 from ndr.synth.generate import generate
 from ndr.zeek import iter_conn_jsonl
 
-FAST_SCAN_RUN = "lab-04-attack_fast_scan-vertical_200_ports"
-SLOW_SCAN_RUN = "lab-05-attack_slow_scan-slow_40_conns"
+# One hour per benign run: the calibration section (ceil(n/4) runs) must span
+# at least 2/Fp days for the conformal threshold to resolve. 48 benign runs
+# give 12 calibration runs = 0.5 day at Fp = 5 FP/day.
+BENIGN_RUNS = 48
+
+
+def runs_by_scenario(corpus: Path) -> dict[str, str]:
+    return {run.scenario: run.run_id for run, _ in discover_runs(corpus)}
 
 
 @pytest.fixture(scope="module")
@@ -28,11 +35,11 @@ def synthetic_pipeline(tmp_path_factory: pytest.TempPathFactory) -> dict:
     generate(
         synthetic,
         seed=7,
-        benign_runs=4,
+        benign_runs=BENIGN_RUNS,
         attack_runs=4,
-        benign_minutes=30,
+        benign_minutes=60,
     )
-    metadata = train(synthetic, model, seed=7)
+    metadata = train(ordered_split(synthetic), model, seed=7)
     events = score(synthetic, model, detections_path)
     summary = build_report(detections_path, synthetic, report_path)
     return {
@@ -77,8 +84,9 @@ def test_synthetic_pipeline_end_to_end(synthetic_pipeline: dict) -> None:
         )
     assert len(events) == expected_snapshots
 
-    assert summary["runs"][FAST_SCAN_RUN]["detected"]
-    assert summary["runs"][SLOW_SCAN_RUN]["detected"]
+    run_ids = runs_by_scenario(synthetic)
+    assert summary["runs"][run_ids["attack_fast_scan"]]["detected"]
+    assert summary["runs"][run_ids["attack_slow_scan"]]["detected"]
 
     benign_windows = 0
     benign_alerts = 0
@@ -101,16 +109,44 @@ def test_synthetic_pipeline_end_to_end(synthetic_pipeline: dict) -> None:
     assert "FP/day" in report_text
 
 
+def test_d1_threshold_comes_from_calibration(tmp_path: Path) -> None:
+    corpus = tmp_path / "synth"
+    generate(
+        corpus,
+        seed=7,
+        benign_runs=BENIGN_RUNS,
+        attack_runs=4,
+    )
+    meta = train(ordered_split(corpus), tmp_path / "model", seed=7)
+    assert meta.scorer == "iforest"
+    assert 0.99 <= meta.threshold < 1.0
+    assert meta.calibration["windows_per_day"] > 0
+    events = score(corpus, tmp_path / "model", tmp_path / "d1.jsonl")
+    assert all(e.rarity is not None for e in events)
+    assert all(0.0 < e.rarity.p_value <= 1.0 for e in events)
+
+
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason=(
-        "D1 legacy calibrator under sliding windows; fixed by Task 5 "
-        "BenignCalibrator"
+        "D1 is corroboration-only (spec §5.5): its 6 exfil windows score "
+        "p≈0.06 against alpha≈0.00065, inside the held-out benign range"
     ),
 )
-def test_legacy_d1_calibrator_misses_exfil_and_beacon(
-    synthetic_pipeline: dict,
-) -> None:
-    summary = synthetic_pipeline["summary"]
-    assert summary["runs"]["lab-07-attack_exfil-burst_20_conns"]["detected"]
-    assert summary["runs"]["lab-06-attack_beacon-6s_interval"]["detected"]
+def test_d1_detects_exfil(synthetic_pipeline: dict) -> None:
+    run_ids = runs_by_scenario(synthetic_pipeline["synthetic"])
+    assert synthetic_pipeline["summary"]["runs"][run_ids["attack_exfil"]]["detected"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason=(
+        "D1 is corroboration-only (spec §5.5): its 9 beacon windows score "
+        "p≈0.07 against alpha≈0.00065, inside the held-out benign range"
+    ),
+)
+def test_d1_detects_beacon(synthetic_pipeline: dict) -> None:
+    run_ids = runs_by_scenario(synthetic_pipeline["synthetic"])
+    assert synthetic_pipeline["summary"]["runs"][run_ids["attack_beacon"]]["detected"]

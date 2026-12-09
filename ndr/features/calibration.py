@@ -130,14 +130,21 @@ class BenignCalibrator:
         }
 
     def save(self, path: Path) -> None:
-        np.savez(path, benign=self.benign, days=np.float64(self.days))
+        np.savez(
+            path,
+            benign=self.benign,
+            days=np.float64(self.days),
+            name=np.asarray(self.name),
+        )
 
     @classmethod
     def load(cls, path: Path) -> BenignCalibrator:
         with np.load(path) as data:
+            name = str(data["name"]) if "name" in data else "calibrator"
             return cls(
                 benign=np.asarray(data["benign"], dtype=float),
                 days=float(data["days"]),
+                name=name,
             )
 
     def _alpha(self, fp_budget_per_day: float, alpha_max: float) -> float:
@@ -160,3 +167,44 @@ def combine_p_values(*p: np.ndarray) -> np.ndarray:
         raise ValueError("combine_p_values needs at least one p-value array")
     arrays = [np.asarray(values, dtype=float) for values in p]
     return np.minimum(1.0, len(arrays) * np.stack(arrays).min(axis=0))
+
+
+@dataclass(frozen=True)
+class Scored:
+    """A detector score derived from a benign-percentile p-value."""
+
+    score: float
+    is_alert: bool
+    rarity: Rarity
+
+
+def score_rows(
+    cal: BenignCalibrator,
+    p: np.ndarray,
+    threshold: float,
+    guards: Sequence[bool],
+) -> list[Scored]:
+    """Turn conformal p-values into detector scores, alerts and rarity.
+
+    ``score = 1 - p`` per spec §4.2; a row alerts when its score reaches the
+    calibrated threshold *and* its business guard holds.
+    """
+
+    p_values = np.asarray(p, dtype=float)
+    if p_values.size != len(guards):
+        raise ValueError(
+            f"{cal.name}: p-values and guards differ in length "
+            f"({p_values.size} != {len(guards)})"
+        )
+    rows: list[Scored] = []
+    for p_value, guard in zip(p_values, guards):
+        value = float(p_value)
+        score = 1.0 - value
+        rows.append(
+            Scored(
+                score=score,
+                is_alert=bool(score >= threshold and guard),
+                rarity=cal.rarity(value),
+            )
+        )
+    return rows
