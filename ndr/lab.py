@@ -7,9 +7,10 @@ import json
 import math
 import re
 import shutil
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
 from pathlib import Path
+from typing import TextIO
 
 from ndr.anomaly.report import build_report
 from ndr.anomaly.score import score
@@ -131,11 +132,47 @@ def _parse_raw_event(path: Path, lineno: int, line: str) -> dict:
     return event
 
 
+class _BoundedLogWriters:
+    """Append-only run log writers with a bounded number of open files.
+
+    The D1 public corpus holds hundreds of runs; one handle per
+    (run, log type) would exceed the per-process file limit. Handles open
+    lazily in append mode and the least recently used is closed past
+    ``max_open``.
+    """
+
+    def __init__(self, out_dir: Path, max_open: int = 256) -> None:
+        if max_open < 1:
+            raise ValueError(f"max_open must be >= 1, got {max_open}")
+        self._out_dir = out_dir
+        self._max_open = max_open
+        self._handles: OrderedDict[tuple[str, str], TextIO] = OrderedDict()
+
+    def write(self, run_id: str, log_type: str, line: str) -> None:
+        key = (run_id, log_type)
+        handle = self._handles.pop(key, None)
+        if handle is None:
+            handle = (self._out_dir / run_id / f"{log_type}.jsonl").open(
+                "a", encoding="utf-8"
+            )
+        self._handles[key] = handle
+        handle.write(line)
+        if len(self._handles) > self._max_open:
+            _, oldest = self._handles.popitem(last=False)
+            oldest.close()
+
+    def close(self) -> None:
+        for handle in self._handles.values():
+            handle.close()
+        self._handles.clear()
+
+
 def prepare_lab_runs(
     raw_roots: Sequence[Path],
     manifest: Sequence[GroundTruthRun],
     out_dir: Path,
     require_events: bool = True,
+    max_open_files: int = 256,
 ) -> list[Path]:
     roots = [Path(root) for root in raw_roots]
     for root in roots:
@@ -156,75 +193,70 @@ def prepare_lab_runs(
     seen: set[tuple[str, str, str]] = set()
     files_found = False
 
+    for run in runs:
+        for log_type in LAB_LOG_TYPES:
+            (out_dir / run.run_id / f"{log_type}.jsonl").write_text(
+                "", encoding="utf-8"
+            )
+    writers = _BoundedLogWriters(out_dir, max_open=max_open_files)
     try:
-        with ExitStack() as stack:
-            handles = {
-                run.run_id: {
-                    log_type: stack.enter_context(
-                        (out_dir / run.run_id / f"{log_type}.jsonl").open(
-                            "w", encoding="utf-8"
-                        )
-                    )
-                    for log_type in LAB_LOG_TYPES
-                }
-                for run in runs
-            }
-
-            for root in roots:
-                for log_type, filenames in LAB_LOG_FILENAMES.items():
-                    for filename in filenames:
-                        path = root / filename
-                        if not path.is_file():
-                            continue
-                        files_found = True
-                        opener = gzip.open if path.suffix == ".gz" else open
-                        with opener(path, "rt", encoding="utf-8") as handle:
-                            for lineno, line in enumerate(handle, start=1):
-                                if not line.strip():
+        for root in roots:
+            for log_type, filenames in LAB_LOG_FILENAMES.items():
+                for filename in filenames:
+                    path = root / filename
+                    if not path.is_file():
+                        continue
+                    files_found = True
+                    opener = gzip.open if path.suffix == ".gz" else open
+                    with opener(path, "rt", encoding="utf-8") as handle:
+                        for lineno, line in enumerate(handle, start=1):
+                            if not line.strip():
+                                continue
+                            event = _parse_raw_event(path, lineno, line)
+                            timestamp = float(event["ts"])
+                            serialized = json.dumps(event, sort_keys=True)
+                            uid = event.get("uid")
+                            dedup_key = (
+                                uid
+                                if isinstance(uid, str) and uid
+                                else serialized
+                            )
+                            for run in runs:
+                                if not (
+                                    run.start_ts.timestamp()
+                                    <= timestamp
+                                    < run.end_ts.timestamp()
+                                ):
                                     continue
-                                event = _parse_raw_event(path, lineno, line)
-                                timestamp = float(event["ts"])
-                                serialized = json.dumps(event, sort_keys=True)
-                                uid = event.get("uid")
-                                dedup_key = (
-                                    uid
-                                    if isinstance(uid, str) and uid
-                                    else serialized
+                                key = (run.run_id, log_type, dedup_key)
+                                if key in seen:
+                                    continue
+                                seen.add(key)
+                                writers.write(
+                                    run.run_id, log_type, serialized + "\n"
                                 )
-                                for run in runs:
-                                    if not (
-                                        run.start_ts.timestamp()
-                                        <= timestamp
-                                        < run.end_ts.timestamp()
-                                    ):
-                                        continue
-                                    key = (run.run_id, log_type, dedup_key)
-                                    if key in seen:
-                                        continue
-                                    seen.add(key)
-                                    handles[run.run_id][log_type].write(
-                                        serialized + "\n"
-                                    )
-                                    counts[run.run_id] += 1
+                                counts[run.run_id] += 1
 
-            if not files_found:
-                raise ValueError(
-                    f"no supported Zeek log files under {', '.join(map(str, roots))}"
-                )
-            if require_events:
-                for run in runs:
-                    if counts[run.run_id] == 0:
-                        raise ValueError(
-                            f"{run.run_id}: no supported events in manifest window"
-                        )
+        if not files_found:
+            raise ValueError(
+                f"no supported Zeek log files under {', '.join(map(str, roots))}"
+            )
+        if require_events:
             for run in runs:
-                (out_dir / run.run_id / "run.json").write_text(
-                    run.model_dump_json(indent=2), encoding="utf-8"
-                )
+                if counts[run.run_id] == 0:
+                    raise ValueError(
+                        f"{run.run_id}: no supported events in manifest window"
+                    )
+        for run in runs:
+            (out_dir / run.run_id / "run.json").write_text(
+                run.model_dump_json(indent=2), encoding="utf-8"
+            )
     except Exception:
         if not existed and out_dir.exists():
             shutil.rmtree(out_dir, ignore_errors=True)
         raise
+    finally:
+        writers.close()
 
     return [out_dir / run.run_id for run in sorted(runs, key=lambda item: item.run_id)]
 

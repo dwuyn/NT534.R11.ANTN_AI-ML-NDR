@@ -48,7 +48,7 @@ from ndr.splits import ordered_split
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.brute import generate_brute_corpus
 from ndr.synth.dns import generate_dns_corpus
-from ndr.synth.generate import generate
+from ndr.synth.generate import D1_BENIGN_RUNS, generate
 from ndr.synth.lateral import generate_lateral_corpus
 from ndr.synth.malware import generate_malware_corpus
 from ndr.synth.scan import generate_scan_corpus
@@ -269,7 +269,7 @@ def _cmd_risk_demo(args: argparse.Namespace) -> int:
     generate(
         out_dir=workdir / "d1" / "synthetic",
         seed=args.seed,
-        benign_runs=48,
+        benign_runs=D1_BENIGN_RUNS,
         attack_runs=4,
         benign_minutes=60,
     )
@@ -723,7 +723,7 @@ def _build_parser() -> argparse.ArgumentParser:
     synth = subparsers.add_parser("synth", help="generate synthetic Zeek conn logs")
     synth.add_argument("--out", default="data/synthetic")
     synth.add_argument("--seed", type=int, default=42)
-    synth.add_argument("--benign-runs", type=int, default=4)
+    synth.add_argument("--benign-runs", type=int, default=D1_BENIGN_RUNS)
     synth.add_argument("--attack-runs", type=int, default=4)
     synth.add_argument("--benign-minutes", type=int, default=60)
     synth.set_defaults(func=_cmd_synth)
@@ -1020,7 +1020,7 @@ def _build_parser() -> argparse.ArgumentParser:
     demo = subparsers.add_parser("demo", help="run the full synthetic pipeline")
     demo.add_argument("--workdir", default="data/demo")
     demo.add_argument("--seed", type=int, default=42)
-    demo.add_argument("--benign-runs", type=int, default=48)
+    demo.add_argument("--benign-runs", type=int, default=D1_BENIGN_RUNS)
     demo.add_argument("--attack-runs", type=int, default=4)
     demo.add_argument("--benign-minutes", type=int, default=60)
     demo.set_defaults(func=_cmd_demo)

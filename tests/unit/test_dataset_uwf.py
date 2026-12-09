@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import csv
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
-from ndr.datasets import _prepare_uwf
+from ndr.contracts import GroundTruthRun
+from ndr.datasets import D1_UWF_BENIGN_RUNS, _d1_runs, _prepare_uwf
+from ndr.splits import observed_days, ordered_split
 
 HEADERS = [
     "community_id",
@@ -110,3 +113,64 @@ def test_uwf_conversion_dedup_and_runs(tmp_path: Path) -> None:
     assert attack.scenario == "port_scan"
     assert attack.attacker_ip == "10.0.0.1"
     assert attack.expected_detection == ["D2"]
+
+
+def _run_stub(run_id: str, seconds: int) -> GroundTruthRun:
+    start = 1_800_000_000.0
+    return GroundTruthRun(
+        run_id=run_id,
+        scenario="benign",
+        kind="benign",
+        variant="test",
+        start_ts=datetime.fromtimestamp(start, tz=UTC),
+        end_ts=datetime.fromtimestamp(start + seconds, tz=UTC),
+        tool="test",
+    )
+
+
+def _write_run_manifest(root: Path, run: GroundTruthRun) -> None:
+    run_dir = root / run.run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(run.model_dump_json(), encoding="utf-8")
+
+
+def test_d1_corpus_calibration_quarter_covers_two_over_fp_days(
+    tmp_path: Path,
+) -> None:
+    benign = tmp_path / "uwf" / "Benign"
+    recon = tmp_path / "uwf" / "Reconnaissance"
+    benign.mkdir(parents=True)
+    recon.mkdir(parents=True)
+    _write_csv(
+        benign / "part.csv",
+        [
+            _row(str(index * 600), f"b{index}", "none", "False")
+            for index in range(D1_UWF_BENIGN_RUNS + 5)
+        ],
+    )
+    _write_csv(
+        recon / "part.csv",
+        [
+            _row(str(1000 + index), f"r{index}", "Reconnaissance", "True")
+            for index in range(12)
+        ],
+    )
+
+    uwf = _prepare_uwf(tmp_path)
+    # D3/D5 benign windows mirror production durations (1200 s / 600 s).
+    d3_benign = [_run_stub(f"d3-benign-{index:02d}", 1200) for index in range(6)]
+    d5_benign = [_run_stub(f"d5-benign-{index:02d}", 600) for index in range(6)]
+    runs = _d1_runs(uwf, d3_benign, d5_benign)
+    assert len(runs) == D1_UWF_BENIGN_RUNS + 12
+
+    runs_dir = tmp_path / "d1"
+    for run in runs:
+        _write_run_manifest(runs_dir, run)
+    split = ordered_split(runs_dir)
+    calibration = [
+        GroundTruthRun.model_validate_json(
+            (path / "run.json").read_text(encoding="utf-8")
+        )
+        for path in split.calibration
+    ]
+    assert observed_days(calibration) >= 0.4

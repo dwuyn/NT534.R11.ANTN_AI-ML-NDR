@@ -14,6 +14,11 @@ from ndr.synth.scenarios import ATTACK_SPECS, BASE_TS, BENIGN_SPECS, RunSpec
 
 PROTO = "tcp"
 
+# D1 alerts at a threshold whose conformal resolution needs the calibration
+# quarter to span >= 2/F days. At F = 5 FP/day and one hour per run, 48 benign
+# runs give ceil(48/4) = 12 calibration runs = 0.5 day.
+D1_BENIGN_RUNS = 48
+
 
 def to_utc(timestamp: float) -> datetime:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc)
@@ -294,7 +299,7 @@ def write_run(
 def generate(
     out_dir: Path,
     seed: int = 42,
-    benign_runs: int = 4,
+    benign_runs: int = D1_BENIGN_RUNS,
     attack_runs: int = 4,
     benign_minutes: int = 60,
 ) -> list[Path]:

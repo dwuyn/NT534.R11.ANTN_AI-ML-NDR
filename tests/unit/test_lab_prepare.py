@@ -151,3 +151,31 @@ def test_prepare_rejects_non_empty_output(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="output directory must be empty"):
         prepare_lab_runs([raw], [_run("a", 10, 20)], out)
+
+
+def test_prepare_bounds_open_log_handles(tmp_path: Path) -> None:
+    """Many runs must not need one open handle per (run, log type)."""
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "conn.log").write_text(
+        "\n".join(
+            _event(timestamp, f"C{int(timestamp)}")
+            for timestamp in (10, 20, 30, 40)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    runs = [_run("a", 10, 20), _run("b", 20, 30), _run("c", 30, 41)]
+    out = tmp_path / "runs"
+    prepare_lab_runs([raw], runs, out, max_open_files=1)
+
+    assert [event["ts"] for event in _read_lines(out / "a" / "conn.jsonl")] == [10]
+    assert [event["ts"] for event in _read_lines(out / "b" / "conn.jsonl")] == [20]
+    assert [event["ts"] for event in _read_lines(out / "c" / "conn.jsonl")] == [
+        30,
+        40,
+    ]
+    for run in runs:
+        assert (out / run.run_id / "ftp.jsonl").is_file()

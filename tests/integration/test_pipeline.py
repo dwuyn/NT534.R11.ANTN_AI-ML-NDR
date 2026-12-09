@@ -11,13 +11,10 @@ from ndr.contracts import DetectionEvent
 from ndr.features.baseline import load_profile
 from ndr.features.conn import FEATURE_NAMES, build_snapshots
 from ndr.splits import ordered_split
-from ndr.synth.generate import generate
+from ndr.synth.generate import D1_BENIGN_RUNS, generate
 from ndr.zeek import iter_conn_jsonl
 
-# One hour per benign run: the calibration section (ceil(n/4) runs) must span
-# at least 2/Fp days for the conformal threshold to resolve. 48 benign runs
-# give 12 calibration runs = 0.5 day at Fp = 5 FP/day.
-BENIGN_RUNS = 48
+BENIGN_RUNS = D1_BENIGN_RUNS
 
 
 def runs_by_scenario(corpus: Path) -> dict[str, str]:

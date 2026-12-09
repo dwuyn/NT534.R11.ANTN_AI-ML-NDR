@@ -70,6 +70,10 @@ UWF_REQUIRED_COLUMNS = {
     "label_binary",
 }
 RUN_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+# D1 needs |B| >= 2/alpha, i.e. >= 2/F days of held-out benign calibration.
+# UWF buckets are 600 s, so 240 buckets = 40 h; with the 12 CIC benign runs the
+# calibration quarter is 63 runs = 10.5 h, above the 0.4 day needed at F = 5.
+D1_UWF_BENIGN_RUNS = 240
 
 
 @dataclass(frozen=True)
@@ -294,6 +298,20 @@ def _prepare_uwf(root: Path) -> UwfData:
             )
         )
     return UwfData(raw_root=raw_root, benign_runs=benign, attack_runs=attacks)
+
+
+def _d1_runs(
+    uwf: UwfData,
+    d3_benign: Sequence[GroundTruthRun],
+    d5_benign: Sequence[GroundTruthRun],
+) -> list[GroundTruthRun]:
+    """D1 corpus: capped UWF benign buckets plus CIC benign conn windows."""
+
+    return [
+        *uwf.benign_runs[:D1_UWF_BENIGN_RUNS],
+        *d3_benign,
+        *d5_benign,
+    ]
 
 
 def _replay_pcap(
@@ -1077,10 +1095,7 @@ def prepare_datasets(
                 f"D5 needs >=6 benign conn windows, got {len(d5_benign)}"
             )
 
-        # UWF provides 800+ ten-minute buckets; 60 is enough for D1's
-        # >=100-window requirement and keeps prepare_lab_runs below the
-        # per-process open-file limit.
-        d1_runs = [*uwf.benign_runs[:60], *d3_benign, *d5_benign]
+        d1_runs = _d1_runs(uwf, d3_benign, d5_benign)
         prepare_lab_runs(
             [uwf.raw_root, cic.tuesday_raw, cic.friday_raw],
             d1_runs,

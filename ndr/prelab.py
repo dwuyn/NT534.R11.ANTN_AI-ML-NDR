@@ -39,15 +39,12 @@ from ndr.splits import ordered_split
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.brute import generate_brute_corpus
 from ndr.synth.dns import generate_dns_corpus
-from ndr.synth.generate import generate
+from ndr.synth.generate import D1_BENIGN_RUNS, generate
 from ndr.synth.lateral import generate_lateral_corpus
 from ndr.synth.malware import generate_malware_corpus
 from ndr.synth.scan import generate_scan_corpus
 
 TARGET_FP_PER_DAY = 10.0
-# D1 is calibrated against held-out benign runs; 12 calibration runs (0.5 day,
-# Fp = 5/day) are the minimum that resolves the conformal threshold.
-D1_BENIGN_RUNS = 48
 D1_FP_PER_DAY = 5.0
 
 
