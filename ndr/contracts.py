@@ -180,6 +180,7 @@ class GroundTruthRun(StrictModel):
     attacker_ip: str | None = None
     victim_ip: str | None = None
     tool: str
+    source: str | None = None
     mitre_tactic: list[str] = Field(default_factory=list)
     mitre_technique: list[str] = Field(default_factory=list)
     expected_detection: list[str] = Field(default_factory=list)

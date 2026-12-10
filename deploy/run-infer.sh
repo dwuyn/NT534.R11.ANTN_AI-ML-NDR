@@ -8,7 +8,8 @@ mkdir -p "$WORK" /opt/ndr/zeek/current
 exec 9>/opt/ndr/state/infer.lock
 flock -n 9 || exit 0
 rsync -a --delete "$SENSOR_HOST:$SENSOR_LOGS/" /opt/ndr/zeek/current/
-# --window-minutes 10 is the emission slice; infer reads a 1 h lookback.
+# --window-minutes 10 is the emission slice; infer reads a 4200 s lookback
+# (1 h D5 confirmed window + the 10 min slice).
 docker run --rm --network host \
   --env-file /opt/ndr/ndr.env \
   -v /opt/ndr/zeek/current:/data/zeek/current:ro \

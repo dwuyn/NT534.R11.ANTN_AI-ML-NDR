@@ -85,7 +85,14 @@ CIC_ATTACK_MARGIN_SECONDS = 300
 CIC_ATTACK_GUARD_SECONDS = 900
 CIC_AUTH_GROUP_SECONDS = 300
 CIC_AUTH_MIN_GROUP = 3
-CIC_D3_BENIGN_RUNS = 2
+# One shared benign pool for D1/D3/D4/D5/D7. All clean blocks are used (four
+# is the minimum that still leaves train, calibration and report benign runs
+# under ordered_split's count-based split). Run IDs follow time order so the
+# split spreads morning and afternoon blocks across the three sections.
+CIC_BENIGN_BLOCKS = 4
+# D3 needs auth traffic in its benign pool; refuse a corpus with fewer than
+# two auth-rich blocks instead of training a detector without benign auth.
+CIC_D3_AUTH_BLOCKS = 2
 
 
 @dataclass(frozen=True)
@@ -269,6 +276,7 @@ def _prepare_uwf(root: Path) -> UwfData:
                 tool="uwf",
                 expected_detection=["D1"],
                 notes="UWF benign conn",
+                source="uwf",
             )
         )
     if not benign:
@@ -307,6 +315,7 @@ def _prepare_uwf(root: Path) -> UwfData:
                 ),
                 expected_detection=["D2"],
                 notes="UWF reconnaissance conn",
+                source="uwf",
             )
         )
     return UwfData(raw_root=raw_root, benign_runs=benign, attack_runs=attacks)
@@ -314,15 +323,13 @@ def _prepare_uwf(root: Path) -> UwfData:
 
 def _d1_runs(
     uwf: UwfData,
-    d3_benign: Sequence[GroundTruthRun],
-    d5_benign: Sequence[GroundTruthRun],
+    cic_benign: Sequence[GroundTruthRun],
 ) -> list[GroundTruthRun]:
-    """D1 corpus: capped UWF benign buckets plus CIC benign conn windows."""
+    """D1 corpus: capped UWF benign buckets plus the CIC benign blocks."""
 
     return [
         *uwf.benign_runs[:D1_UWF_BENIGN_RUNS],
-        *d3_benign,
-        *d5_benign,
+        *cic_benign,
     ]
 
 
@@ -385,13 +392,10 @@ def _cic_labels(csv_paths: Sequence[Path]) -> list[dict]:
                 except ValueError:
                     continue
                 label = (row.get("Label") or "").strip().lower()
-                if label not in {
-                    "benign",
-                    "ftp-patator",
-                    "ssh-patator",
-                    "bot",
-                    "portscan",
-                }:
+                # Keep every labelled flow: benign block selection must
+                # exclude all attack time, including labels no detector run
+                # is built from (DDoS, web attacks, infiltration, ...).
+                if not label:
                     continue
                 rows.append(
                     {
@@ -453,11 +457,19 @@ def _prepare_cic(root: Path, zeek: str) -> CicData:
             "tuesday", tuesday, required=("ssh", "ftp", "http")
         )
         friday_raw = day_raw("friday", friday, required=())
-        monday_pcap = _find_day_pcap(cic_dir, "monday")
+        # Monday is an all-benign day. Prefer the cached Zeek replay (the
+        # multi-GB PCAP is deleted after it is verified); replay it only when
+        # the PCAP is still present under the dataset root.
         monday_raw: Path | None = None
         monday_bounds: tuple[float, float] | None = None
-        if monday_pcap is not None:
-            monday_raw = day_raw("monday", monday_pcap, required=("http",))
+        cached_monday = cache_root / "monday"
+        if (cached_monday / "conn.log").is_file():
+            monday_raw = cached_monday
+        else:
+            monday_pcap = _find_day_pcap(cic_dir, "monday")
+            if monday_pcap is not None:
+                monday_raw = day_raw("monday", monday_pcap, required=("http",))
+        if monday_raw is not None:
             monday_bounds = _read_bounds(monday_raw)
         return CicData(
             tuesday_raw=tuesday_raw,
@@ -635,6 +647,7 @@ def _block_run(
         (),
         expected,
         notes,
+        source="cic-ids-2017",
     )
 
 
@@ -652,6 +665,8 @@ def _run(
     technique: Sequence[str],
     expected: Sequence[str],
     notes: str,
+    *,
+    source: str | None = None,
 ) -> GroundTruthRun:
     return GroundTruthRun(
         run_id=_safe_id(run_id),
@@ -663,6 +678,7 @@ def _run(
         attacker_ip=attacker,
         victim_ip=victim,
         tool=tool,
+        source=source,
         mitre_tactic=list(tactic),
         mitre_technique=list(technique),
         expected_detection=list(expected),
@@ -715,6 +731,7 @@ def _attack_windows(
                 technique,
                 expected,
                 f"CIC {token}",
+                source="cic-ids-2017",
             )
         )
     if not runs:
@@ -763,6 +780,7 @@ def _bot_runs(labels: Sequence[dict]) -> list[GroundTruthRun]:
                     ["T1071"],
                     ["D5"],
                     "CIC botnet",
+                    source="cic-ids-2017",
                 )
             )
     return runs
@@ -805,6 +823,7 @@ def _portscan_runs(labels: Sequence[dict]) -> list[GroundTruthRun]:
                 ["T1046"],
                 ["D2"],
                 "CIC PortScan",
+                source="cic-ids-2017",
             )
         )
     if not runs:
@@ -870,39 +889,6 @@ def _assert_attacker(run_dir: Path, attacker: str | None) -> None:
     raise ValueError(f"{run_dir}: attacker_ip {attacker} absent from logs")
 
 
-def _repair_attacker(run: GroundTruthRun, run_dir: Path) -> GroundTruthRun:
-    """Use the observed scan source when a CIC label uses a NAT address."""
-    stats: dict[str, tuple[set[int], set[str], int]] = {}
-    path = run_dir / "conn.jsonl"
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        obj = json.loads(line)
-        conn_id = obj.get("id") or {}
-        src = conn_id.get("orig_h") or obj.get("id.orig_h")
-        if not src:
-            continue
-        ports, hosts, count = stats.get(src, (set(), set(), 0))
-        ports.add(conn_id.get("resp_p") or obj.get("id.resp_p"))
-        hosts.add(conn_id.get("resp_h") or obj.get("id.resp_h"))
-        stats[src] = (ports, hosts, count + 1)
-    if not stats:
-        raise ValueError(f"{run_dir}: cannot repair attacker_ip")
-    source = max(
-        stats,
-        key=lambda item: (
-            len(stats[item][0]) * len(stats[item][1]),
-            len(stats[item][0]),
-            stats[item][2],
-        ),
-    )
-    repaired = run.model_copy(update={"attacker_ip": source})
-    (run_dir / "run.json").write_text(
-        repaired.model_dump_json(indent=2), encoding="utf-8"
-    )
-    return repaired
-
-
 def _prepare_mta(root: Path, out_d4: Path, zeek: str) -> list[GroundTruthRun]:
     root = Path(root).resolve()
     pcaps = sorted((root / "mta").glob("*.pcap"))
@@ -955,6 +941,7 @@ def _prepare_mta(root: Path, out_d4: Path, zeek: str) -> list[GroundTruthRun]:
                 ["T1105"],
                 ["D4"],
                 "MTA download",
+                source="mta",
             )
             run_dir = _materialize_one(raw_root, run, out_d4)
             with (run_dir / "intel.jsonl").open("w", encoding="utf-8") as handle:
@@ -1030,6 +1017,7 @@ def _prepare_dns(
                 ["T1048"] if attack else [],
                 ["D7"],
                 "GraphTunnel DNS",
+                source="graph-tunnel",
             )
             run_dir = _materialize_one(raw_root, run, out_d7)
             if attack:
@@ -1084,8 +1072,21 @@ def prepare_datasets(
         uwf = _prepare_uwf(root)
         cic = _prepare_cic(root, zeek)
 
-        tuesday_labels = _labels_between(cic.labels, cic.tuesday_bounds)
-        friday_labels = _labels_between(cic.labels, cic.friday_bounds)
+        day_bounds = (
+            (cic.monday_raw, cic.monday_bounds),
+            (cic.tuesday_raw, cic.tuesday_bounds),
+            (cic.friday_raw, cic.friday_bounds),
+        )
+        day_labels = {
+            raw_root: (
+                _labels_between(cic.labels, bounds)
+                if raw_root is not None and bounds is not None
+                else []
+            )
+            for raw_root, bounds in day_bounds
+        }
+        tuesday_labels = day_labels[cic.tuesday_raw]
+        friday_labels = day_labels[cic.friday_raw]
 
         d3_attacks = [
             *_attack_windows(
@@ -1107,84 +1108,68 @@ def prepare_datasets(
                 ["D3"],
             ),
         ]
-        # CIC benign runs are contiguous blocks outside every attack extent:
-        # short back-to-back slices left most 300 s windows truncated and let
-        # attack traffic leak into benign calibration. D3 additionally needs
-        # auth bursts inside its blocks; D5 takes the remaining blocks.
+        # CIC benign runs are contiguous blocks outside every attack extent
+        # (including labels no detector run uses, e.g. Friday DDoS). D3 needs
+        # auth bursts, and D1/D3/D4/D5/D7 all share the same four blocks so
+        # every split keeps benign runs in train, calibration and report.
         benign_candidates: list[tuple[Path, tuple[float, float]]] = []
-        for labels, bounds, raw_root in (
-            (tuesday_labels, cic.tuesday_bounds, cic.tuesday_raw),
-            (friday_labels, cic.friday_bounds, cic.friday_raw),
-        ):
+        for raw_root, bounds in day_bounds:
+            if raw_root is None or bounds is None:
+                continue
             benign_candidates.extend(
                 (raw_root, block)
-                for block in _benign_blocks(labels, bounds)
+                for block in _benign_blocks(day_labels[raw_root], bounds)
+            )
+        if len(benign_candidates) < CIC_BENIGN_BLOCKS:
+            raise ValueError(
+                f"CIC benign needs {CIC_BENIGN_BLOCKS} blocks, got "
+                f"{len(benign_candidates)}"
             )
         auth_maxima = {
             raw_root: _auth_group_max(raw_root)
             for raw_root in {candidate[0] for candidate in benign_candidates}
         }
-        d3_candidates = [
-            (raw_root, block)
-            for raw_root, block in benign_candidates
+        selected = sorted(
+            benign_candidates, key=lambda candidate: candidate[1][0]
+        )
+        auth_blocks = sum(
+            1
+            for raw_root, block in selected
             if _block_has_auth(block, auth_maxima[raw_root])
-        ]
-        if len(d3_candidates) < CIC_D3_BENIGN_RUNS:
+        )
+        if auth_blocks < CIC_D3_AUTH_BLOCKS:
             raise ValueError(
-                f"D3 needs {CIC_D3_BENIGN_RUNS} benign auth blocks, got "
-                f"{len(d3_candidates)}"
+                f"D3 needs {CIC_D3_AUTH_BLOCKS} auth-rich benign blocks, "
+                f"got {auth_blocks}"
             )
-        d3_selected = d3_candidates[:CIC_D3_BENIGN_RUNS]
-        d3_benign = [
+        cic_benign = [
             _block_run(
-                f"d3-benign-{index:02d}",
+                f"cic-benign-{index:02d}",
                 block[0],
                 block[1],
-                ["D3"],
-                "CIC benign auth",
+                [],
+                "CIC benign",
             )
-            for index, (_, block) in enumerate(d3_selected, start=1)
+            for index, (_, block) in enumerate(selected, start=1)
         ]
-        selected_blocks = {block for _, block in d3_selected}
-        d5_benign_candidates = [
-            (raw_root, block)
-            for raw_root, block in benign_candidates
-            if block not in selected_blocks
-        ]
+        cic_benign_sources = [raw_root for raw_root, _ in selected]
+
         _materialize_all(cic.tuesday_raw, d3_attacks, out_dir / "d3")
-        for (raw_root, _), run in zip(d3_selected, d3_benign):
+        for raw_root, run in zip(cic_benign_sources, cic_benign):
             _materialize_one(raw_root, run, out_dir / "d3")
         d3_paths = {
             run.run_id: out_dir / "d3" / run.run_id
-            for run in [*d3_attacks, *d3_benign]
+            for run in [*d3_attacks, *cic_benign]
         }
         for run in d3_attacks:
             _assert_attacker(d3_paths[run.run_id], run.attacker_ip)
-        d3_benign_paths = [d3_paths[run.run_id] for run in d3_benign]
-        if not all(_has_lines(path / "http.jsonl") for path in d3_benign_paths):
-            if cic.monday_raw is None or cic.monday_bounds is None:
-                raise ValueError(
-                    "D4 benign requires HTTP in CIC benign windows; "
-                    "provide the Monday PCAP"
-                )
-            monday_labels = _labels_between(cic.labels, cic.monday_bounds)
-            monday_blocks = _benign_blocks(monday_labels, cic.monday_bounds)
-            if len(monday_blocks) < 2:
-                raise ValueError(
-                    f"D4 benign needs 2 Monday blocks, got {len(monday_blocks)}"
-                )
-            for index, (start, end) in enumerate(monday_blocks[:2], start=1):
-                run = _block_run(
-                    f"d4-benign-{index}", start, end, ["D4"], "CIC benign"
-                )
-                path = _materialize_one(cic.monday_raw, run, out_dir / "d4")
-                if not _has_lines(path / "http.jsonl"):
-                    raise ValueError(
-                        f"{path}: D4 benign window has no HTTP events"
-                    )
-        else:
-            for path in d3_benign_paths:
-                _link_run(path, out_dir / "d4" / path.name)
+        d3_benign_paths = [d3_paths[run.run_id] for run in cic_benign]
+        if not any(_has_lines(path / "http.jsonl") for path in d3_benign_paths):
+            raise ValueError(
+                "D4 benign requires HTTP in at least one CIC benign block"
+            )
+        for path in d3_benign_paths:
+            _link_run(path, out_dir / "d4" / path.name)
 
         d5_attacks = _bot_runs(friday_labels)
         if len(d5_attacks) < 2:
@@ -1194,31 +1179,12 @@ def prepare_datasets(
         _materialize_all(cic.friday_raw, d5_attacks, out_dir / "d5")
         for run in d5_attacks:
             _assert_attacker(out_dir / "d5" / run.run_id, run.attacker_ip)
+        for raw_root, run in zip(cic_benign_sources, cic_benign):
+            _materialize_one(raw_root, run, out_dir / "d5")
 
-        d5_benign: list[GroundTruthRun] = []
-        for index, (raw_root, block) in enumerate(
-            d5_benign_candidates, start=1
-        ):
-            run = _block_run(
-                f"d5-benign-{index:02d}",
-                block[0],
-                block[1],
-                ["D5"],
-                "CIC benign conn",
-            )
-            try:
-                _materialize_one(raw_root, run, out_dir / "d5")
-            except ValueError:
-                continue
-            d5_benign.append(run)
-        if len(d5_benign) < 2:
-            raise ValueError(
-                f"D5 needs >=2 benign conn blocks, got {len(d5_benign)}"
-            )
-
-        d1_runs = _d1_runs(uwf, d3_benign, d5_benign)
+        d1_runs = _d1_runs(uwf, cic_benign)
         prepare_lab_runs(
-            [uwf.raw_root, cic.tuesday_raw, cic.friday_raw],
+            [uwf.raw_root, *dict.fromkeys(cic_benign_sources)],
             d1_runs,
             out_dir / "d1",
         )
@@ -1232,10 +1198,7 @@ def prepare_datasets(
         for run in d2_runs:
             raw = uwf.raw_root if run.run_id.startswith("uwf-") else cic.friday_raw
             path = _materialize_one(raw, run, out_dir / "d2")
-            if run.run_id.startswith("cic-portscan-"):
-                _repair_attacker(run, path)
-            else:
-                _assert_attacker(path, run.attacker_ip)
+            _assert_attacker(path, run.attacker_ip)
         for path in sorted((out_dir / "d1").iterdir()):
             if path.is_dir() and (path / "run.json").is_file():
                 _link_run(path, out_dir / "d2" / path.name)
@@ -1247,6 +1210,8 @@ def prepare_datasets(
             out_dir / "d6", seed=seed, benign_runs=140, attack_runs=18
         )
         _prepare_dns(root, out_dir / "d7", zeek)
+        for raw_root, run in zip(cic_benign_sources, cic_benign):
+            _materialize_one(raw_root, run, out_dir / "d7")
 
         runs = {key: _count_runs(out_dir / name) for key, name in DETECTOR_DIRS.items()}
         summary = {
@@ -1258,7 +1223,7 @@ def prepare_datasets(
                 "D4": "mta+cic-benign",
                 "D5": "cic-ids-2017",
                 "D6": "synthetic",
-                "D7": "graph-tunnel",
+                "D7": "graph-tunnel+cic",
             },
         }
         (out_dir / "summary.json").write_text(

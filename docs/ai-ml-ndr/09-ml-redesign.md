@@ -154,7 +154,7 @@ Chuyển từ tumbling sang **sliding**: window `W`, bước `H`. Snapshot lặp
 | D6 | src | 10m / 1m | 3 SMB/DCE | rule chuỗi + heuristic | có `ADMIN$`/`C$` write hoặc `svcctl/atsvc` |
 | D7 | (src, registered domain) | 5m / 1m | 10 query | lgbm lexical (public) + heuristic | `unique_subdomains ≥ 10` |
 
-`lookback` của `ndr infer` = W lớn nhất (1h).
+`lookback` của `ndr infer` = W lớn nhất (1h) + slice emit (600 s) = 4200 s: window confirmed đầu tiên kết thúc trong slice vẫn có đủ dữ liệu.
 
 ### 5.2 D2 scan, D3 brute — heuristic
 

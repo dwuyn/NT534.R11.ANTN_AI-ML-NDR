@@ -450,13 +450,13 @@ uv run ndr dataset-prep \
   --zeek scripts/zeek-docker
 ```
 
-QC từng run và từng nguồn (rows/log, tỷ lệ timestamp phân biệt, dòng trùng khít, tỷ lệ DNS request/response tách uid, tỷ lệ window phủ đủ):
+QC từng run và từng nguồn (rows/log, tỷ lệ timestamp phân biệt, dòng trùng khít, tỷ lệ DNS request/response tách uid, coverage window 300 s + gap nội bộ):
 
 ```bash
 uv run ndr dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json
 ```
 
-Run CIC là block liên tục ≥ 1 h (attack lấy cả khoảng tấn công ± 5 phút), không còn slice 5–10 phút: window 300 s gần như phủ đủ, và block benign/attack không chồng thời gian nên calibration/report tách theo thời gian. Ngưỡng QC: `distinct_ts < 0.5`, dòng trùng `> 0.01`, DNS split `> 0.2`, coverage `< 0.8`; nguồn vi phạm bị loại khỏi vai trò benign (ghi trong báo cáo), không dùng ngầm.
+Run CIC benign là pool gồm toàn bộ block sạch (tối thiểu 4) dùng chung cho D1/D3/D4/D5/D7 — 8 block Monday (toàn BENIGN) + 4 block Tuesday — run ID theo thời gian nên train/calibration/report trải đều sáng/chiều; attack lấy cả khoảng tấn công ± 5 phút. Block benign loại mọi nhãn attack trong CSV của ngày (kể cả DDoS Friday). Coverage = tỷ lệ window 300 s có ≥ 1 event, kèm `max_gap_seconds` (benign bị cờ nếu gap > 900 s); nguồn chấm theo `(source, variant)` để cờ attack không loại benign cùng dataset; ngưỡng QC: `distinct_ts < 0.5`, dòng trùng `> 0.01`, DNS split `> 0.2`, coverage `< 0.8`; nguồn vi phạm bị loại khỏi vai trò benign (ghi trong báo cáo), không dùng ngầm.
 
 ### 13.3. Training
 

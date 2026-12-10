@@ -154,7 +154,7 @@ def run_infer(
     in ``summary["missing_detectors"]`` and produce no detection file. When
     ``emit_start``/``emit_end`` are given only detections whose window ends in
     the half-open slice ``(emit_start, emit_end]`` are kept, so consecutive
-    cron runs do not repeat windows built from the one-hour lookback.
+    cron runs do not repeat windows built from the 4200 s lookback.
     """
 
     unknown = sorted(set(model_dirs) - set(MODEL_KEYS))
