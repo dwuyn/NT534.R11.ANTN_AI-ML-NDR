@@ -15,6 +15,7 @@ from ndr.features.windows import (
     WINDOW_HOP_SECONDS,
     WINDOW_SECONDS,
     group_windows,
+    select_window_pairs,
     window_type,
 )
 from ndr.zeek import ConnRecord
@@ -128,13 +129,25 @@ def build_snapshots(
     min_events: int = MIN_EVENTS,
     window_sec: int = WINDOW_SECONDS,
     hop_sec: int = WINDOW_HOP_SECONDS,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
-    for key, window_records in group_windows(
-        records, window_sec=window_sec, hop_sec=hop_sec
-    ):
-        if len(window_records) < min_events:
-            continue
+    pairs, total = select_window_pairs(
+        (
+            pair
+            for pair in group_windows(
+                records, window_sec=window_sec, hop_sec=hop_sec
+            )
+            if len(pair[1]) >= min_events
+        ),
+        limit,
+        seed,
+    )
+    if stats is not None:
+        stats["total_windows"] = total
+    for key, window_records in pairs:
         start = key.start_ts
         snapshots.append(
             FeatureSnapshot(

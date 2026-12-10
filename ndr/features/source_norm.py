@@ -111,30 +111,30 @@ class SourceNormalizer:
     def transform(
         self, environment: str, features: Mapping[str, float]
     ) -> dict[str, float]:
-        """Rank-transform one window inside its own environment's benign table."""
+        """Rank-transform one window inside its own environment's benign table.
 
-        table = self.tables.get(environment)
-        if table is None:
-            raise KeyError(
-                f"no benign normalization table for environment "
-                f"{environment!r} (seen: {', '.join(self.environments()) or 'none'})"
-            )
+        A single observation draws one value inside its tied block, exactly
+        like a row of :meth:`transform_matrix`.
+        """
+
         missing = [name for name in self.feature_names if name not in features]
         if missing:
             raise ValueError(
                 f"features for {environment!r} missing: {', '.join(missing)}"
             )
-        transformed: dict[str, float] = {}
-        for name in self.feature_names:
-            value = float(features[name])
-            if not np.isfinite(value):
-                raise ValueError(
-                    f"non-finite {name}={value!r} for environment {environment!r}"
-                )
-            transformed[name] = self._percentile(
-                environment, name, table[name], value
+        matrix = np.asarray(
+            [[float(features[name]) for name in self.feature_names]],
+            dtype=float,
+        )
+        if not np.all(np.isfinite(matrix)):
+            raise ValueError(
+                f"non-finite feature value for environment {environment!r}"
             )
-        return transformed
+        transformed = self.transform_matrix(environment, matrix)[0]
+        return {
+            name: float(transformed[position])
+            for position, name in enumerate(self.feature_names)
+        }
 
     def transform_matrix(
         self, environment: str, matrix: np.ndarray
@@ -178,7 +178,7 @@ class SourceNormalizer:
             positions = np.flatnonzero(tied)
             draws = rng.random(positions.size)
             transformed[positions, position] = (
-                low[positions] + draws
+                low[positions] + draws * (high[positions] - low[positions])
             ) / total
         return transformed
 

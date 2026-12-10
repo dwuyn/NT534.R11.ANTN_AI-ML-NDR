@@ -14,6 +14,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
+from ndr.features.windows import select_window_pairs
 from ndr.zeek import (
     iter_dce_rpc_jsonl,
     iter_smb_files_jsonl,
@@ -424,11 +425,23 @@ def build_lateral_snapshots(
     events: Iterable[LateralEvent],
     baseline: LateralBaselineProfile,
     min_events: int = LATERAL_MIN_EVENTS,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
-    for key, window_events in group_lateral_windows(events):
-        if len(window_events) < min_events:
-            continue
+    pairs, total = select_window_pairs(
+        (
+            pair
+            for pair in group_lateral_windows(events)
+            if len(pair[1]) >= min_events
+        ),
+        limit,
+        seed,
+    )
+    if stats is not None:
+        stats["total_windows"] = total
+    for key, window_events in pairs:
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(

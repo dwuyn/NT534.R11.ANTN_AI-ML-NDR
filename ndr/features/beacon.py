@@ -17,6 +17,7 @@ from ndr.features.windows import (
     BEACON_WINDOW_HOP_SECONDS,
     BEACON_WINDOW_SECONDS,
     group_host_pair_windows,
+    select_window_pairs,
     window_type,
 )
 from ndr.zeek import ConnRecord
@@ -271,13 +272,25 @@ def build_beacon_snapshots(
     window_sec: int = BEACON_WINDOW_SECONDS,
     hop_sec: int = BEACON_WINDOW_HOP_SECONDS,
     level: str | None = None,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
-    for key, window_records in group_host_pair_windows(
-        records, window_sec=window_sec, hop_sec=hop_sec
-    ):
-        if len(window_records) < min_events:
-            continue
+    pairs, total = select_window_pairs(
+        (
+            pair
+            for pair in group_host_pair_windows(
+                records, window_sec=window_sec, hop_sec=hop_sec
+            )
+            if len(pair[1]) >= min_events
+        ),
+        limit,
+        seed,
+    )
+    if stats is not None:
+        stats["total_windows"] = total
+    for key, window_records in pairs:
         context: dict = {
             "conn_count": len(window_records),
             "uids": sorted({record.uid for record in window_records})[:100],

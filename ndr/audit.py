@@ -163,44 +163,115 @@ class DetectorSpec:
     notes: str = ""
 
 
-def _build_conn(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+def _build_conn(
+    run_dir: Path,
+    baseline,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
+) -> list[FeatureSnapshot]:
     return build_snapshots(
-        iter_conn_jsonl(run_dir / "conn.jsonl"), baseline
+        iter_conn_jsonl(run_dir / "conn.jsonl"),
+        baseline,
+        limit=limit,
+        seed=seed,
+        stats=stats,
     )
 
 
-def _build_scan(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+def _build_scan(
+    run_dir: Path,
+    baseline,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
+) -> list[FeatureSnapshot]:
     return build_scan_snapshots(
-        list(iter_conn_jsonl(run_dir / "conn.jsonl")), baseline
+        iter_conn_jsonl(run_dir / "conn.jsonl"),
+        baseline,
+        limit=limit,
+        seed=seed,
+        stats=stats,
     )
 
 
-def _build_brute(run_dir: Path, baseline) -> list[FeatureSnapshot]:
-    return build_brute_snapshots(load_auth_records(run_dir), baseline)
+def _build_brute(
+    run_dir: Path,
+    baseline,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
+) -> list[FeatureSnapshot]:
+    return build_brute_snapshots(
+        load_auth_records(run_dir),
+        baseline,
+        limit=limit,
+        seed=seed,
+        stats=stats,
+    )
 
 
-def _build_malware(run_dir: Path, baseline) -> list[FeatureSnapshot]:
-    return build_download_snapshots(run_dir, baseline)
+def _build_malware(
+    run_dir: Path,
+    baseline,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
+) -> list[FeatureSnapshot]:
+    return build_download_snapshots(
+        run_dir, baseline, limit=limit, seed=seed, stats=stats
+    )
 
 
-def _build_beacon(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+def _build_beacon(
+    run_dir: Path,
+    baseline,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
+) -> list[FeatureSnapshot]:
     return build_beacon_snapshots(
-        list(iter_conn_jsonl(run_dir / "conn.jsonl")),
+        iter_conn_jsonl(run_dir / "conn.jsonl"),
         baseline,
         min_events=BEACON_MIN_EVENTS,
         window_sec=BEACON_WINDOW_SECONDS,
         hop_sec=BEACON_WINDOW_HOP_SECONDS,
         level="suspicion",
+        limit=limit,
+        seed=seed,
+        stats=stats,
     )
 
 
-def _build_lateral(run_dir: Path, baseline) -> list[FeatureSnapshot]:
-    return build_lateral_snapshots(load_lateral_events(run_dir), baseline)
+def _build_lateral(
+    run_dir: Path,
+    baseline,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
+) -> list[FeatureSnapshot]:
+    return build_lateral_snapshots(
+        load_lateral_events(run_dir),
+        baseline,
+        limit=limit,
+        seed=seed,
+        stats=stats,
+    )
 
 
-def _build_dns(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+def _build_dns(
+    run_dir: Path,
+    baseline,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
+) -> list[FeatureSnapshot]:
     return build_dns_snapshots(
-        list(iter_dns_jsonl(run_dir / "dns.jsonl")), baseline
+        iter_dns_jsonl(run_dir / "dns.jsonl"),
+        baseline,
+        limit=limit,
+        seed=seed,
+        stats=stats,
     )
 
 
@@ -767,6 +838,12 @@ def _assign_roles(
     for source, source_entries in sorted(by_source.items()):
         benign = [entry for entry in source_entries if entry.run.kind == "benign"]
         attack = [entry for entry in source_entries if entry.run.kind == "attack"]
+        eligible_attack = [
+            entry
+            for entry in attack
+            if not entry.run.expected_detection
+            or detector in entry.run.expected_detection
+        ]
         qc_failed_benign = any(entry.flags for entry in benign)
         qc_failed_attack = any(entry.flags for entry in attack)
         hard_negative = [entry for entry in benign if entry.hard_negative]
@@ -790,12 +867,13 @@ def _assign_roles(
             "runs": len(source_entries),
             "benign_runs": len(benign),
             "attack_runs": len(attack),
+            "eligible_attack_runs": len(eligible_attack),
             "hard_negative_runs": len(hard_negative),
             "attack_only": not benign,
             "qc_failed_benign": qc_failed_benign,
             "qc_failed_attack": qc_failed_attack,
             "benign_role": benign_role,
-            "single_class": not benign or not attack,
+            "single_class": not benign or not eligible_attack,
             "environment_inferred": any(
                 entry.environment_inferred for entry in source_entries
             ),
@@ -823,14 +901,6 @@ def _assign_roles(
 # ---------------------------------------------------------------------------
 
 
-def _sample_indices(count: int, cap: int | None, seed: int, run_id: str) -> tuple[np.ndarray, bool]:
-    if cap is None or count <= cap:
-        return np.arange(count), False
-    rng = np.random.default_rng(seed ^ zlib.crc32(run_id.encode("utf-8")))
-    indices = np.sort(rng.choice(count, size=cap, replace=False))
-    return indices, True
-
-
 def _build_features(
     spec: DetectorSpec,
     entry: RunEntry,
@@ -839,11 +909,16 @@ def _build_features(
     cap: int | None,
     baseline_note: str = "source_benign_leave_one_run_out",
 ) -> RunFeatures:
-    snapshots = spec.build(entry.run_dir, baseline)
-    total = len(snapshots)
-    indices, sampled = _sample_indices(total, cap, seed, entry.run.run_id)
-    if sampled:
-        snapshots = [snapshots[int(index)] for index in indices]
+    stats: dict = {}
+    snapshots = spec.build(
+        entry.run_dir,
+        baseline,
+        limit=cap,
+        seed=seed ^ zlib.crc32(entry.run.run_id.encode("utf-8")),
+        stats=stats,
+    )
+    total = int(stats.get("total_windows", len(snapshots)))
+    sampled = total > len(snapshots)
     names = spec.feature_names
     if snapshots:
         x = np.asarray(
@@ -1695,22 +1770,29 @@ def _loso(
             # Each calibration run is scored with a baseline that excludes its
             # own contribution: fitting the target table on itself would leak
             # that run's rarity into its own p-value.
+            pooled_other = [
+                contributions[run.run_id]
+                for run in benign_runs
+                if run.source != source and run.run_id in contributions
+            ]
             calibration = []
+            calibration_note = "target_calibration_half_leave_one_run_out"
             for run in calibration_base:
                 others = [
                     contribution
                     for run_id, contribution in half_contributions
                     if run_id != run.run_id
                 ]
+                note = calibration_note
+                if not others and pooled_other:
+                    # A single-run calibration half has no history of its
+                    # own; pooling other environments avoids constant rarity.
+                    others = pooled_other
+                    note = "other_environments_pooled"
                 baseline = combine_baselines(others, spec.empty_baseline)
                 calibration.append(
                     _build_features(
-                        spec,
-                        run.entry,
-                        baseline,
-                        seed,
-                        cap,
-                        "target_calibration_half_leave_one_run_out",
+                        spec, run.entry, baseline, seed, cap, note
                     )
                 )
             rebuilt.update({run.run_id: run for run in calibration})
@@ -1727,6 +1809,9 @@ def _loso(
                 ),
                 "test_windows": sum(run.x.shape[0] for run in test_benign),
                 "attack_runs": len(target_attack),
+                "calibration_baseline": (
+                    calibration[0].baseline_note if calibration else None
+                ),
             }
             if spec.heuristic is not None:
                 rotation["heuristic"] = _evaluate_arm(

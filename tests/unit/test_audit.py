@@ -605,3 +605,113 @@ def test_qc_flags_are_found_in_a_parent_qc_json(tmp_path: Path) -> None:
     flags = _qc_flag_map([child], [run_dir])
 
     assert flags[str(run_dir.resolve())] == ("duplicate_capture",)
+
+
+def test_loso_single_run_calibration_half_uses_pooled_baseline(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "runs"
+    root.mkdir()
+    for source, prefix in (("two", "10.7"), ("other", "10.8")):
+        for index in range(2):
+            start = BASE_TS + index * 7200
+            _write_run(
+                root,
+                f"{source}-benign-{index}",
+                kind="benign",
+                source=source,
+                variant=f"{source}-browsing",
+                tool="benign",
+                start=start,
+                rows=_conn_rows(
+                    start, HOUR, src=f"{prefix}.0.{index + 1}"
+                ),
+            )
+    _write_run(
+        root,
+        "scanner",
+        kind="attack",
+        source="other",
+        variant="other-scan",
+        tool="nmap",
+        start=BASE_TS,
+        seconds=600.0,
+        attacker="10.8.0.66",
+        rows=_conn_rows(BASE_TS, 600.0, src="10.8.0.66", attacker=True),
+    )
+
+    report = run_audit(
+        "D2",
+        [root],
+        tmp_path / "audit",
+        folds=2,
+        fp_budget_per_day=50.0,
+    )
+
+    direction = next(
+        direction
+        for direction in report["leave_one_source_out"]["directions"]
+        if direction["source"] == "two"
+    )
+    assert direction["rotations"]
+    assert all(
+        rotation["calibration_baseline"] == "other_environments_pooled"
+        for rotation in direction["rotations"]
+    )
+
+
+def test_features_are_computed_only_for_sampled_window_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ndr.audit import DETECTORS as SPECS
+    from ndr.audit import RunEntry, _build_features
+    from ndr.contracts import GroundTruthRun
+    import ndr.features.scan as scan_module
+
+    run_dir = tmp_path / "dense"
+    run_dir.mkdir()
+    rows = _conn_rows(BASE_TS, 3600.0, src="10.9.0.1", step=2.0)
+    (run_dir / "conn.jsonl").write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    run = GroundTruthRun(
+        run_id="dense",
+        scenario="benign",
+        kind="benign",
+        variant="dense-browsing",
+        start_ts=_utc(BASE_TS),
+        end_ts=_utc(BASE_TS + 3600),
+        tool="benign",
+        source="dense",
+    )
+    (run_dir / "run.json").write_text(run.model_dump_json(), encoding="utf-8")
+    entry = RunEntry(
+        run=run,
+        run_dir=run_dir,
+        source="dense",
+        dataset="dense",
+        family="dense-browsing",
+        tool="benign",
+        flags=(),
+        hard_negative=False,
+        role="benign",
+    )
+    computed: list[int] = []
+    original = scan_module.compute_scan_features
+
+    def counting(records, baseline, window_sec=300):
+        computed.append(len(records))
+        return original(records, baseline, window_sec)
+
+    monkeypatch.setattr(scan_module, "compute_scan_features", counting)
+    spec = SPECS["D2"]
+
+    built = _build_features(
+        spec, entry, spec.baseline(run_dir), seed=7, cap=5
+    )
+
+    assert 0 < len(computed) <= 5
+    assert built.x.shape[0] == len(computed)
+    assert built.total_windows > built.x.shape[0]
+    assert built.sampled is True

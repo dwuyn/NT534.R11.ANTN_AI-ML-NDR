@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import random
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Iterable, Iterator, Literal
+from typing import Literal
 
 from ndr.zeek import ConnRecord, DnsRecord
 
@@ -141,3 +143,34 @@ def group_dns_windows(
         buckets, key=lambda item: (item.start_ts, item.src_ip, item.parent_domain)
     ):
         yield key, sorted(buckets[key], key=lambda record: (record.ts, record.uid))
+
+
+def select_window_pairs(
+    pairs: Iterable[tuple[object, list]],
+    limit: int | None,
+    seed: int,
+) -> tuple[list[tuple[object, list]], int]:
+    """Reservoir-sample window keys before any feature computation.
+
+    A multi-day conn log can produce millions of windows; building every
+    ``FeatureSnapshot`` first and sampling afterwards makes peak memory
+    unbounded. Sampling the ``(key, records)`` pairs keeps at most ``limit``
+    record lists alive, and returns the pre-sampling window count so the
+    audit can scale the observation days.
+    """
+
+    if limit is None or limit <= 0:
+        items = list(pairs)
+        return items, len(items)
+    rng = random.Random(seed)
+    reservoir: list[tuple[object, list]] = []
+    total = 0
+    for item in pairs:
+        total += 1
+        if len(reservoir) < limit:
+            reservoir.append(item)
+        else:
+            position = rng.randrange(total)
+            if position < limit:
+                reservoir[position] = item
+    return reservoir, total

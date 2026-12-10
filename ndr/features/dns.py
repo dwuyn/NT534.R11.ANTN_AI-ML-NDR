@@ -16,6 +16,7 @@ from ndr.features.windows import (
     DNS_WINDOW_HOP_SECONDS,
     DNS_WINDOW_SECONDS,
     group_dns_windows,
+    select_window_pairs,
     window_type,
 )
 from ndr.zeek import DnsRecord
@@ -253,13 +254,25 @@ def build_dns_snapshots(
     min_events: int = DNS_MIN_EVENTS,
     window_sec: int = DNS_WINDOW_SECONDS,
     hop_sec: int = DNS_WINDOW_HOP_SECONDS,
+    limit: int | None = None,
+    seed: int = 0,
+    stats: dict | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
-    for key, window_records in group_dns_windows(
-        records, window_sec=window_sec, hop_sec=hop_sec
-    ):
-        if len(window_records) < min_events:
-            continue
+    pairs, total = select_window_pairs(
+        (
+            pair
+            for pair in group_dns_windows(
+                records, window_sec=window_sec, hop_sec=hop_sec
+            )
+            if len(pair[1]) >= min_events
+        ),
+        limit,
+        seed,
+    )
+    if stats is not None:
+        stats["total_windows"] = total
+    for key, window_records in pairs:
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(

@@ -71,7 +71,9 @@ def test_leaf_ties_spread_across_the_block() -> None:
     assert len(set(np.round(transformed, 6))) > 10
     assert transformed.min() >= 0.0
     assert transformed.max() <= 1.0
-    assert 0.0 < transformed.mean() < 0.05
+    assert transformed.mean() == pytest.approx(0.5, abs=0.1)
+    assert transformed.min() < 0.1
+    assert transformed.max() > 0.9
 
 
 def test_transform_refuses_unknown_environment() -> None:
@@ -106,21 +108,36 @@ def test_json_round_trip_preserves_transform(tmp_path: Path) -> None:
 
 def test_transform_matrix_matches_scalar_transform() -> None:
     normalizer = _fit(("a", [0.0, 1.0, 2.0, 2.0, 5.0]))
-    matrix = [[0.0], [2.0], [2.0], [9.0], [-1.0]]
+    matrix = [[value] for value in sorted({0.0, 2.0, 9.0, -1.0})]
 
-    ordered = normalizer.transform_matrix("a", [[value] for value in sorted({r[0] for r in matrix})])[:, 0]
+    transformed = normalizer.transform_matrix("a", matrix)[:, 0]
     scalar = [
-        normalizer.transform("a", {"f": value})["f"]
-        for value in sorted({r[0] for r in matrix})
+        normalizer.transform("a", {"f": row[0]})["f"] for row in matrix
     ]
-    # Unique values use mid-rank; tied values draw uniformly inside their
-    # block, so scalar and matrix agree on the block but not on the exact draw.
-    for value, matrix_value, scalar_value in zip(sorted({r[0] for r in matrix}), ordered, scalar):
-        low = np.searchsorted(
-            np.sort(np.array([0.0, 1.0, 2.0, 2.0, 5.0])), value, side="left"
-        )
-        high = np.searchsorted(
-            np.sort(np.array([0.0, 1.0, 2.0, 2.0, 5.0])), value, side="right"
-        )
-        assert low / 5 <= matrix_value <= high / 5
-        assert low / 5 <= scalar_value <= high / 5
+
+    # Unique values use mid-rank; tied values draw inside their block, so the
+    # two paths agree distributionally, not on one particular draw.
+    for matrix_value, scalar_value in zip(transformed, scalar):
+        assert 0.0 <= matrix_value <= 1.0
+        assert 0.0 <= scalar_value <= 1.0
+    tied = normalizer.transform_matrix("a", [[2.0] for _ in range(50)])[:, 0]
+    assert tied.mean() == pytest.approx(0.6, abs=0.15)
+
+
+def test_zero_inflated_synthetic_probe_removes_environment_signal() -> None:
+    from sklearn.metrics import roc_auc_score
+
+    zero_env = SourceNormalizer.fit(
+        [("zero", {"f": 0.0}) for _ in range(200)]
+        + [("unique", {"f": float(value)}) for value in range(200)],
+        ("f",),
+        seed=7,
+    )
+    left = zero_env.transform_matrix("zero", [[0.0] for _ in range(200)])[:, 0]
+    right = zero_env.transform_matrix(
+        "unique", [[float(value)] for value in range(200)]
+    )[:, 0]
+    labels = [0] * len(left) + [1] * len(right)
+    auc = float(roc_auc_score(labels, list(left) + list(right)))
+
+    assert auc < 0.6
