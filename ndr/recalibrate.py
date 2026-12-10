@@ -38,8 +38,10 @@ MODEL_NAMES = {
     "anomaly_iforest": "D1",
     "scan_heuristic": "D2",
     "brute_heuristic": "D3",
+    "malware_heuristic": "D4",
     "malware_lgbm": "D4",
     "beaconing_heuristic_iforest": "D5",
+    "lateral_rule": "D6",
     "lateral_lgbm": "D6",
     "dns_tunnel_lgbm": "D7",
 }
@@ -332,19 +334,23 @@ def _recalibrate_d4(
     out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
     budget: float,
 ) -> tuple[ModelMetadata, int]:
-    from ndr.features.lgbm import raw_scores
+    from ndr.features.heuristics import malware_contributions, raw_score
     from ndr.features.malware import (
-        MALWARE_FEATURE_NAMES,
         build_download_snapshots,
         load_download_profile,
     )
 
     profile = load_download_profile(out_dir / "download_baseline.json")
-    lgbm = joblib.load(out_dir / "lgbm.joblib")
     snapshots = []
     for _, run_dir in runs:
         snapshots.extend(build_download_snapshots(run_dir, profile))
-    raw = raw_scores(lgbm, _matrix(snapshots, MALWARE_FEATURE_NAMES))
+    raw = np.asarray(
+        [
+            raw_score(malware_contributions(snapshot.features))
+            for snapshot in snapshots
+        ],
+        dtype=float,
+    )
     calibrator, threshold = _fit("D4", raw, [run for run, _ in runs], budget)
     calibrator.save(out_dir / "calibration.npz")
     metadata = metadata.model_copy(
@@ -466,16 +472,14 @@ def _recalibrate_d6(
     out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
     budget: float,
 ) -> tuple[ModelMetadata, int]:
+    from ndr.features.heuristics import lateral_contributions, raw_score
     from ndr.features.lateral import (
-        LATERAL_FEATURE_NAMES,
         build_lateral_snapshots,
         load_lateral_events,
         load_lateral_profile,
     )
-    from ndr.features.lgbm import raw_scores
 
     profile = load_lateral_profile(out_dir / "lateral_baseline.json")
-    lgbm = joblib.load(out_dir / "lgbm.joblib")
     min_events = int(metadata.training.get("min_events", 3))
     snapshots = []
     for _, run_dir in runs:
@@ -484,7 +488,13 @@ def _recalibrate_d6(
                 load_lateral_events(run_dir), profile, min_events=min_events
             )
         )
-    raw = raw_scores(lgbm, _matrix(snapshots, LATERAL_FEATURE_NAMES))
+    raw = np.asarray(
+        [
+            raw_score(lateral_contributions(snapshot.features))
+            for snapshot in snapshots
+        ],
+        dtype=float,
+    )
     calibrator, threshold = _fit("D6", raw, [run for run, _ in runs], budget)
     calibrator.save(out_dir / "calibration.npz")
     metadata = metadata.model_copy(

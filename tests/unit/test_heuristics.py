@@ -6,6 +6,7 @@ import pytest
 
 from ndr.beacon.model import component_contributions
 from ndr.features.heuristics import (
+    MALWARE_RARITY_CAP,
     beacon_contributions,
     beacon_novelty,
     beacon_novelty_contributions,
@@ -13,6 +14,10 @@ from ndr.features.heuristics import (
     brute_guard,
     dns_contributions,
     dns_guard,
+    lateral_contributions,
+    lateral_guard,
+    malware_contributions,
+    malware_guard,
     raw_score,
     scan_contributions,
     scan_guard,
@@ -112,3 +117,55 @@ def test_component_contributions_keep_terms_without_a_range() -> None:
         {"novelty": {"dst_rarity": 4.0}}, {"novelty": 0.0}
     )
     assert scaled == {"dst_rarity": 4.0}
+
+
+def test_malware_contributions_cap_rarity_weight_payload() -> None:
+    f = {
+        "host_rarity": 12.0,
+        "user_agent_rarity": 9.0,
+        "file_ext_executable": 1.0,
+        "file_ext_script": 0.0,
+        "mime_exec": 1.0,
+        "content_type_mismatch": 1.0,
+        "first_seen_file": 1.0,
+        "url_payload_novel": 0.0,
+        "host_ip_novel": 1.0,
+        "ua_given_host_novel": 0.0,
+    }
+    contributions = malware_contributions(f)
+    assert contributions["host_rarity"] == MALWARE_RARITY_CAP
+    assert contributions["user_agent_rarity"] == MALWARE_RARITY_CAP
+    assert contributions["mime_exec"] == 2.0
+    assert contributions["content_type_mismatch"] == 2.0
+    assert contributions["host_ip_novel"] == 1.0
+    assert malware_guard(f) is True
+
+
+def test_lateral_contributions_chain_dominates_and_guard() -> None:
+    f = {
+        "psexec_chain": 1.0,
+        "exec_without_write": 0.0,
+        "service_binary_write_count": 1.0,
+        "admin_connect": 1.0,
+        "svc_creation_count": 1.0,
+        "task_creation_count": 0.0,
+        "wmi_exec_count": 0.0,
+        "wmi_event_count": 0.0,
+        "dcom_activate": 0.0,
+        "atsvc_count": 0.0,
+        "psexec_pipe": 1.0,
+        "new_host_pair_count": 2.0,
+        "dst_criticality": 0.0,
+    }
+    contributions = lateral_contributions(f)
+    assert contributions["psexec_chain"] == 3.0
+    assert contributions["exec_without_write"] == 0.0
+    assert raw_score(contributions) == pytest.approx(3 + 2 + 1 + 2 + 1 + 1)
+    assert lateral_guard(f) is True
+
+    benign = dict(f)
+    benign.update(
+        psexec_chain=0.0, service_binary_write_count=0.0, admin_connect=0.0,
+        svc_creation_count=0.0, psexec_pipe=0.0,
+    )
+    assert lateral_guard(benign) is False

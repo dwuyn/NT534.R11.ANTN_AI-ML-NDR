@@ -1,6 +1,5 @@
 from pathlib import Path
 
-import joblib
 import pytest
 
 from ndr.anomaly.report import build_report
@@ -11,10 +10,10 @@ from ndr.lateral.train import train_lateral
 from ndr.splits import ordered_split
 from ndr.synth.lateral import generate_lateral_corpus
 
-# Each synthetic lateral run yields ~6 tumbling 10-minute windows, so the
-# calibration quarter needs ~140 benign runs to reach the 200-window floor.
-# The quarter then spans ~0.75 day, and F = 50 caps alpha at alpha_max.
-# Production keeps F = 0.5 on a corpus spanning >= 2 days.
+# Each synthetic lateral run yields sliding 10-minute windows, so 140 benign
+# runs clear the 200-window calibration floor. The quarter then spans ~0.75
+# day and F = 50 caps alpha at alpha_max. Production keeps F = 0.5 on a corpus
+# spanning >= 2 days.
 BENIGN_RUNS = 140
 ATTACK_RUNS = 18
 FP_BUDGET_PER_DAY = 50.0
@@ -39,16 +38,13 @@ def test_lateral_pipeline_end_to_end(tmp_path: Path) -> None:
         fp_budget_per_day=FP_BUDGET_PER_DAY,
     )
 
-    assert metadata.scorer == "lgbm"
+    assert metadata.model_name == "lateral_rule"
+    assert metadata.scorer == "heuristic"
     assert metadata.features == list(LATERAL_FEATURE_NAMES)
     assert (model / "calibration.npz").is_file()
     assert not (model / "calibrator.joblib").exists()
+    assert not (model / "lgbm.joblib").exists()
     assert metadata.calibration["fp_budget_per_day"] == FP_BUDGET_PER_DAY
-
-    lgbm = joblib.load(model / "lgbm.joblib")
-    assert lgbm.n_estimators <= 100
-    assert lgbm.num_leaves <= 8
-    assert lgbm.min_child_samples >= 5
 
     events = score_lateral(synthetic, model, detections_path)
     assert events
