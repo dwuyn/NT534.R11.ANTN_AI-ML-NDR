@@ -260,10 +260,10 @@ Chỉ scorer `lgbm` (D4/D6/D7) dùng native TreeSHAP.
 | D3 | Brute force | heuristic | ssh/ftp/conn | (src,service)/300s | 9 | `NDR-ML-BRUTE-001` | TA0006, T1110, stage 2 |
 | D4 | Malware download | lgbm | http/files/ssl/intel | HTTP request/1s | 22 | `NDR-ML-MALWARE-001` | TA0011, T1105, stage 3 |
 | D5 | C2 beacon | heuristic + iforest + novelty, 2 mức | conn | host pair/900s (suspicion), 3600s (confirmed) | 27 | `NDR-ML-BEACON-001` | TA0011, T1071.001/T1573, stage 4 |
-| D6 | Lateral movement | lgbm + rule chuỗi | smb_mapping/smb_files/dce_rpc | src/600s | 13 | `NDR-ML-LATERAL-001` | TA0008/TA0002, T1021.002/T1569.002, stage 5 |
+| D6 | Lateral movement | lgbm | smb_mapping/smb_files/dce_rpc | src/600s | 13 | `NDR-ML-LATERAL-001` | TA0008/TA0002, T1021.002/T1569.002, stage 5 |
 | D7 | DNS tunnel | lgbm lexical + heuristic | dns | host-domain/300s | 26 | `NDR-ML-DNS-001` | TA0010/TA0011, T1048/T1071.004, stage 6 |
 
-D5 gộp 3 thành phần Bonferroni `m = 3`; D7 pretrain lexical trên public rồi calibrate trên benign lab. D3 không có model public (R14).
+D5 gộp 3 thành phần Bonferroni `m = 3`; D7 pretrain lexical trên public rồi calibrate trên benign lab. D3 không có model public vì thiếu benign auth window; rule chuỗi D6 để Plan 2.
 
 ## 8. D8 — Risk fusion
 

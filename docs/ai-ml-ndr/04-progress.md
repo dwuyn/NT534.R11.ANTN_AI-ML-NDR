@@ -12,13 +12,13 @@
 | D5 beaconing | Đang làm | `ndr/beacon/`, `ndr/synth/beacon.py` | v2: heuristic RITA + iforest + novelty đích, Bonferroni m=3, hai mức 15m/1h; v1 lgbm/isotonic đã thay |
 | D7 DNS tunneling | Đang làm | `ndr/dns/`, `ndr/features/dns.py`, `ndr/synth/dns.py` | v2: lgbm lexical pretrain public + heuristic; calibrate trên benign lab |
 | D2 port scan | Đang làm | `ndr/scan/`, `ndr/features/scan.py`, `ndr/synth/scan.py` | v2: heuristic, calibrate trên benign lab |
-| D3 brute force | Đang làm | `ndr/brute/`, `ndr/features/brute.py`, `ndr/synth/brute.py` | v2: heuristic; không có model public (R14), threshold chỉ từ benign target |
+| D3 brute force | Đang làm | `ndr/brute/`, `ndr/features/brute.py`, `ndr/synth/brute.py` | v2: heuristic; không có model public vì thiếu benign auth window, threshold chỉ từ benign target |
 | D4 malware download | Đang làm | `ndr/malware/`, `ndr/features/malware.py`, `ndr/synth/malware.py` | v2: lgbm; chờ lab malware để calibrate |
-| D6 lateral movement | Đang làm | `ndr/lateral/`, `ndr/features/lateral.py`, `ndr/synth/lateral.py` | v2: lgbm + rule chuỗi; chờ Windows victim để calibrate |
+| D6 lateral movement | Đang làm | `ndr/lateral/`, `ndr/features/lateral.py`, `ndr/synth/lateral.py` | v2: lgbm; rule chuỗi để Plan 2, chờ Windows victim để calibrate |
 | D8 risk fusion | Hoàn thành (synthetic) | `ndr/risk/`; `uv run ndr prelab-demo --workdir /tmp/ndr-prelab-v2 --seed 42` | 591 raw alerts → 56 alerts; reduction 90.52%; MITRE 100%; 21 critical/25 high/10 medium |
 | D9 mock LLM triage | Hoàn thành (synthetic) | `ndr/llm/`; `uv run ndr llm-eval --out /tmp/ndr-llm-eval.json` | 6/6 eval alerts; schema/MITRE/evidence/actionability 1.00; hallucination 0.00 |
 | LLM remote provider | Đang làm | `ndr/llm/provider.py`, `tests/unit/test_llm_provider.py`; runbook `05-kaggle-ngrok-llm.md` | OpenAI-compatible/ngrok client; chưa chạy GPU Kaggle thật |
-| Response guardrail | Hoàn thành (synthetic) | `ndr/response/`; `uv run ndr response-sim ...` | 35 allowed, 5 denied (4 risk, 1 confidence); allowlist/TTL/rate-limit/rollback covered by tests |
+| Response guardrail | Hoàn thành (synthetic) | `ndr/response/`; `uv run ndr response-sim ...` | v1 demo: 35 allowed, 5 denied (4 risk, 1 confidence); prelab v2: 21 allowed/35 denied; allowlist/TTL/rate-limit/rollback covered by tests |
 | E2E prelab | Hoàn thành (synthetic) | `ndr/prelab.py`; `uv run ndr prelab-demo --workdir /tmp/ndr-prelab-v2 --seed 42` | 6 attack scenarios; risk 591 → 56 (90.52% reduction); 46 triage; 21 allowed/35 denied |
 | Dataset-first public baseline | Đang làm | `ndr/datasets.py`; `uv run ndr dataset-prep`; `uv run ndr dataset-train` | Public chỉ feature dev/robustness (07); `dataset-train` skip detector thiếu benign calibration floor; D6 synthetic |
 | Docker inference | Đang làm | `Dockerfile`, `ndr/runtime.py`, `deploy/`; `docker build -t ndr-ml:v2 .` pass | Image code-only, model mount lúc chạy; chưa chạy target ML VM/ELK |
@@ -30,7 +30,7 @@
 |---|---|---|---|---|
 | P0 — Nền tảng dữ liệu và baseline | Replay 6 kịch bản; baseline rule-only | Đang làm | Synthetic harness, contracts, public dataset adapters, D1–D7 corpus, Docker inference | Log Zeek target, ECS/index template, Filebeat/bus, baseline rule-only |
 | P1 — Anomaly detection real-time | Score end-to-end; FP trong ngưỡng | Đang làm | D1 offline pipeline + tests; threshold/FP report | Bus/Redis, inference service, Elasticsearch/Kibana dashboard |
-| P2 — Supervised detectors | Mỗi kịch bản đạt ngưỡng tối thiểu | Đang làm | D2/D3/D4/D5/D6/D7 synthetic + public baseline; Docker smoke pass | Xác nhận lại trên log lab thật; D4/D6 chưa lab |
+| P2 — Supervised detectors | Mỗi kịch bản đạt ngưỡng tối thiểu | Đang làm | D2/D3/D4/D5/D6/D7 code v2 + synthetic tests; public chỉ feature/robustness | Xác nhận lại trên log lab thật; D4/D6 chưa lab |
 | P3 — Risk fusion, response, LLM | Alert queue; auto-block an toàn | Đang làm | D8 risk fusion; D9 mock triage; response simulator; E2E 6 kịch bản synthetic | Kibana triage/feedback, LLM provider thật, alert queue thật |
 | P4 — MLOps, đánh giá cuối, demo | Tái lập + demo thành công | Đang làm | Docker image + inference runtime; dataset/model summaries | MLflow registry, CI, drift, shadow/canary, báo cáo cuối |
 
@@ -40,7 +40,7 @@
 |---|---|---|---|---|---|
 | D1 | `anomaly_iforest` | Đang làm | `ndr/anomaly/` | Test pipeline xanh | Conformal calibration; model v1 đã thay, chờ benign PVE để calibrate |
 | D2 | `scan_heuristic` | Đang làm | `ndr/scan/` | Test pipeline xanh | Heuristic conn 5 phút; model v1 đã thay |
-| D3 | `brute_heuristic` | Đang làm | `ndr/brute/` | Test pipeline xanh | Heuristic `ssh`/`ftp`; không có model public (R14) |
+| D3 | `brute_heuristic` | Đang làm | `ndr/brute/` | Test pipeline xanh | Heuristic `ssh`/`ftp`; không có model public vì thiếu benign auth window |
 | D4 | `malware_lgbm` | Đang làm | `ndr/malware/` | Test pipeline xanh | Join `http/files/ssl/intel`; chờ lab malware |
 | D5 | `beaconing_heuristic_iforest` | Đang làm | `ndr/beacon/` | Test pipeline xanh | Heuristic RITA + iforest + novelty, m=3, hai mức 15m/1h |
 | D6 | `lateral_lgbm` | Đang làm | `ndr/lateral/` | Test pipeline xanh | SMB/DCE-RPC; chờ Windows victim |
@@ -66,8 +66,8 @@
 ### Ghi chú dataset-first + Docker
 
 - `dataset-prep` tạo 7 run root; D6 vẫn synthetic vì chưa có public SMB/DCE-RPC đủ 6 attack run.
-- Public models là baseline, **không phải lab-validated**; D2/D3/D4/D5/D6/D7 metadata đạt recall 1.00 / FP 0 trên split public synthetic, nhưng chưa đo FP/ngày trên benign lab.
-- `ndr-ml:0.2.0` chứa code + `models/` + smoke runs; smoke test chạy trong container, D3/D7 có detection, `alerts.jsonl` hợp lệ.
+- **v1 (lịch sử)**: public models là baseline, metadata đạt recall 1.00 / FP 0 trên split public synthetic; số này không còn dùng vì v2 skip detector thiếu calibration floor.
+- **v1 (lịch sử)**: `ndr-ml:0.2.0` chứa code + `models/` + smoke runs; image v2 chỉ chứa code, model mount lúc chạy.
 - Chưa chạy target ML VM, chưa export ELK thật, chưa shadow mode; các bước này cần `ML_HOST`, SSH sensor, ES API key/CA.
 - `dist/ndr-ml-0.2.0.tar.gz` là artifact local, đã gitignore; không chứa secret.
 

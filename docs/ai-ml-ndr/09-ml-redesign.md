@@ -182,7 +182,7 @@ raw = (ts_skew + ts_madm + ts_conn) / 3 × 0.7 + (ds_skew + ds_madm) / 2 × 0.3
 
 - Ba thành phần: heuristic RITA ở trên; iforest train trên benign cùng môi trường với feature hiện có (`dst_rarity`, `fft_peak_ratio`, ...); và novelty đích `dst_rarity + host_pair_novelty_ratio`.
 - Calibrate riêng từng thành phần theo §4.2 rồi gộp Bonferroni `m = 3` theo §4.3, ở cả hai mức.
-- Vì sao có novelty đích (R17): C2 jitter không "đều" hơn dịch vụ benign định kỳ nên heuristic regularity không tách được; iforest cũng không xếp hạng nổi đích hiếm hơn toàn bộ dải benign (beyond-range). Novelty đích bù đúng phần đó.
+- Vì sao có novelty đích: C2 jitter không "đều" hơn dịch vụ benign định kỳ nên heuristic regularity không tách được; iforest cũng không xếp hạng nổi đích hiếm hơn toàn bộ dải benign (beyond-range). Novelty đích bù đúng phần đó.
 - Hai mức: window 15m → `suspicion`; window 1h → `confirmed`.
 - Allowlist hard negative: NTP, update, monitoring scrape (giảm risk ở D8, không xóa detection).
 - **Hạn chế:** chu kỳ > 450 s (< 8 conn/1h) không bắt; cần window 6h–24h, để giai đoạn sau.
@@ -234,7 +234,7 @@ Công cụ attack đề xuất:
 | D6 | impacket `psexec`, `smbexec`, `wmiexec`, `atexec` |
 | D7 | iodine, dnscat2, dns2tcp; exfil chậm 1 query/10 s |
 
-Lịch: benign chạy liên tục ≥ 7 ngày; train ngày 1–2, calibration ngày 3–5, report ngày 6–7. D5 (F = 1, m = 3) cần `|B| ≥ 3/alpha = 3·W_day/F` window benign, tức 3 ngày calibration mới đủ độ phân giải (R18). Attack train (nếu supervised) chạy trong ngày 1–2; attack cho report chỉ chạy trong ngày 6–7.
+Lịch: benign chạy liên tục ≥ 7 ngày; train ngày 1–2, calibration ngày 3–5, report ngày 6–7. D5 (F = 1, m = 3) cần `|B| ≥ 3/alpha = 3·W_day/F` window benign, tức 3 ngày calibration mới đủ độ phân giải. D4/D6 khi vào phạm vi lab (F = 0.5, m = 1) cần ≥ 4 ngày calibration (`max(2,1)/0.5`). Attack train (nếu supervised) chạy trong ngày 1–2; attack cho report chỉ chạy trong ngày 6–7.
 
 ### 6.3 Nguồn phụ — public
 
@@ -249,7 +249,7 @@ Lịch: benign chạy liên tục ≥ 7 ngày; train ngày 1–2, calibration ng
 | D6 | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) | PCAP + Zeek | Robustness lateral SMB/WinRM | Không có nhãn; tự gán theo timeline emulation |
 | D7 | [GraphTunnel](https://github.com/ggyggy666/DNS-Tunnel-Datasets) (đã có) + CIC benign | PCAP → Zeek | Pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Không dùng `wildcard` làm benign train (FP tăng, xem 07) |
 
-D3 không có model public: CIC-IDS-2017 có quá ít window auth benign để calibrate (R14). Public chỉ dùng kiểm robustness/feature dev; threshold D3 chỉ lấy từ benign môi trường mục tiêu.
+D3 không có model public: CIC-IDS-2017 có quá ít window auth benign để calibrate. Public chỉ dùng kiểm robustness/feature dev; threshold D3 chỉ lấy từ benign môi trường mục tiêu.
 
 ### 6.4 Học hành vi từ public, không học vẹt môi trường
 
@@ -284,7 +284,7 @@ Qua đủ 3 kiểm tra thì scorer học từ public được dùng; ngưỡng v
 
 Chỉnh tham số heuristic/guard rule chỉ dựa vào Train + Calibration. Mỗi lần sửa sau khi đã nhìn Report phải ghi lại và báo cáo lại trên một Report mới.
 
-Với corpus synthetic/public, `ordered_split` chia benign theo `variant` (R15): mỗi họ benign nhận train/calibration/report riêng để mọi họ xuất hiện ở cả train lẫn calibration; attack giữ split nửa/rest.
+Với corpus synthetic/public, `ordered_split` chia benign theo `variant`: mỗi họ benign nhận train/calibration/report riêng để mọi họ xuất hiện ở cả train lẫn calibration; attack giữ split nửa/rest.
 
 Supervised (nếu qua gate): chọn hyperparameter bằng leave-one-run-out trên Train, nhóm theo run.
 

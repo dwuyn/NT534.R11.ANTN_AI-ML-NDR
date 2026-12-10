@@ -17,7 +17,7 @@ Theo spec [09](./09-ml-redesign.md) §6.1, §6.3–6.4:
 - Public dùng cho **phát triển feature, robustness với biến thể lạ, D7 pretrain lexical và hard negative**.
 - Không dùng public để chọn ngưỡng hay báo cáo FP/ngày; mọi ngưỡng chỉ calibrate trên benign của môi trường mục tiêu.
 - Scorer train từ public chỉ được dùng sau 3 kiểm tra §6.4: environment probe, leave-one-source-out, và phải thắng heuristic cùng detector.
-- **D3 không có model public** (R14): CIC-IDS-2017 có quá ít window auth benign để calibrate; public chỉ dùng kiểm robustness, threshold D3 lấy từ benign target.
+- **D3 không có model public**: CIC-IDS-2017 có quá ít window auth benign để calibrate; public chỉ dùng kiểm robustness, threshold D3 lấy từ benign target.
 
 ## Yêu cầu CIC-IDS-2017
 
