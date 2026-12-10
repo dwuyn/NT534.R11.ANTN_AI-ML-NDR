@@ -17,16 +17,21 @@ from ndr.splits import ordered_split
 from ndr.synth.dns import generate_dns_corpus
 from ndr.zeek import iter_dns_jsonl
 
-# The synthetic DNS calibration quarter holds ~2k windows but spans only 1 h,
-# so the conformal calibrator needs F >= 50 to resolve the FP budget.
-# Production keeps F = 1 on a corpus spanning >= 2 days.
-FP_BUDGET_PER_DAY = 50.0
+# Every benign DNS family (browsing, update, AV, CDN) needs enough runs to
+# land in train, calibration and report under the variant-stratified split.
+# 60 benign runs keep >= 200 calibration windows, and F = 8 keeps the
+# synthetic report benign FP/day under the 10 FP/day prelab gate. Production
+# keeps F = 1 on a corpus spanning >= 2 days.
+BENIGN_RUNS = 60
+FP_BUDGET_PER_DAY = 8.0
 
 
 def test_dns_combines_two_components(tmp_path: Path) -> None:
     corpus = tmp_path / "s"
     model = tmp_path / "m"
-    generate_dns_corpus(corpus, seed=7, benign_runs=8, attack_runs=6)
+    generate_dns_corpus(
+        corpus, seed=7, benign_runs=BENIGN_RUNS, attack_runs=6
+    )
 
     meta = train_dns(
         ordered_split(corpus),
@@ -64,17 +69,22 @@ def test_dns_pipeline_end_to_end(tmp_path: Path) -> None:
     detections_path = tmp_path / "detections.jsonl"
     report_path = tmp_path / "report.md"
 
-    generate_dns_corpus(synthetic, seed=7, benign_runs=8, attack_runs=6)
+    generate_dns_corpus(
+        synthetic, seed=7, benign_runs=BENIGN_RUNS, attack_runs=6
+    )
+    split = ordered_split(synthetic)
     metadata = train_dns(
-        ordered_split(synthetic),
+        split,
         model,
         seed=7,
         fp_budget_per_day=FP_BUDGET_PER_DAY,
     )
 
     assert metadata.features == list(DNS_FEATURE_NAMES)
-    assert len(metadata.training["runs"]) == 7
-    assert len(metadata.training["calibration_runs"]) == 2
+    assert len(metadata.training["runs"]) == len(split.train)
+    assert sorted(metadata.training["calibration_runs"]) == sorted(
+        path.name for path in split.calibration
+    )
     assert metadata.calibration["lgbm_days"] > 0.0
     assert metadata.calibration["heuristic_days"] > 0.0
 
@@ -113,6 +123,13 @@ def test_dns_pipeline_end_to_end(tmp_path: Path) -> None:
         run_filename="dns.jsonl",
     )
     assert summary["attack_recall"] == pytest.approx(1.0)
+    assert summary["benign_fp_per_day"] <= 10.0
+    cdn_report_runs = [
+        run_id
+        for run_id in summary["runs"]
+        if "benign_dns_cdn" in run_id
+    ]
+    assert cdn_report_runs
 
     report_text = report_path.read_text(encoding="utf-8")
     assert "D7 DNS tunneling report" in report_text

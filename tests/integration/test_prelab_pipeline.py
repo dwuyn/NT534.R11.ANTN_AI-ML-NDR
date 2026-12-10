@@ -10,14 +10,9 @@ def test_prelab_pipeline_end_to_end(tmp_path: Path) -> None:
     summary = run_prelab(tmp_path, seed=42)
 
     detectors = summary["detectors"]
-    # The low-entropy tunnelling variant shares benign lexical shape, so the
-    # synthetic D7 demo recalls 5 of its 6 attack runs at this budget.
-    minimum_recall = {"D7": 0.8}
     for name in ("D2", "D3", "D4", "D6", "D5", "D7"):
         assert name in detectors
-        assert (
-            detectors[name]["attack_recall"] >= minimum_recall.get(name, 0.85)
-        )
+        assert detectors[name]["attack_recall"] >= 0.85
         assert detectors[name]["test_fp_per_day"] <= 10.0
         assert detectors[name]["detections"] > 0
 

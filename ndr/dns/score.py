@@ -10,8 +10,11 @@ import numpy as np
 from ndr.anomaly.train import discover_runs
 from ndr.beacon.model import shap_matrix, top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
-from ndr.dns.train import heuristic_raw_scores, lgbm_raw_scores
-from ndr.features.calibration import BenignCalibrator, combine_p_values, score_rows
+from ndr.dns.train import (
+    combined_component_p_values,
+    heuristic_raw_scores,
+)
+from ndr.features.calibration import BenignCalibrator, score_rows
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
     DNS_FEATURE_SET_VERSION,
@@ -19,6 +22,7 @@ from ndr.features.dns import (
 )
 from ndr.features.dns_baseline import load_dns_profile
 from ndr.features.heuristics import dns_guard
+from ndr.features.lgbm import raw_scores
 from ndr.features.windows import DNS_MIN_EVENTS
 from ndr.zeek import iter_dns_jsonl
 
@@ -64,19 +68,19 @@ def score_dns(
             dtype=float,
         )
         ids = [snapshot.snapshot_id for snapshot in snapshots]
-        p_values = combine_p_values(
-            calibrator_lgbm.p_values(
-                lgbm_raw_scores(lgbm, matrix), ids
-            ),
-            calibrator_heuristic.p_values(
-                heuristic_raw_scores(snapshots), ids
-            ),
+        p_values, beyond_benign_range = combined_component_p_values(
+            calibrator_lgbm,
+            calibrator_heuristic,
+            raw_scores(lgbm, matrix),
+            heuristic_raw_scores(snapshots),
+            ids,
         )
         rows = score_rows(
             calibrator_lgbm,
             p_values,
             metadata.threshold,
             [dns_guard(snapshot.features) for snapshot in snapshots],
+            beyond_benign_range,
         )
         contributions = shap_matrix(lgbm, matrix)
 

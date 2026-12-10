@@ -15,12 +15,13 @@ def run(
     kind: str = "benign",
     start: str = "2026-12-01T00:00:00Z",
     end: str = "2026-12-01T01:00:00Z",
+    variant: str = "base",
 ) -> GroundTruthRun:
     return GroundTruthRun(
         run_id=run_id,
         scenario="test",
         kind=kind,
-        variant="base",
+        variant=variant,
         start_ts=datetime.fromisoformat(start.replace("Z", "+00:00")),
         end_ts=datetime.fromisoformat(end.replace("Z", "+00:00")),
         tool="pytest",
@@ -65,9 +66,47 @@ def test_ordered_split_partitions_by_kind(tmp_path: Path) -> None:
     ]
 
 
+def test_ordered_split_stratifies_benign_variants(tmp_path: Path) -> None:
+    # Four CDN runs, two update runs and two attack runs: every benign
+    # family must land in train and calibration, and the 4-run family also
+    # in report.
+    for index in range(4):
+        _write_run(tmp_path, run(f"cdn-{index:02d}", variant="cdn"))
+    for index in range(2):
+        _write_run(tmp_path, run(f"update-{index:02d}", variant="update"))
+    for index in range(2):
+        _write_run(tmp_path, run(f"attack-{index:02d}", kind="attack"))
+
+    split = ordered_split(tmp_path)
+    names = lambda paths: [p.name for p in paths]
+
+    assert names(split.train) == [
+        "attack-00",
+        "cdn-00",
+        "cdn-01",
+        "update-00",
+    ]
+    assert names(split.calibration) == ["cdn-02", "update-01"]
+    assert names(split.report) == ["attack-01", "cdn-03"]
+
+
+def test_ordered_split_small_variant_takes_train_first(tmp_path: Path) -> None:
+    _write_run(tmp_path, run("cdn-00", variant="cdn"))
+    for index in range(4):
+        _write_run(tmp_path, run(f"update-{index:02d}", variant="update"))
+
+    split = ordered_split(tmp_path)
+    names = lambda paths: [p.name for p in paths]
+
+    assert names(split.train) == ["cdn-00", "update-00", "update-01"]
+    assert names(split.calibration) == ["update-02"]
+    assert names(split.report) == ["update-03"]
+
+
 def test_ordered_split_needs_benign_in_every_part(tmp_path: Path) -> None:
+    # A single-run family can only fill train, leaving calibration empty.
     with pytest.raises(ValueError, match="benign"):
-        ordered_split(make_runs(tmp_path, benign=2, attack=2))
+        ordered_split(make_runs(tmp_path, benign=1, attack=2))
 
 
 def test_ordered_split_without_attacks_has_empty_attack_parts(tmp_path: Path) -> None:

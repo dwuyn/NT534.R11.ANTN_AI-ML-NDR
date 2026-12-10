@@ -78,6 +78,17 @@ def test_combine_p_values_bonferroni() -> None:
     assert out.tolist() == pytest.approx([0.02, 0.8])
 
 
+def test_score_rows_marks_combined_beyond_benign_range() -> None:
+    c = cal(np.arange(99, dtype=float), days=2.0)
+    p = np.array([2 / 100, 4 / 100])
+    rows = score_rows(c, p, 0.5, [True, True], [True, False])
+    assert rows[0].rarity.p_value == pytest.approx(2 / 100)
+    assert rows[0].rarity.beyond_benign_range is True
+    assert rows[1].rarity.beyond_benign_range is False
+    default_rows = score_rows(c, p, 0.5, [True, True])
+    assert default_rows[0].rarity.beyond_benign_range is False
+
+
 def test_save_load_roundtrip(tmp_path: Path) -> None:
     c = cal([3.0, 1.0, 2.0], days=0.5)
     c.save(tmp_path / "c.npz")

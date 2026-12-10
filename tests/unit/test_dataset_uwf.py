@@ -226,8 +226,9 @@ def test_d2_corpus_calibration_quarter_holds_conformal_floor(
     calibration_runs = [
         run for run in uwf.benign_runs if run.run_id in calibration_ids
     ]
-    # The calibration quarter is entirely UWF 10-minute windows.
-    assert len(calibration_runs) == 63
+    # The calibration quarter holds 60 UWF 10-minute buckets plus three
+    # runs from the second benign variant.
+    assert len(calibration_runs) == 60
     windows = sum(
         len(
             build_scan_snapshots(

@@ -7,10 +7,10 @@ from pathlib import Path
 
 import joblib
 import numpy as np
-from lightgbm import LGBMClassifier
 
 from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.features.calibration import (
+    BenignCalibrator,
     calibrate_benign,
     combine_p_values,
     score_rows,
@@ -26,15 +26,15 @@ from ndr.features.dns_baseline import (
     save_dns_profile,
 )
 from ndr.features.heuristics import dns_contributions, dns_guard, raw_score
+from ndr.features.lgbm import fit_lgbm, raw_scores
 from ndr.features.windows import DNS_MIN_EVENTS, DNS_WINDOW_SECONDS
-from ndr.splits import RunSplit, benign_runs, load_runs, observed_days
+from ndr.splits import RunSplit, benign_runs, load_runs
 from ndr.zeek import iter_dns_jsonl
 
 DNS_MODEL_VERSION = "0.1.0"
 DNS_MODEL_NAME = "dns_tunnel_lgbm"
 CALIBRATOR_NAME = "D7"
 DEFAULT_FP_BUDGET_PER_DAY = 1.0
-ALPHA_MAX = 0.01
 
 
 def _matrix(snapshots: list) -> np.ndarray:
@@ -69,12 +69,6 @@ def _snapshots_for_run(
     return snapshots
 
 
-def lgbm_raw_scores(lgbm: LGBMClassifier, matrix: np.ndarray) -> np.ndarray:
-    """LightGBM log-odds raw score per window (``predict(raw_score=True)``)."""
-
-    return np.asarray(lgbm.predict(matrix, raw_score=True), dtype=float)
-
-
 def heuristic_raw_scores(snapshots: list) -> np.ndarray:
     """D7 heuristic ``log1p(unique_subdomains) × entropy_mean`` per window."""
 
@@ -85,6 +79,27 @@ def heuristic_raw_scores(snapshots: list) -> np.ndarray:
         ],
         dtype=float,
     )
+
+
+def combined_component_p_values(
+    calibrator_lgbm: BenignCalibrator,
+    calibrator_heuristic: BenignCalibrator,
+    raw_lgbm: np.ndarray,
+    raw_heuristic: np.ndarray,
+    ids: list[str],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Combine both component p-values and flag beyond-range components.
+
+    Returns ``(p_combined, beyond_benign_range)`` where the flag is true when
+    at least one component p equals ``1/(n+1)`` (it exceeds every benign
+    window), even though Bonferroni doubles the combined p.
+    """
+
+    p_lgbm = calibrator_lgbm.p_values(raw_lgbm, ids)
+    p_heuristic = calibrator_heuristic.p_values(raw_heuristic, ids)
+    floor = 1.0 / (calibrator_lgbm.benign.size + 1.0)
+    beyond = np.minimum(p_lgbm, p_heuristic) <= floor
+    return combine_p_values(p_lgbm, p_heuristic), beyond
 
 
 def train_dns(
@@ -133,20 +148,7 @@ def train_dns(
     if set(y_train) != {0, 1}:
         raise ValueError("training data must contain both classes")
 
-    lgbm_params = {
-        "n_estimators": 100,
-        "learning_rate": 0.05,
-        "num_leaves": 8,
-        "min_child_samples": 5,
-        "subsample": 0.9,
-        "colsample_bytree": 0.9,
-        "class_weight": "balanced",
-        "random_state": seed,
-        "n_jobs": -1,
-        "verbose": -1,
-    }
-    lgbm = LGBMClassifier(**lgbm_params)
-    lgbm.fit(x_train, y_train)
+    lgbm, lgbm_params = fit_lgbm(x_train, y_train, seed)
 
     calibration_runs = benign_runs(
         load_runs(split.calibration, "dns.jsonl"), "calibration"
@@ -159,10 +161,10 @@ def train_dns(
     if not calibration_snapshots:
         raise ValueError("calibration runs produced no benign DNS windows")
 
-    raw_calibration_lgbm = lgbm_raw_scores(lgbm, _matrix(calibration_snapshots))
+    raw_calibration_lgbm = raw_scores(lgbm, _matrix(calibration_snapshots))
     raw_calibration_heuristic = heuristic_raw_scores(calibration_snapshots)
     run_records = [run for run, _ in calibration_runs]
-    calibrator_lgbm, _ = calibrate_benign(
+    calibrator_lgbm, threshold = calibrate_benign(
         raw_calibration_lgbm,
         run_records,
         f"{CALIBRATOR_NAME}-lgbm",
@@ -175,27 +177,20 @@ def train_dns(
         fp_budget_per_day,
     )
 
-    # Both components score the same calibration windows, so the combined
-    # threshold follows directly from W_day (§4.2), independent of either
-    # calibrator's score scale.
-    windows_per_day = len(calibration_snapshots) / observed_days(run_records)
-    alpha = min(fp_budget_per_day / windows_per_day, ALPHA_MAX)
-    threshold = 1.0 - alpha
-
     train_ids = [snapshot.snapshot_id for snapshot in train_snapshots]
-    train_p = combine_p_values(
-        calibrator_lgbm.p_values(
-            lgbm_raw_scores(lgbm, x_train), train_ids
-        ),
-        calibrator_heuristic.p_values(
-            heuristic_raw_scores(train_snapshots), train_ids
-        ),
+    train_p, train_beyond = combined_component_p_values(
+        calibrator_lgbm,
+        calibrator_heuristic,
+        raw_scores(lgbm, x_train),
+        heuristic_raw_scores(train_snapshots),
+        train_ids,
     )
     train_rows = score_rows(
         calibrator_lgbm,
         train_p,
         threshold,
         [dns_guard(snapshot.features) for snapshot in train_snapshots],
+        train_beyond,
     )
 
     calibration = {

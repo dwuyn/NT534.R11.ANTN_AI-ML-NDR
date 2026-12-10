@@ -40,16 +40,15 @@ def test_lab_pipeline_end_to_end(tmp_path: Path) -> None:
 
     manifest_data = _manifest(prelab)
     manifest = [GroundTruthRun.model_validate(item) for item in manifest_data]
-    # 48 D1 benign runs (0.5 day calibration) + 60 runs from D2/D3/D5/D7
-    # (D3 keeps 18 benign runs so its calibration quarter holds >= 200
-    # benign auth windows).
-    assert len(manifest) == 108
+    # 48 D1 benign runs + D2 8 benign/6 attack + D3 18/6 + D5 6/6 +
+    # D7 60/6: 164 runs total.
+    assert len(manifest) == 164
 
     raw = tmp_path / "raw"
     _raw_logs(prelab, raw)
     lab_runs = tmp_path / "lab-runs"
     paths = prepare_lab_runs([raw], manifest, lab_runs)
-    assert len(paths) == 108
+    assert len(paths) == 164
     assert all((path / "run.json").is_file() for path in paths)
     assert not (lab_runs / "d4").exists()
     assert not (lab_runs / "d6").exists()

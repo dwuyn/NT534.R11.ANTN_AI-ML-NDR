@@ -7,10 +7,9 @@ from pathlib import Path
 
 import joblib
 import numpy as np
-from lightgbm import LGBMClassifier
 
 from ndr.contracts import GroundTruthRun, ModelMetadata
-from ndr.features.calibration import calibrate_benign, score_rows
+from ndr.features.calibration import score_rows
 from ndr.features.lateral import (
     LATERAL_FEATURE_NAMES,
     LATERAL_FEATURE_SET_VERSION,
@@ -22,6 +21,7 @@ from ndr.features.lateral import (
     load_lateral_events,
     save_lateral_profile,
 )
+from ndr.features.lgbm import fit_calibrated_lgbm, raw_scores
 from ndr.splits import RunSplit, benign_runs, load_runs
 
 LATERAL_MODEL_VERSION = "0.1.0"
@@ -100,21 +100,6 @@ def train_lateral(
     if set(y_train) != {0, 1}:
         raise ValueError("training data must contain both classes")
 
-    lgbm_params = {
-        "n_estimators": 100,
-        "learning_rate": 0.05,
-        "num_leaves": 8,
-        "min_child_samples": 5,
-        "subsample": 0.9,
-        "colsample_bytree": 0.9,
-        "class_weight": "balanced",
-        "random_state": seed,
-        "n_jobs": -1,
-        "verbose": -1,
-    }
-    lgbm = LGBMClassifier(**lgbm_params)
-    lgbm.fit(x_train, y_train)
-
     calibration_runs = benign_runs(
         load_runs(split.calibration, "smb_mapping.jsonl"), "calibration"
     )
@@ -126,21 +111,20 @@ def train_lateral(
     if not calibration_snapshots:
         raise ValueError("calibration runs produced no benign lateral windows")
 
-    raw_calibration = np.asarray(
-        lgbm.predict(_matrix(calibration_snapshots), raw_score=True),
-        dtype=float,
-    )
-    calibrator, threshold = calibrate_benign(
-        raw_calibration,
+    lgbm, lgbm_params, calibrator, threshold = fit_calibrated_lgbm(
+        x_train,
+        y_train,
+        _matrix(calibration_snapshots),
         [run for run, _ in calibration_runs],
         CALIBRATOR_NAME,
         fp_budget_per_day,
+        seed,
     )
 
     train_rows = score_rows(
         calibrator,
         calibrator.p_values(
-            np.asarray(lgbm.predict(x_train, raw_score=True), dtype=float),
+            raw_scores(lgbm, x_train),
             [snapshot.snapshot_id for snapshot in train_snapshots],
         ),
         threshold,

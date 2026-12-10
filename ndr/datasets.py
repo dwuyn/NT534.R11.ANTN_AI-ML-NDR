@@ -1121,7 +1121,11 @@ def prepare_datasets(
                 _link_run(path, out_dir / "d2" / path.name)
 
         _prepare_mta(root, out_dir / "d4", zeek)
-        generate_lateral_corpus(out_dir / "d6", seed=seed)
+        # D6's public source is synthetic by design; 140 benign runs keep
+        # >= 200 calibration windows at the F = 50 budget used for it.
+        generate_lateral_corpus(
+            out_dir / "d6", seed=seed, benign_runs=140, attack_runs=18
+        )
         _prepare_dns(root, out_dir / "d7", zeek)
 
         runs = {key: _count_runs(out_dir / name) for key, name in DETECTOR_DIRS.items()}
@@ -1201,10 +1205,11 @@ def train_datasets(
     #   (0.028 day), but CIC Tuesday has only 9 benign auth buckets outside
     #   the patator windows and ~116 distinct benign auth snapshots for the
     #   whole day, so the public corpus cannot reach the window floor.
-    # - D4/D6/D7 keep their production budgets (0.5/0.5/1.0); their public
-    #   calibration quarters may not resolve them, in which case
-    #   _train_or_skip records the runtime counts and skips the detector.
+    # - D4/D6/D7 keep their public budgets: D4/D7 use production defaults
+    #   and skip when the quarter cannot resolve them; D6's corpus is
+    #   synthetic by design and uses F = 50 (140 benign runs, ~216 windows).
     d2_fp_budget_per_day = 5.0
+    d6_fp_budget_per_day = 50.0
 
     metadata = {
         "D1": train(
@@ -1233,7 +1238,13 @@ def train_datasets(
             {"min_events": 3},
         ),
         ("D4", "d4", "malware", train_malware, {"seed": seed}),
-        ("D6", "d6", "lateral", train_lateral, {"seed": seed}),
+        (
+            "D6",
+            "d6",
+            "lateral",
+            train_lateral,
+            {"seed": seed, "fp_budget_per_day": d6_fp_budget_per_day},
+        ),
         (
             "D7",
             "d7",

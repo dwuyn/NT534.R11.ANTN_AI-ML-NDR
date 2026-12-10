@@ -18,6 +18,7 @@ from ndr.features.lateral import (
     load_lateral_events,
     load_lateral_profile,
 )
+from ndr.features.lgbm import raw_scores
 
 
 def score_lateral(
@@ -57,10 +58,7 @@ def score_lateral(
         ids = [snapshot.snapshot_id for snapshot in snapshots]
         rows = score_rows(
             calibrator,
-            calibrator.p_values(
-                np.asarray(lgbm.predict(matrix, raw_score=True), dtype=float),
-                ids,
-            ),
+            calibrator.p_values(raw_scores(lgbm, matrix), ids),
             metadata.threshold,
             [True] * len(snapshots),
         )

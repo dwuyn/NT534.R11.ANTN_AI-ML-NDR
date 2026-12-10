@@ -51,15 +51,20 @@ D1_FP_PER_DAY = 5.0
 # and needs F >= 48 (and >= 200 benign windows), so the demo uses F = 50.
 # D3 needs 18 benign runs to put >= 200 auth windows in its calibration
 # quarter (the http-only benign scenario has no auth events); D4 needs 20
-# benign runs, and D6 needs 280 (each run yields ~6 lateral windows).
+# benign runs, D6 needs 140 (each run yields ~6 lateral windows), and D7
+# needs 60 benign runs so every DNS family lands in train and calibration.
 # D6 also trains on 18 attack runs so every variant, including credential
-# reuse, appears in the supervised split. Production training keeps the
+# reuse, appears in the supervised split. D7's F = 8 keeps its synthetic
+# benign FP/day under the 10/day prelab gate; production training keeps the
 # per-detector budget on corpora spanning >= 2 days.
 SYNTH_FP_BUDGET_PER_DAY = 50.0
+DNS_SYNTH_FP_BUDGET_PER_DAY = 8.0
+SCAN_BENIGN_RUNS = 8
 BRUTE_BENIGN_RUNS = 18
 MALWARE_BENIGN_RUNS = 20
-LATERAL_BENIGN_RUNS = 280
+LATERAL_BENIGN_RUNS = 140
 LATERAL_ATTACK_RUNS = 18
+DNS_BENIGN_RUNS = 60
 
 
 def _metadata(out_dir: Path) -> ModelMetadata:
@@ -120,7 +125,9 @@ def run_prelab(
     d2_synth = workdir / "d2" / "synthetic"
     d2_model = workdir / "d2" / "model"
     d2_det = detection_dir / "scan.jsonl"
-    generate_scan_corpus(out_dir=d2_synth, seed=seed)
+    generate_scan_corpus(
+        out_dir=d2_synth, seed=seed, benign_runs=SCAN_BENIGN_RUNS
+    )
     train_scan(
         ordered_split(d2_synth),
         d2_model,
@@ -231,12 +238,14 @@ def run_prelab(
     d7_synth = workdir / "d7" / "synthetic"
     d7_model = workdir / "d7" / "model"
     d7_det = detection_dir / "dns.jsonl"
-    generate_dns_corpus(out_dir=d7_synth, seed=seed)
+    generate_dns_corpus(
+        out_dir=d7_synth, seed=seed, benign_runs=DNS_BENIGN_RUNS
+    )
     train_dns(
         ordered_split(d7_synth),
         out_dir=d7_model,
         seed=seed,
-        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+        fp_budget_per_day=DNS_SYNTH_FP_BUDGET_PER_DAY,
     )
     d7_events = score_dns(input_dir=d7_synth, model_dir=d7_model, out_path=d7_det)
     d7_report = build_report(

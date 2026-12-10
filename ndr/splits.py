@@ -74,7 +74,17 @@ def benign_runs(
 
 
 def ordered_split(input_dir: Path) -> RunSplit:
-    """Deterministic split by ``run_id``: halves for train, quarters for calibration."""
+    """Deterministic split stratified by benign ``variant``.
+
+    Benign runs are grouped by variant (sorted by ``run_id`` within a group)
+    and each group independently gets ``ceil(n/2)`` train, ``ceil(n/4)``
+    calibration and the rest report. This keeps every benign family (CDN
+    browsing, updates, ...) in both train and calibration, so a family seen
+    only in calibration cannot sit at the top of the benign score range.
+    Families with fewer than three runs allocate train first, then
+    calibration. Attack runs keep the original half/rest split.
+    """
+
     manifests = sorted(input_dir.glob(f"*/{MANIFEST_NAME}"))
     if not manifests:
         raise ValueError(f"no {MANIFEST_NAME} under {input_dir}")
@@ -83,26 +93,45 @@ def ordered_split(input_dir: Path) -> RunSplit:
         key=lambda item: (item[0].run_id, item[1].name),
     )
 
-    benign = [run_dir for record, run_dir in runs if record.kind == "benign"]
-    attack = [run_dir for record, run_dir in runs if record.kind == "attack"]
+    benign_by_variant: dict[str, list[Path]] = {}
+    attack: list[Path] = []
+    for record, run_dir in runs:
+        if record.kind == "benign":
+            benign_by_variant.setdefault(record.variant, []).append(run_dir)
+        else:
+            attack.append(run_dir)
 
-    train_benign = math.ceil(len(benign) / 2)
-    calibration_benign = math.ceil(len(benign) / 4)
-    report_benign = len(benign) - train_benign - calibration_benign
-    if min(train_benign, calibration_benign, report_benign) < 1:
+    train_benign: list[Path] = []
+    calibration_benign: list[Path] = []
+    report_benign: list[Path] = []
+    for group in benign_by_variant.values():
+        count = len(group)
+        if count >= 3:
+            train_count = math.ceil(count / 2)
+            calibration_count = math.ceil(count / 4)
+        else:
+            train_count = min(1, count)
+            calibration_count = count - train_count
+        train_benign.extend(group[:train_count])
+        calibration_benign.extend(
+            group[train_count : train_count + calibration_count]
+        )
+        report_benign.extend(group[train_count + calibration_count :])
+
+    if min(len(train_benign), len(calibration_benign)) < 1:
         raise ValueError(
-            "need at least 1 benign run in every split section "
-            f"(got {len(benign)} benign runs)"
+            "need at least 1 benign run in train and calibration "
+            f"(got {len(train_benign)} train, {len(calibration_benign)} "
+            f"calibration from {len(runs) - len(attack)} benign runs); "
+            "add runs until every variant reaches train and calibration"
         )
 
     train_attack = math.ceil(len(attack) / 2)
 
     return RunSplit(
-        train=attack[:train_attack]
-        + benign[:train_benign],
-        calibration=benign[train_benign : train_benign + calibration_benign],
-        report=attack[train_attack:]
-        + benign[train_benign + calibration_benign :],
+        train=attack[:train_attack] + train_benign,
+        calibration=calibration_benign,
+        report=attack[train_attack:] + report_benign,
     )
 
 

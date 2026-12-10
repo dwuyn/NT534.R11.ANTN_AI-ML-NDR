@@ -57,6 +57,10 @@ from ndr.synth.scan import generate_scan_corpus
 # FP budget that resolves the conformal floor there; production commands keep
 # each detector's budget (D1 5, D2/D3 1, D4/D6 0.5, D7 1).
 SYNTH_FP_BUDGET_PER_DAY = 50.0
+# D7's guard lets more benign DNS windows through than the scan/brute guards,
+# so its 60-run synthetic corpus uses F = 8 to stay under the 10 FP/day gate.
+DNS_SYNTH_BENIGN_RUNS = 60
+DNS_SYNTH_FP_BUDGET_PER_DAY = 8.0
 
 
 def _cmd_synth(args: argparse.Namespace) -> int:
@@ -231,12 +235,14 @@ def _cmd_dns_demo(args: argparse.Namespace) -> int:
     detections = workdir / "detections.jsonl"
     report = workdir / "report.md"
 
-    generate_dns_corpus(out_dir=synthetic, seed=args.seed)
+    generate_dns_corpus(
+        out_dir=synthetic, seed=args.seed, benign_runs=DNS_SYNTH_BENIGN_RUNS
+    )
     train_dns(
         ordered_split(synthetic),
         out_dir=model,
         seed=args.seed,
-        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+        fp_budget_per_day=DNS_SYNTH_FP_BUDGET_PER_DAY,
     )
     score_dns(input_dir=synthetic, model_dir=model, out_path=detections)
     summary = build_report(
@@ -308,12 +314,16 @@ def _cmd_risk_demo(args: argparse.Namespace) -> int:
         out_path=detections_dir / "beacon.jsonl",
     )
 
-    generate_dns_corpus(out_dir=workdir / "d7" / "synthetic", seed=args.seed)
+    generate_dns_corpus(
+        out_dir=workdir / "d7" / "synthetic",
+        seed=args.seed,
+        benign_runs=DNS_SYNTH_BENIGN_RUNS,
+    )
     train_dns(
         ordered_split(workdir / "d7" / "synthetic"),
         out_dir=workdir / "d7" / "model",
         seed=args.seed,
-        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+        fp_budget_per_day=DNS_SYNTH_FP_BUDGET_PER_DAY,
     )
     score_dns(
         input_dir=workdir / "d7" / "synthetic",
@@ -846,7 +856,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     dns_synth.add_argument("--out", default="data/dns-synth")
     dns_synth.add_argument("--seed", type=int, default=42)
-    dns_synth.add_argument("--benign-runs", type=int, default=6)
+    dns_synth.add_argument(
+        "--benign-runs", type=int, default=DNS_SYNTH_BENIGN_RUNS
+    )
     dns_synth.add_argument("--attack-runs", type=int, default=6)
     dns_synth.set_defaults(func=_cmd_dns_synth)
 
@@ -921,10 +933,11 @@ def _build_parser() -> argparse.ArgumentParser:
         train_fn=train_scan,
         score_fn=score_scan,
         train_split=True,
-        # Production budget; only scan-demo uses the synthetic 50 (its
-        # calibration quarter spans 1 h and needs F >= 48).
+        # Production budget; the demo uses 8 benign runs (>= 200 benign
+        # scan windows in its stratified calibration quarter) and F = 50.
         target_fp_default=1.0,
         demo_fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+        benign_runs_default=8,
     )
     _add_detector_commands(
         subparsers,
@@ -979,10 +992,10 @@ def _build_parser() -> argparse.ArgumentParser:
         score_fn=score_lateral,
         train_split=True,
         # Production budget; each run yields ~6 windows, so the demo keeps
-        # 280 benign runs (>= 200 calibration windows) and F = 50.
+        # 140 benign runs (>= 200 calibration windows) and F = 50.
         target_fp_default=0.5,
         demo_fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
-        benign_runs_default=280,
+        benign_runs_default=140,
         attack_runs_default=18,
     )
 

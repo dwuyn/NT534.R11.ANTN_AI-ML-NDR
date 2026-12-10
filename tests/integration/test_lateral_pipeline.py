@@ -12,10 +12,10 @@ from ndr.splits import ordered_split
 from ndr.synth.lateral import generate_lateral_corpus
 
 # Each synthetic lateral run yields ~6 tumbling 10-minute windows, so the
-# calibration quarter needs ~280 benign runs to reach the 200-window floor.
-# The quarter then spans ~1.5 days, and F = 50 caps alpha at alpha_max.
+# calibration quarter needs ~140 benign runs to reach the 200-window floor.
+# The quarter then spans ~0.75 day, and F = 50 caps alpha at alpha_max.
 # Production keeps F = 0.5 on a corpus spanning >= 2 days.
-BENIGN_RUNS = 280
+BENIGN_RUNS = 140
 ATTACK_RUNS = 18
 FP_BUDGET_PER_DAY = 50.0
 

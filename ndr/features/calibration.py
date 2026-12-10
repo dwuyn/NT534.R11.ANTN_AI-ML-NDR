@@ -215,11 +215,15 @@ def score_rows(
     p: np.ndarray,
     threshold: float,
     guards: Sequence[bool],
+    beyond_benign_range: Sequence[bool] | None = None,
 ) -> list[Scored]:
     """Turn conformal p-values into detector scores, alerts and rarity.
 
     ``score = 1 - p`` per spec §4.2; a row alerts when its score reaches the
-    calibrated threshold *and* its business guard holds.
+    calibrated threshold *and* its business guard holds. ``beyond_benign_range``
+    optionally overrides the rarity flag for combined p-values: Bonferroni
+    multiplication can make the combined p larger than ``1/(n+1)`` even when
+    a component exceeds every benign window.
     """
 
     p_values = np.asarray(p, dtype=float)
@@ -228,15 +232,26 @@ def score_rows(
             f"{cal.name}: p-values and guards differ in length "
             f"({p_values.size} != {len(guards)})"
         )
+    beyond = (
+        None if beyond_benign_range is None else list(beyond_benign_range)
+    )
+    if beyond is not None and len(beyond) != len(guards):
+        raise ValueError(
+            f"{cal.name}: beyond_benign_range and guards differ in length "
+            f"({len(beyond)} != {len(guards)})"
+        )
     rows: list[Scored] = []
-    for p_value, guard in zip(p_values, guards):
+    for index, (p_value, guard) in enumerate(zip(p_values, guards)):
         value = float(p_value)
         score = 1.0 - value
+        rarity = cal.rarity(value)
+        if beyond is not None and beyond[index]:
+            rarity = rarity.model_copy(update={"beyond_benign_range": True})
         rows.append(
             Scored(
                 score=score,
                 is_alert=bool(score >= threshold and guard),
-                rarity=cal.rarity(value),
+                rarity=rarity,
             )
         )
     return rows
