@@ -54,6 +54,7 @@ from ndr.zeek import iter_conn_jsonl
 BEACON_MODEL_VERSION = "0.2.0"
 BEACON_MODEL_NAME = "beaconing_heuristic_iforest"
 CALIBRATOR_NAME = "D5"
+COMPONENTS = 3
 DEFAULT_FP_BUDGET_PER_DAY = 1.0
 LEVEL_ORDER = tuple(BEACON_LEVELS)
 # The Isolation Forest is fit on the primary (shortest, most data-rich)
@@ -218,18 +219,21 @@ def train_beacon(
             run_records,
             f"{CALIBRATOR_NAME}-{level}-heuristic",
             fp_budget_per_day,
+            components=COMPONENTS,
         )
         calibrator_iforest, _ = calibrate_benign(
             anomaly_raw(iforest, matrix),
             run_records,
             f"{CALIBRATOR_NAME}-{level}-iforest",
             fp_budget_per_day,
+            components=COMPONENTS,
         )
         calibrator_novelty, _ = calibrate_benign(
             novelty_raw_scores(snapshots),
             run_records,
             f"{CALIBRATOR_NAME}-{level}-novelty",
             fp_budget_per_day,
+            components=COMPONENTS,
         )
 
         train_matrix = iforest_matrix(train_snapshots[level])

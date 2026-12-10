@@ -34,6 +34,7 @@ from ndr.zeek import iter_dns_jsonl
 DNS_MODEL_VERSION = "0.1.0"
 DNS_MODEL_NAME = "dns_tunnel_lgbm"
 CALIBRATOR_NAME = "D7"
+COMPONENTS = 2
 DEFAULT_FP_BUDGET_PER_DAY = 1.0
 
 
@@ -148,12 +149,14 @@ def train_dns(
         run_records,
         f"{CALIBRATOR_NAME}-lgbm",
         fp_budget_per_day,
+        components=COMPONENTS,
     )
     calibrator_heuristic, _ = calibrate_benign(
         raw_calibration_heuristic,
         run_records,
         f"{CALIBRATOR_NAME}-heuristic",
         fp_budget_per_day,
+        components=COMPONENTS,
     )
 
     train_ids = [snapshot.snapshot_id for snapshot in train_snapshots]

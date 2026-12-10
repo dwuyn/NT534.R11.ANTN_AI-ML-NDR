@@ -7,6 +7,7 @@ import pytest
 from ndr.features.heuristics import (
     beacon_contributions,
     beacon_novelty,
+    beacon_novelty_contributions,
     brute_contributions,
     brute_guard,
     dns_contributions,
@@ -57,6 +58,16 @@ def test_beacon_novelty_sums_environment_rarity() -> None:
         {"dst_rarity": 11.5, "host_pair_novelty_ratio": 1.0}
     ) == pytest.approx(12.5)
     assert beacon_novelty({"dst_rarity": 3.9, "host_pair_novelty_ratio": 0.0})         == pytest.approx(3.9)
+
+
+def test_beacon_novelty_contributions_sum_to_raw() -> None:
+    f = {"dst_rarity": 11.5, "host_pair_novelty_ratio": 1.0}
+    contributions = beacon_novelty_contributions(f)
+    assert contributions == {
+        "dst_rarity": pytest.approx(11.5),
+        "host_pair_novelty_ratio": pytest.approx(1.0),
+    }
+    assert raw_score(contributions) == pytest.approx(beacon_novelty(f))
 
 
 def test_dns_contributions_split_heuristic() -> None:

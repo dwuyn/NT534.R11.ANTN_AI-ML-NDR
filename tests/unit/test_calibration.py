@@ -8,6 +8,7 @@ import pytest
 
 from ndr.features.calibration import (
     BenignCalibrator,
+    InsufficientBenignWindows,
     combine_p_values,
     combined_component_p_values,
     ensure_above_benign,
@@ -77,6 +78,40 @@ def test_rarity_expected_fp_and_beyond_range() -> None:
 def test_combine_p_values_bonferroni() -> None:
     out = combine_p_values(np.array([0.01, 0.6]), np.array([0.5, 0.4]))
     assert out.tolist() == pytest.approx([0.02, 0.8])
+
+
+def test_component_floor_at_alpha_cap() -> None:
+    # W_day = 250 / 10 = 25, so alpha is capped at 0.01 and the floor is
+    # 200 windows for one/two components but 300 for three.
+    c = cal(np.arange(250, dtype=float), days=10.0)
+    assert c.threshold(1.0) == pytest.approx(0.99)
+    assert c.threshold(1.0, components=2) == pytest.approx(0.99)
+    with pytest.raises(InsufficientBenignWindows) as exc:
+        c.threshold(1.0, components=3)
+    assert (exc.value.need, exc.value.got) == (300, 250)
+
+
+def test_component_floor_at_full_alpha_resolution() -> None:
+    # W_day = 5000 / 2.5 = 2000, so alpha = 0.0005 and Bonferroni m=3 needs
+    # 6000 benign windows even though the two-component floor (4000) passes.
+    c = cal(np.arange(5000, dtype=float), days=2.5)
+    assert c.threshold(1.0, components=2) == pytest.approx(0.9995)
+    with pytest.raises(InsufficientBenignWindows) as exc:
+        c.threshold(1.0, components=3)
+    assert (exc.value.need, exc.value.got) == (6000, 5000)
+
+
+def test_component_floor_keeps_m1_and_m2_unchanged() -> None:
+    small = cal(np.arange(199, dtype=float), days=10.0)
+    for components in (1, 2):
+        with pytest.raises(InsufficientBenignWindows) as exc:
+            small.threshold(1.0, components=components)
+        assert exc.value.need == 200
+    ok = cal(np.arange(200, dtype=float), days=10.0)
+    assert ok.threshold(1.0) == pytest.approx(0.99)
+    assert ok.threshold(1.0, components=2) == pytest.approx(0.99)
+    with pytest.raises(ValueError, match="components must be >= 1"):
+        ok.threshold(1.0, components=0)
 
 
 def test_combined_component_p_values_uses_component_count() -> None:

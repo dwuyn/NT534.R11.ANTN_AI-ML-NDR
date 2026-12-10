@@ -13,8 +13,10 @@ from ndr.datasets import (
     _portscan_runs,
     _train_or_skip,
 )
+from ndr.beacon.train import train_beacon
 from ndr.brute.train import train_brute
 from ndr.features.calibration import InsufficientBenignWindows
+from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.brute import generate_brute_corpus
 
 
@@ -149,6 +151,30 @@ def test_train_or_skip_brute_reports_resolution_skip(tmp_path: Path) -> None:
     got, need = int(match.group(1)), int(match.group(2))
     assert got < need
     assert not (tmp_path / "models" / "brute").exists()
+
+
+def test_train_or_skip_beacon_skips_below_component_floor(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    generate_beacon_corpus(runs_dir / "d5", seed=7)  # 8 h benign corpus
+
+    model, entry = _train_or_skip(
+        runs_dir / "d5",
+        tmp_path / "models" / "beacon",
+        train_beacon,
+        seed=7,
+    )
+
+    assert model is None
+    assert entry["status"] == "skipped"
+    match = re.fullmatch(
+        r"insufficient benign windows for calibration: (\d+) < (\d+)",
+        entry["reason"],
+    )
+    assert match, entry["reason"]
+    assert int(match.group(1)) < int(match.group(2))
+    assert not (tmp_path / "models" / "beacon").exists()
 
 
 def test_train_or_skip_brute_propagates_corpus_errors(tmp_path: Path) -> None:

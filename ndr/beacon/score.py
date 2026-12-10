@@ -33,6 +33,7 @@ from ndr.features.calibration import (
 from ndr.features.heuristics import (
     beacon_contributions,
     beacon_guard,
+    beacon_novelty_contributions,
     contribution_vector,
 )
 from ndr.features.windows import BEACON_MIN_EVENTS
@@ -122,7 +123,10 @@ def score_beacon(
 
             for snapshot, row in zip(snapshots, rows):
                 contribution = contribution_vector(
-                    beacon_contributions(snapshot.features),
+                    {
+                        **beacon_contributions(snapshot.features),
+                        **beacon_novelty_contributions(snapshot.features),
+                    },
                     BEACON_FEATURE_NAMES,
                 )
                 events.append(

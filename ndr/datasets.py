@@ -1160,9 +1160,11 @@ def _train_or_skip(
     """Train a supervised detector, or report why the corpus cannot calibrate.
 
     Public corpora are shorter than the 2/F days a production budget needs,
-    and the conformal calibrator also needs ``|B| >= 2/alpha`` (>= 200 windows
-    at ``alpha_max = 0.01``). A resolution failure skips the detector with the
-    runtime counts instead of fabricating a model; other errors propagate.
+    and the conformal calibrator also needs
+    ``|B| >= max(2, components)/alpha`` (>= 200 windows for one component and
+    >= 300 for D5's three components at ``alpha_max = 0.01``). A resolution
+    failure skips the detector with the runtime counts instead of fabricating
+    a model; other errors propagate.
     """
 
     try:
@@ -1198,7 +1200,8 @@ def train_datasets(
 
     # The public lab corpora are shorter than the 2/F days a production
     # budget needs, and the conformal calibrator also needs
-    # |B| >= 2/alpha (>= 200 windows at alpha_max = 0.01):
+    # |B| >= max(2, components)/alpha (>= 200 windows for one component,
+    # >= 300 for D5's three, at alpha_max = 0.01):
     # - D2's calibration quarter is 63 UWF 10-minute windows (0.4375 day,
     #   so F >= 4.57; a fresh prepare yields ~270 benign scan windows).
     # - D3's calibration quarter holds two 20-minute auth windows

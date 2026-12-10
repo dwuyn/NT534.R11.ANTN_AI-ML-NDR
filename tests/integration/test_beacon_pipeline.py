@@ -14,7 +14,7 @@ from ndr.synth.beacon import generate_beacon_corpus
 
 # The synthetic beacon runs are 30 minutes long with four benign families, so
 # the stratified split needs two runs per family to put every family in train
-# and calibration. F = 50 keeps at least twice the window floor at both
+# and calibration. F = 50 clears the three-component Bonferroni floor at both
 # levels; production training keeps F = 1 on a corpus spanning >= 2 days.
 SYNTH_BENIGN_RUNS = 8
 SYNTH_FP_BUDGET_PER_DAY = 50.0
@@ -74,6 +74,22 @@ def test_beacon_two_levels(tmp_path: Path) -> None:
         feature.shap is not None
         for event in events
         for feature in event.top_features
+    )
+    # Jittered C2 is caught by the novelty component, so its alerts must
+    # explain themselves with the novelty terms (203.0.113.54 is the jitter
+    # 35% destination in the synthetic corpus).
+    jitter_alerts = [
+        event
+        for event in events
+        if event.is_alert and event.entity.dst_ip == "203.0.113.54"
+    ]
+    assert jitter_alerts
+    assert all(
+        any(
+            feature.name in {"dst_rarity", "host_pair_novelty_ratio"}
+            for feature in event.top_features
+        )
+        for event in jitter_alerts
     )
     for line in (tmp_path / "d5.jsonl").read_text(encoding="utf-8").splitlines():
         if line.strip():

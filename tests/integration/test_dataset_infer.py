@@ -6,13 +6,11 @@ from pathlib import Path
 
 from ndr.contracts import AlertEvent
 from ndr.lab import LAB_LOG_TYPES
-from ndr.prelab import run_prelab
 from ndr.runtime import run_infer
 
 
-def test_run_infer_scores_all_detectors(tmp_path: Path) -> None:
-    prelab = tmp_path / "prelab"
-    run_prelab(prelab, seed=42)
+def test_run_infer_scores_all_detectors(tmp_path: Path, prelab_run) -> None:
+    prelab = prelab_run.workdir
 
     attack = None
     for run_json in sorted((prelab / "d7" / "synthetic").glob("*/run.json")):

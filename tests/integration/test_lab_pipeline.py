@@ -5,7 +5,6 @@ from pathlib import Path
 
 from ndr.contracts import GroundTruthRun
 from ndr.lab import prepare_lab_runs, run_lab_eval
-from ndr.prelab import run_prelab
 from ndr.risk.engine import load_alerts
 
 
@@ -34,9 +33,8 @@ def _raw_logs(prelab: Path, raw: Path) -> None:
                         out.write(path.read_text(encoding="utf-8"))
 
 
-def test_lab_pipeline_end_to_end(tmp_path: Path) -> None:
-    prelab = tmp_path / "prelab"
-    run_prelab(prelab, seed=42)
+def test_lab_pipeline_end_to_end(tmp_path: Path, prelab_run) -> None:
+    prelab = prelab_run.workdir
 
     manifest_data = _manifest(prelab)
     manifest = [GroundTruthRun.model_validate(item) for item in manifest_data]

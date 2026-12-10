@@ -57,9 +57,9 @@ def ensure_above_benign(
 class InsufficientBenignWindows(ValueError):
     """The benign calibration sample cannot resolve the requested FP budget.
 
-    Carries ``need`` (the ``2 / alpha`` window floor) and ``got`` (the benign
-    window count) so callers can report or skip a detector without parsing
-    the message.
+    Carries ``need`` (the ``max(2, components) / alpha`` window floor) and
+    ``got`` (the benign window count) so callers can report or skip a
+    detector without parsing the message.
     """
 
     def __init__(self, name: str, need: int, got: int) -> None:
@@ -118,9 +118,27 @@ class BenignCalibrator:
         k = self.benign.size - np.searchsorted(self.benign, scores, side="left")
         return (k + 1.0) / (self.benign.size + 1.0)
 
-    def threshold(self, fp_budget_per_day: float, alpha_max: float = 0.01) -> float:
+    def threshold(
+        self,
+        fp_budget_per_day: float,
+        alpha_max: float = 0.01,
+        components: int = 1,
+    ) -> float:
+        """Smallest p-value threshold resolving the requested FP budget.
+
+        With ``components`` Bonferroni-combined scorers the smallest combined
+        p-value is ``components / (n + 1)``, so the benign sample must hold
+        ``components / alpha`` windows for an alert to be possible at all.
+        ``max(2, components)`` keeps the two-window resolution the
+        single-component floor always required.
+        """
+
+        if components < 1:
+            raise ValueError(
+                f"{self.name}: components must be >= 1, got {components}"
+            )
         alpha = self._alpha(fp_budget_per_day, alpha_max)
-        need = ceil(2.0 / alpha)
+        need = ceil(max(2, components) / alpha)
         if self.benign.size < need:
             raise InsufficientBenignWindows(
                 self.name, need, int(self.benign.size)
@@ -180,16 +198,21 @@ def calibrate_benign(
     runs: Sequence[GroundTruthRun],
     name: str,
     fp_budget_per_day: float,
+    components: int = 1,
 ) -> tuple[BenignCalibrator, float]:
     """Fit the conformal benign calibrator on held-out runs and get a threshold.
 
     The observed duration of ``runs`` is the rate denominator, so the alert
     threshold follows ``alpha = min(F / W_day, alpha_max)`` (spec §4.2).
-    Raises when the benign sample is too small for the requested budget.
+    ``components`` is the Bonferroni component count of the detector; the
+    combined p-value floor rises with it. Raises when the benign sample is
+    too small for the requested budget.
     """
 
     calibrator = BenignCalibrator.fit(raw, observed_days(runs), name)
-    return calibrator, calibrator.threshold(fp_budget_per_day)
+    return calibrator, calibrator.threshold(
+        fp_budget_per_day, components=components
+    )
 
 
 def combine_p_values(*p: np.ndarray) -> np.ndarray:
