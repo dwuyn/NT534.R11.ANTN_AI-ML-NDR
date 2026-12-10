@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from ndr.contracts import GroundTruthRun
 from ndr.lab import prepare_lab_runs, run_lab_eval, train_lab_models
 from ndr.synth.beacon import generate_beacon_corpus
@@ -147,6 +149,49 @@ def _small_lab_fixture(tmp_path: Path) -> tuple[Path, Path]:
     return root, splits
 
 
+def _blank_calibration(
+    root: Path, splits: Path, detectors: list[str]
+) -> None:
+    """Replace calibration sections with runs whose logs hold no windows."""
+
+    payload = json.loads(splits.read_text(encoding="utf-8"))
+    for detector in detectors:
+        donor = root / payload[detector]["train"][0]
+        subdir = payload[detector]["train"][0].split("/")[0]
+        record = json.loads((donor / "run.json").read_text(encoding="utf-8"))
+        record["run_id"] = "blank-cal"
+        blank = root / subdir / "blank-cal"
+        blank.mkdir()
+        (blank / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        for name in ("conn.jsonl", "ssh.jsonl", "dns.jsonl"):
+            (blank / name).write_text("", encoding="utf-8")
+        payload[detector]["calibration"] = [f"{subdir}/blank-cal"]
+    splits.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _mixed_lab_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    """D1 trainable; D2/D3/D5/D7 skip on empty calibration windows."""
+
+    root = tmp_path / "mixed"
+    generate(out_dir=root / "d1", seed=42, benign_runs=48, attack_runs=4)
+    generate_scan_corpus(out_dir=root / "d2", seed=42)
+    generate_brute_corpus(out_dir=root / "d3", seed=42)
+    generate_beacon_corpus(out_dir=root / "d5", seed=42)
+    generate_dns_corpus(out_dir=root / "d7", seed=42)
+    splits = _write_splits(
+        root,
+        {
+            "D1": ("d1", 4, 42, 2),
+            "D2": ("d2", 2, 2, 2),
+            "D3": ("d3", 2, 2, 2),
+            "D5": ("d5", 2, 2, 2),
+            "D7": ("d7", 2, 2, 2),
+        },
+    )
+    _blank_calibration(root, splits, ["D2", "D3", "D5", "D7"])
+    return root, splits
+
+
 def report_run_ids(splits: Path) -> set[str]:
     payload = json.loads(splits.read_text(encoding="utf-8"))
     return {
@@ -184,6 +229,7 @@ def test_lab_train_then_eval_uses_report_only(tmp_path: Path) -> None:
     evaluated = {run for entry in out["detectors"].values() for run in entry["runs"]}
     assert evaluated == report_run_ids(splits)
     assert "alert_fp_per_day" in out["total"]
+    assert set(out["total"]["runs"]) == report_run_ids(splits)
     assert set(out["detectors"]) == {"D1", "D2", "D3", "D5", "D7"}
     assert out["skipped"] == []
     assert (tmp_path / "eval" / "summary.json").is_file()
@@ -214,4 +260,76 @@ def test_lab_train_records_calibration_skips(tmp_path: Path) -> None:
         "D5",
         "D7",
     }
-    assert "alert_fp_per_day" in out["total"]
+    assert out["total"] is None
+    lab_report = (tmp_path / "eval" / "lab.md").read_text(encoding="utf-8")
+    assert "No detector trained; report metrics are null." in lab_report
+
+
+def test_lab_train_skips_empty_calibration_windows(tmp_path: Path) -> None:
+    root, splits = _small_lab_fixture(tmp_path)
+    _blank_calibration(root, splits, ["D1", "D2", "D3", "D5", "D7"])
+
+    summary = train_lab_models(root, splits, tmp_path / "models")
+
+    need = {
+        "anomaly": 200,
+        "scan": 200,
+        "brute": 200,
+        "beacon": 300,
+        "dns": 200,
+    }
+    for name, entry in summary["models"].items():
+        assert entry["status"] == "skipped", (name, entry)
+        assert entry["reason"] == (
+            "insufficient benign windows for calibration: "
+            f"0 < {need[name]}"
+        )
+        assert not (tmp_path / "models" / name).exists()
+
+
+def test_lab_eval_total_uses_trained_detectors_only(tmp_path: Path) -> None:
+    root, splits = _mixed_lab_fixture(tmp_path)
+    train_lab_models(root, splits, tmp_path / "models")
+    manifest = json.loads(
+        (tmp_path / "models" / "MANIFEST.json").read_text(encoding="utf-8")
+    )
+    assert "status" not in manifest["models"]["anomaly"]
+    for name in ("scan", "brute", "beacon", "dns"):
+        assert manifest["models"][name]["status"] == "skipped"
+
+    out = run_lab_eval(root, splits, tmp_path / "models", tmp_path / "eval")
+
+    payload = json.loads(splits.read_text(encoding="utf-8"))
+    d1_report = {Path(entry).name for entry in payload["D1"]["report"]}
+    assert set(out["detectors"]) == {"D1"}
+    assert out["total"]["detectors"] == ["D1"]
+    assert set(out["total"]["runs"]) == d1_report
+    skipped_report = {
+        Path(entry).name
+        for detector in ("D2", "D3", "D5", "D7")
+        for entry in payload[detector]["report"]
+    }
+    assert skipped_report.isdisjoint(out["total"]["runs"])
+
+
+def test_lab_eval_requires_matching_manifest(tmp_path: Path) -> None:
+    root, splits = _small_lab_fixture(tmp_path)
+    train_lab_models(root, splits, tmp_path / "models")
+
+    with pytest.raises(FileNotFoundError, match="MANIFEST.json"):
+        run_lab_eval(
+            root, splits, tmp_path / "empty-models", tmp_path / "eval-missing"
+        )
+
+    models = tmp_path / "models"
+    stored = json.loads((models / "MANIFEST.json").read_text(encoding="utf-8"))[
+        "splits_sha256"
+    ]
+    splits.write_text(splits.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    computed = hashlib.sha256(splits.read_bytes()).hexdigest()
+
+    with pytest.raises(ValueError) as info:
+        run_lab_eval(root, splits, models, tmp_path / "eval-mismatch")
+    message = str(info.value)
+    assert stored in message
+    assert computed in message

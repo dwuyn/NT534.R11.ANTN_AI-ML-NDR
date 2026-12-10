@@ -396,11 +396,6 @@ def train_lab_models(
         kwargs: dict = {}
         if detector in LAB_SEEDED_DETECTORS:
             kwargs["seed"] = seed
-        if detector == "D3":
-            # CIC benign auth runs are sparse: at the production 5-event
-            # floor they yield no windows at all, so use the same 3-event
-            # corpus glue as the public CIC corpus (FP budget unchanged).
-            kwargs["min_events"] = 3
         model, entry = train_or_skip(
             splits[detector],
             model_dir,
@@ -472,6 +467,22 @@ def run_lab_eval(
     workdir = Path(workdir)
     splits = load_splits(splits_path, runs_root)
     _require_lab_splits(splits)
+
+    manifest_path = models_dir / "MANIFEST.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(manifest_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    splits_sha256 = _sha256_file(splits_path)
+    recorded_sha256 = manifest.get("splits_sha256")
+    if recorded_sha256 != splits_sha256:
+        raise ValueError(
+            f"{manifest_path}: splits_sha256 {recorded_sha256!r} does not "
+            f"match {splits_sha256} for {splits_path}"
+        )
+    manifest_models = (
+        manifest["models"] if isinstance(manifest.get("models"), dict) else {}
+    )
+
     _ensure_empty_directory(workdir, "workdir")
     workdir.mkdir(parents=True, exist_ok=True)
 
@@ -479,13 +490,6 @@ def run_lab_eval(
     detections_dir.mkdir(parents=True, exist_ok=True)
     staging = _stage_report_runs(workdir, splits)
     enrichment = load_enrichment(enrichment_path)
-
-    manifest_models: dict = {}
-    manifest_path = models_dir / "MANIFEST.json"
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if isinstance(manifest.get("models"), dict):
-            manifest_models = manifest["models"]
 
     detectors: dict[str, dict] = {}
     skipped: list[dict[str, str]] = []
@@ -497,13 +501,10 @@ def run_lab_eval(
         report_dirs = splits[detector].report
         if not report_dirs:
             raise ValueError(f"split for {detector} has no report runs")
-        runs = [
+        report_runs[detector] = [
             record
             for record, _ in load_runs(report_dirs, LAB_RUN_FILENAMES[detector])
         ]
-        report_runs[detector] = runs
-        for record in runs:
-            records_by_id.setdefault(record.run_id, record)
 
     for detector, model_name in LAB_MODEL_DIRS.items():
         model_dir = models_dir / model_name
@@ -525,16 +526,20 @@ def run_lab_eval(
         metrics["model"] = model_name
         detectors[detector] = metrics
         all_events.extend(events)
-
-    if not records_by_id:
-        raise ValueError("no report runs to evaluate; check the split manifest")
-    total_records = list(records_by_id.values())
-    total_alerts = build_alerts(all_events, enrichment)
-    total = evaluate(total_alerts, all_events, total_records)
-    total["runs"] = [record.run_id for record in total_records]
-    total["detectors"] = sorted(detectors)
+        for record in runs:
+            records_by_id.setdefault(record.run_id, record)
 
     alerts_path = workdir / "alerts.jsonl"
+    if detectors:
+        total_records = list(records_by_id.values())
+        total_alerts = build_alerts(all_events, enrichment)
+        total: dict | None = evaluate(total_alerts, all_events, total_records)
+        total["runs"] = [record.run_id for record in total_records]
+        total["detectors"] = sorted(detectors)
+    else:
+        total = None
+        total_alerts = []
+
     write_alerts(total_alerts, alerts_path)
     summary: dict = {
         "detectors": detectors,
@@ -552,18 +557,22 @@ def run_lab_eval(
         json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
     )
 
-    lines = [
-        "# Lab NDR evaluation",
-        "",
-        "| detector | model | runs | run_recall | alert_fp_per_day |",
-        "|---|---|---:|---:|---:|",
-    ]
-    for detector, entry in detectors.items():
-        lines.append(
-            f"| {detector} | {entry['model']} | {len(entry['runs'])} | "
-            f"{entry['run_recall']['value']:.2f} | "
-            f"{entry['alert_fp_per_day']['value']:.2f} |"
+    lines = ["# Lab NDR evaluation", ""]
+    if detectors:
+        lines.extend(
+            [
+                "| detector | model | runs | run_recall | alert_fp_per_day |",
+                "|---|---|---:|---:|---:|",
+            ]
         )
+        for detector, entry in detectors.items():
+            lines.append(
+                f"| {detector} | {entry['model']} | {len(entry['runs'])} | "
+                f"{entry['run_recall']['value']:.2f} | "
+                f"{entry['alert_fp_per_day']['value']:.2f} |"
+            )
+    else:
+        lines.append("No detector trained; report metrics are null.")
     if skipped:
         lines.extend(["", "## Skipped detectors", ""])
         for entry in skipped:

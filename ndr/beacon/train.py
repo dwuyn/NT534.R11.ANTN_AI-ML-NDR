@@ -37,9 +37,11 @@ from ndr.features.beacon import (
 )
 from ndr.features.calibration import (
     BenignCalibrator,
+    InsufficientBenignWindows,
     calibrate_benign,
     combined_component_p_values,
     score_rows,
+    zero_window_floor,
 )
 from ndr.features.heuristics import (
     beacon_contributions,
@@ -210,8 +212,10 @@ def train_beacon(
                 )
             )
         if not snapshots:
-            raise ValueError(
-                f"calibration runs produced no benign {level} beacon windows"
+            raise InsufficientBenignWindows(
+                f"{CALIBRATOR_NAME}-{level}",
+                zero_window_floor(components=COMPONENTS),
+                0,
             )
         matrix = iforest_matrix(snapshots)
         calibrator_heuristic, threshold = calibrate_benign(

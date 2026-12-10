@@ -13,7 +13,12 @@ from ndr.features.baseline import (
     finalize_profile,
     save_profile,
 )
-from ndr.features.calibration import calibrate_benign, score_rows
+from ndr.features.calibration import (
+    InsufficientBenignWindows,
+    calibrate_benign,
+    score_rows,
+    zero_window_floor,
+)
 from ndr.features.heuristics import raw_score, scan_contributions, scan_guard
 from ndr.features.scan import (
     SCAN_FEATURE_NAMES,
@@ -83,7 +88,7 @@ def train_scan(
     for _, conn_path in calibration_runs:
         calibration_snapshots.extend(_snapshots_for_run(conn_path, profile))
     if not calibration_snapshots:
-        raise ValueError("calibration runs produced no benign scan windows")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, zero_window_floor(), 0)
 
     raw_calibration = raw_scores(calibration_snapshots)
     calibrator, threshold = calibrate_benign(

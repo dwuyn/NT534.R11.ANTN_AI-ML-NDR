@@ -9,7 +9,11 @@ import joblib
 import numpy as np
 
 from ndr.contracts import GroundTruthRun, ModelMetadata
-from ndr.features.calibration import score_rows
+from ndr.features.calibration import (
+    InsufficientBenignWindows,
+    score_rows,
+    zero_window_floor,
+)
 from ndr.features.lateral import (
     LATERAL_FEATURE_NAMES,
     LATERAL_FEATURE_SET_VERSION,
@@ -109,7 +113,7 @@ def train_lateral(
             _snapshots_for_run(run, mapping_path.parent, baseline)
         )
     if not calibration_snapshots:
-        raise ValueError("calibration runs produced no benign lateral windows")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, zero_window_floor(), 0)
 
     lgbm, lgbm_params, calibrator, threshold = fit_calibrated_lgbm(
         x_train,

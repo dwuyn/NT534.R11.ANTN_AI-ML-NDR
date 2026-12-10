@@ -1,5 +1,5 @@
 {
-  "_note": "v0 — benign laptop vs attack PVE, vi phạm spec §6.1; chỉ để smoke pipeline",
+  "_note": "v0 — benign laptop vs attack PVE, vi phạm spec §6.1; chỉ để smoke pipeline; D3 là CIC benign vs CIC patator (FTP train / SSH report), không phải PVE",
   "D1": {
     "train": [
       "d1/laptop-benign-01",

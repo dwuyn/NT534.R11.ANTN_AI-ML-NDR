@@ -20,7 +20,12 @@ from ndr.features.brute import (
     load_auth_records,
     save_brute_profile,
 )
-from ndr.features.calibration import calibrate_benign, score_rows
+from ndr.features.calibration import (
+    InsufficientBenignWindows,
+    calibrate_benign,
+    score_rows,
+    zero_window_floor,
+)
 from ndr.features.heuristics import (
     brute_contributions,
     brute_guard,
@@ -99,7 +104,7 @@ def train_brute(
             _snapshots_for_run(ssh_path.parent, profile, min_events)
         )
     if not calibration_snapshots:
-        raise ValueError("calibration runs produced no benign auth windows")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, zero_window_floor(), 0)
 
     raw_calibration = raw_scores(calibration_snapshots)
     calibrator, threshold = calibrate_benign(

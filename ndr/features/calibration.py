@@ -69,6 +69,22 @@ class InsufficientBenignWindows(ValueError):
         super().__init__(f"{name}: need >= {need} benign windows, got {got}")
 
 
+def zero_window_floor(components: int = 1, alpha_max: float = 0.01) -> int:
+    """Window floor when the calibration section yields no benign windows.
+
+    With no windows ``W_day`` is zero, so ``alpha = min(F / W_day, alpha_max)``
+    reaches ``alpha_max`` and the calibrator's ``max(2, components) / alpha``
+    floor becomes this value. Trainers raise it as
+    :class:`InsufficientBenignWindows` so callers can skip the detector.
+    """
+
+    if components < 1:
+        raise ValueError(f"components must be >= 1, got {components}")
+    if not 0.0 < alpha_max <= 1.0:
+        raise ValueError(f"alpha_max must be in (0, 1], got {alpha_max}")
+    return ceil(max(2, components) / alpha_max)
+
+
 @dataclass(frozen=True)
 class BenignCalibrator:
     """Conformal p-values against a held-out benign raw-score sample.

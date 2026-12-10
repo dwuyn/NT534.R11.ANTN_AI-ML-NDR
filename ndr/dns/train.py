@@ -11,9 +11,11 @@ import numpy as np
 from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.features.calibration import (
     BenignCalibrator,
+    InsufficientBenignWindows,
     calibrate_benign,
     combined_component_p_values,
     score_rows,
+    zero_window_floor,
 )
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
@@ -139,7 +141,9 @@ def train_dns(
             _snapshots_for_run(run, dns_path, baseline, min_events=min_events)
         )
     if not calibration_snapshots:
-        raise ValueError("calibration runs produced no benign DNS windows")
+        raise InsufficientBenignWindows(
+            CALIBRATOR_NAME, zero_window_floor(components=COMPONENTS), 0
+        )
 
     raw_calibration_lgbm = raw_scores(lgbm, _matrix(calibration_snapshots))
     raw_calibration_heuristic = heuristic_raw_scores(calibration_snapshots)
