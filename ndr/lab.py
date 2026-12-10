@@ -3,21 +3,30 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
 import re
 import shutil
+import subprocess
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
-from ndr.anomaly.report import build_report
 from ndr.anomaly.score import score
+from ndr.anomaly.train import train
 from ndr.beacon.score import score_beacon
+from ndr.beacon.train import train_beacon
 from ndr.brute.score import score_brute
-from ndr.contracts import GroundTruthRun
+from ndr.brute.train import train_brute
+from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.dns.score import score_dns
+from ndr.dns.train import train_dns
+from ndr.evaluation import evaluate
+from ndr.features.calibration import InsufficientBenignWindows
+from ndr.reporting.model_card import write_model_card
 from ndr.risk.engine import (
     build_alerts,
     load_detections,
@@ -26,6 +35,8 @@ from ndr.risk.engine import (
 )
 from ndr.risk.report import build_risk_report
 from ndr.scan.score import score_scan
+from ndr.scan.train import train_scan
+from ndr.splits import RunSplit, load_runs, load_splits
 
 LAB_LOG_TYPES = (
     "conn",
@@ -58,8 +69,35 @@ LAB_ATTACK_SCENARIOS = frozenset(
 )
 LAB_SUPPORTED_DETECTORS = frozenset({"D1", "D2", "D3", "D5", "D7"})
 LAB_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-LAB_MODEL_KEYS = frozenset({"anomaly", "scan", "brute", "beacon", "dns"})
-TARGET_FP_PER_DAY = 10.0
+LAB_MODEL_DIRS = {
+    "D1": "anomaly",
+    "D2": "scan",
+    "D3": "brute",
+    "D5": "beacon",
+    "D7": "dns",
+}
+LAB_TRAINERS = {
+    "D1": train,
+    "D2": train_scan,
+    "D3": train_brute,
+    "D5": train_beacon,
+    "D7": train_dns,
+}
+LAB_SCORERS = {
+    "D1": score,
+    "D2": score_scan,
+    "D3": score_brute,
+    "D5": score_beacon,
+    "D7": score_dns,
+}
+LAB_RUN_FILENAMES = {
+    "D1": "conn.jsonl",
+    "D2": "conn.jsonl",
+    "D3": "ssh.jsonl",
+    "D5": "conn.jsonl",
+    "D7": "dns.jsonl",
+}
+LAB_SEEDED_DETECTORS = frozenset({"D1", "D5", "D7"})
 
 
 def load_lab_manifest(path: Path) -> list[GroundTruthRun]:
@@ -261,126 +299,255 @@ def prepare_lab_runs(
     return [out_dir / run.run_id for run in sorted(runs, key=lambda item: item.run_id)]
 
 
-def _detector_entry(events: Sequence, report: dict) -> dict[str, float | int]:
-    return {
-        "attack_recall": float(report["attack_recall"]),
-        "benign_fp_per_day": float(report["benign_fp_per_day"]),
-        "detections": len(events),
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _git_commit() -> str:
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=Path.cwd(),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _require_lab_splits(splits: Mapping[str, RunSplit]) -> None:
+    expected = set(LAB_MODEL_DIRS)
+    if set(splits) == expected:
+        return
+    missing = sorted(expected - set(splits))
+    extra = sorted(set(splits) - expected)
+    raise ValueError(
+        "lab split manifest must define exactly "
+        f"{sorted(expected)}; missing {missing}, unexpected {extra}"
+    )
+
+
+def _write_sha256sums(out_dir: Path) -> None:
+    lines: list[str] = []
+    for path in sorted(out_dir.rglob("*")):
+        if not path.is_file() or path.name == "SHA256SUMS":
+            continue
+        relative = path.relative_to(out_dir).as_posix()
+        lines.append(f"{_sha256_file(path)}  {relative}")
+    (out_dir / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def train_or_skip(
+    split: RunSplit, out_dir: Path, train_fn, **train_kwargs
+) -> tuple[ModelMetadata | None, dict]:
+    """Train one detector, or report why its calibration sample is too small.
+
+    A corpus shorter than ``max(2, components) / alpha`` benign windows cannot
+    resolve the production FP budget. That resolution failure skips the
+    detector with the measured counts instead of fabricating a model; every
+    other error propagates.
+    """
+
+    try:
+        model = train_fn(split, out_dir=out_dir, **train_kwargs)
+    except InsufficientBenignWindows as exc:
+        return None, {
+            "status": "skipped",
+            "reason": (
+                "insufficient benign windows for calibration: "
+                f"{exc.got} < {exc.need}"
+            ),
+        }
+    return model, {
+        "model": model.model_name,
+        "threshold": model.threshold,
+        "metrics": model.metrics,
     }
+
+
+def train_lab_models(
+    runs_root: Path,
+    splits_path: Path,
+    out_dir: Path,
+    seed: int = 42,
+) -> dict:
+    """Train the five lab detectors from an explicit split manifest.
+
+    Writes ``MANIFEST.json`` (git commit, split hash, per-model scorer and
+    calibration), one model card per trained detector, and ``SHA256SUMS`` for
+    every artifact. Detectors whose calibration sample cannot resolve the
+    production FP budget are recorded as skipped and produce no model dir.
+    """
+
+    runs_root = Path(runs_root)
+    splits_path = Path(splits_path)
+    out_dir = Path(out_dir)
+    splits = load_splits(splits_path, runs_root)
+    _require_lab_splits(splits)
+    _ensure_empty_directory(out_dir, "models directory")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    models: dict[str, dict] = {}
+    for detector, model_name in LAB_MODEL_DIRS.items():
+        model_dir = out_dir / model_name
+        kwargs: dict = {}
+        if detector in LAB_SEEDED_DETECTORS:
+            kwargs["seed"] = seed
+        if detector == "D3":
+            # CIC benign auth runs are sparse: at the production 5-event
+            # floor they yield no windows at all, so use the same 3-event
+            # corpus glue as the public CIC corpus (FP budget unchanged).
+            kwargs["min_events"] = 3
+        model, entry = train_or_skip(
+            splits[detector],
+            model_dir,
+            LAB_TRAINERS[detector],
+            **kwargs,
+        )
+        if model is None:
+            models[model_name] = {"detector": detector, **entry}
+            continue
+        models[model_name] = {
+            "detector": detector,
+            "model": model.model_name,
+            "threshold": model.threshold,
+            "scorer": model.scorer,
+            "calibration": model.calibration,
+            "metrics": model.metrics,
+        }
+        write_model_card(model_dir, out_dir / "cards" / f"{model_name}.md")
+
+    manifest = {
+        "commit": _git_commit(),
+        "created_at": datetime.now(UTC).isoformat(),
+        "splits_sha256": _sha256_file(splits_path),
+        "models": models,
+    }
+    (out_dir / "MANIFEST.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    _write_sha256sums(out_dir)
+    return manifest
+
+
+def _stage_report_runs(
+    workdir: Path, splits: Mapping[str, RunSplit]
+) -> dict[str, Path]:
+    staging: dict[str, Path] = {}
+    for detector in LAB_MODEL_DIRS:
+        stage = workdir / "report-runs" / detector
+        stage.mkdir(parents=True, exist_ok=True)
+        for run_dir in splits[detector].report:
+            destination = stage / run_dir.name
+            if destination.exists() or destination.is_symlink():
+                raise ValueError(
+                    f"{detector}: duplicate report run {run_dir.name}"
+                )
+            destination.symlink_to(run_dir.resolve())
+        staging[detector] = stage
+    return staging
 
 
 def run_lab_eval(
-    runs_dir: Path,
+    runs_root: Path,
+    splits_path: Path,
+    models_dir: Path,
     workdir: Path,
-    model_dirs: Mapping[str, Path],
     enrichment_path: Path | None = None,
 ) -> dict:
-    if set(model_dirs) != LAB_MODEL_KEYS:
-        raise ValueError(
-            f"model_dirs must have keys {sorted(LAB_MODEL_KEYS)}, "
-            f"got {sorted(model_dirs)}"
+    """Score only the report split of each trained lab detector.
+
+    The report runs are staged as symlinks under ``workdir/report-runs/<D>``
+    so each scorer only sees its own detector's held-out runs. The summary
+    holds the §7.2 :func:`ndr.evaluation.evaluate` output per detector and
+    over their union; detectors without a trained model are listed as skipped.
+    """
+
+    runs_root = Path(runs_root)
+    splits_path = Path(splits_path)
+    models_dir = Path(models_dir)
+    workdir = Path(workdir)
+    splits = load_splits(splits_path, runs_root)
+    _require_lab_splits(splits)
+    _ensure_empty_directory(workdir, "workdir")
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    detections_dir = workdir / "detections"
+    detections_dir.mkdir(parents=True, exist_ok=True)
+    staging = _stage_report_runs(workdir, splits)
+    enrichment = load_enrichment(enrichment_path)
+
+    manifest_models: dict = {}
+    manifest_path = models_dir / "MANIFEST.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(manifest.get("models"), dict):
+            manifest_models = manifest["models"]
+
+    detectors: dict[str, dict] = {}
+    skipped: list[dict[str, str]] = []
+    all_events = []
+    records_by_id: dict[str, GroundTruthRun] = {}
+    report_runs: dict[str, list[GroundTruthRun]] = {}
+
+    for detector in LAB_MODEL_DIRS:
+        report_dirs = splits[detector].report
+        if not report_dirs:
+            raise ValueError(f"split for {detector} has no report runs")
+        runs = [
+            record
+            for record, _ in load_runs(report_dirs, LAB_RUN_FILENAMES[detector])
+        ]
+        report_runs[detector] = runs
+        for record in runs:
+            records_by_id.setdefault(record.run_id, record)
+
+    for detector, model_name in LAB_MODEL_DIRS.items():
+        model_dir = models_dir / model_name
+        if not (model_dir / "metadata.json").is_file():
+            reason = manifest_models.get(model_name, {}).get(
+                "reason", "model not trained"
+            )
+            skipped.append({"detector": detector, "reason": reason})
+            continue
+        runs = report_runs[detector]
+        events = LAB_SCORERS[detector](
+            input_dir=staging[detector],
+            model_dir=model_dir,
+            out_path=detections_dir / f"{model_name}.jsonl",
+        )
+        alerts = build_alerts(events, enrichment)
+        metrics = evaluate(alerts, events, runs)
+        metrics["runs"] = [record.run_id for record in runs]
+        metrics["model"] = model_name
+        detectors[detector] = metrics
+        all_events.extend(events)
+
+    if not records_by_id:
+        raise ValueError("no report runs to evaluate; check the split manifest")
+    total_records = list(records_by_id.values())
+    total_alerts = build_alerts(all_events, enrichment)
+    total = evaluate(total_alerts, all_events, total_records)
+    total["runs"] = [record.run_id for record in total_records]
+    total["detectors"] = sorted(detectors)
+
+    alerts_path = workdir / "alerts.jsonl"
+    write_alerts(total_alerts, alerts_path)
+    summary: dict = {
+        "detectors": detectors,
+        "skipped": skipped,
+        "total": total,
+    }
+    if detectors:
+        summary["risk"] = build_risk_report(
+            alerts_path=alerts_path,
+            input_dir=detections_dir,
+            out_path=workdir / "risk.md",
         )
 
-    runs_dir = Path(runs_dir)
-    workdir = Path(workdir)
-    _ensure_empty_directory(workdir, "workdir")
-    detections_dir = workdir / "detections"
-    reports_dir = workdir / "reports"
-    detections_dir.mkdir(parents=True, exist_ok=True)
-    reports_dir.mkdir(parents=True, exist_ok=True)
-
-    d1_events = score(
-        input_dir=runs_dir,
-        model_dir=Path(model_dirs["anomaly"]),
-        out_path=detections_dir / "anomaly.jsonl",
-    )
-    d2_events = score_scan(
-        input_dir=runs_dir,
-        model_dir=Path(model_dirs["scan"]),
-        out_path=detections_dir / "scan.jsonl",
-    )
-    d3_events = score_brute(
-        input_dir=runs_dir,
-        model_dir=Path(model_dirs["brute"]),
-        out_path=detections_dir / "brute.jsonl",
-    )
-    d5_events = score_beacon(
-        input_dir=runs_dir,
-        model_dir=Path(model_dirs["beacon"]),
-        out_path=detections_dir / "beacon.jsonl",
-    )
-    d7_events = score_dns(
-        input_dir=runs_dir,
-        model_dir=Path(model_dirs["dns"]),
-        out_path=detections_dir / "dns.jsonl",
-    )
-
-    reports = {
-        "D1": build_report(
-            detections_path=detections_dir / "anomaly.jsonl",
-            input_dir=runs_dir,
-            out_path=reports_dir / "d1.md",
-            title="D1 anomaly report (lab)",
-            target_fp_per_day=TARGET_FP_PER_DAY,
-        ),
-        "D2": build_report(
-            detections_path=detections_dir / "scan.jsonl",
-            input_dir=runs_dir,
-            out_path=reports_dir / "d2.md",
-            title="D2 port scan report (lab)",
-            target_fp_per_day=TARGET_FP_PER_DAY,
-        ),
-        "D3": build_report(
-            detections_path=detections_dir / "brute.jsonl",
-            input_dir=runs_dir,
-            out_path=reports_dir / "d3.md",
-            title="D3 brute force report (lab)",
-            target_fp_per_day=TARGET_FP_PER_DAY,
-            run_filename="ssh.jsonl",
-        ),
-        "D5": build_report(
-            detections_path=detections_dir / "beacon.jsonl",
-            input_dir=runs_dir,
-            out_path=reports_dir / "d5.md",
-            title="D5 beaconing report (lab)",
-            target_fp_per_day=TARGET_FP_PER_DAY,
-        ),
-        "D7": build_report(
-            detections_path=detections_dir / "dns.jsonl",
-            input_dir=runs_dir,
-            out_path=reports_dir / "d7.md",
-            title="D7 DNS tunneling report (lab)",
-            target_fp_per_day=TARGET_FP_PER_DAY,
-            run_filename="dns.jsonl",
-        ),
-    }
-
-    events = {
-        "D1": d1_events,
-        "D2": d2_events,
-        "D3": d3_events,
-        "D5": d5_events,
-        "D7": d7_events,
-    }
-    detectors = {
-        name: _detector_entry(events[name], reports[name]) for name in events
-    }
-
-    enrichment = load_enrichment(enrichment_path)
-    alerts_path = workdir / "alerts.jsonl"
-    alerts = build_alerts(load_detections(detections_dir), enrichment)
-    write_alerts(alerts, alerts_path)
-    risk = build_risk_report(
-        alerts_path=alerts_path,
-        input_dir=detections_dir,
-        out_path=workdir / "risk.md",
-    )
-
-    summary = {
-        "detectors": detectors,
-        "risk": risk,
-        "excluded_detectors": ["D4", "D6"],
-    }
     (workdir / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
     )
@@ -388,27 +555,18 @@ def run_lab_eval(
     lines = [
         "# Lab NDR evaluation",
         "",
-        "| detector | detections | attack_recall | benign_fp_per_day |",
-        "|---|---:|---:|---:|",
+        "| detector | model | runs | run_recall | alert_fp_per_day |",
+        "|---|---|---:|---:|---:|",
     ]
-    for name, entry in detectors.items():
+    for detector, entry in detectors.items():
         lines.append(
-            f"| {name} | {entry['detections']} | "
-            f"{entry['attack_recall']:.2f} | "
-            f"{entry['benign_fp_per_day']:.2f} |"
+            f"| {detector} | {entry['model']} | {len(entry['runs'])} | "
+            f"{entry['run_recall']['value']:.2f} | "
+            f"{entry['alert_fp_per_day']['value']:.2f} |"
         )
-    lines.extend(
-        [
-            "",
-            "## Risk",
-            "",
-            f"- Raw alerts: {risk['raw_alerts']}",
-            f"- Fused alerts: {risk['fused_alerts']}",
-            f"- Reduction: {risk['reduction'] * 100:.2f}%",
-            f"- MITRE coverage: {risk['mitre_coverage'] * 100:.2f}%",
-            "",
-            "D4/D6 excluded: no malware scenario / no Windows SMB victim.",
-        ]
-    )
+    if skipped:
+        lines.extend(["", "## Skipped detectors", ""])
+        for entry in skipped:
+            lines.append(f"- {entry['detector']}: {entry['reason']}")
     (workdir / "lab.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary

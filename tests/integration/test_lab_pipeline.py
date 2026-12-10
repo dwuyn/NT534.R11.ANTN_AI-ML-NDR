@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 from ndr.contracts import GroundTruthRun
-from ndr.lab import prepare_lab_runs, run_lab_eval
-from ndr.risk.engine import load_alerts
+from ndr.lab import prepare_lab_runs, run_lab_eval, train_lab_models
+from ndr.synth.beacon import generate_beacon_corpus
+from ndr.synth.brute import generate_brute_corpus
+from ndr.synth.dns import generate_dns_corpus
+from ndr.synth.generate import generate
+from ndr.synth.scan import generate_scan_corpus
+
+MODEL_NAMES = ("anomaly", "scan", "brute", "beacon", "dns")
 
 
 def _manifest(prelab: Path) -> list[dict]:
@@ -33,7 +40,7 @@ def _raw_logs(prelab: Path, raw: Path) -> None:
                         out.write(path.read_text(encoding="utf-8"))
 
 
-def test_lab_pipeline_end_to_end(tmp_path: Path, prelab_run) -> None:
+def test_lab_prepare_end_to_end(tmp_path: Path, prelab_run) -> None:
     prelab = prelab_run.workdir
 
     manifest_data = _manifest(prelab)
@@ -51,25 +58,160 @@ def test_lab_pipeline_end_to_end(tmp_path: Path, prelab_run) -> None:
     assert not (lab_runs / "d4").exists()
     assert not (lab_runs / "d6").exists()
 
-    summary = run_lab_eval(
-        runs_dir=lab_runs,
-        workdir=tmp_path / "lab-eval",
-        model_dirs={
-            "anomaly": prelab / "d1" / "model",
-            "scan": prelab / "d2" / "model",
-            "brute": prelab / "d3" / "model",
-            "beacon": prelab / "d5" / "model",
-            "dns": prelab / "d7" / "model",
+
+def _write_splits(
+    root: Path,
+    plan: dict[str, tuple[str, int, int, int]],
+) -> Path:
+    """Write split entries: ``(subdir, benign_train, benign_cal, attack_train)``."""
+
+    payload: dict[str, dict[str, list[str]]] = {}
+    for detector, (subdir, benign_train, benign_cal, attack_train) in plan.items():
+        records = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted((root / subdir).glob("*/run.json"))
+        ]
+        benign = sorted(
+            record["run_id"] for record in records if record["kind"] == "benign"
+        )
+        attacks = sorted(
+            record["run_id"] for record in records if record["kind"] == "attack"
+        )
+        payload[detector] = {
+            "train": [
+                f"{subdir}/{run_id}"
+                for run_id in benign[:benign_train] + attacks[:attack_train]
+            ],
+            "calibration": [
+                f"{subdir}/{run_id}"
+                for run_id in benign[benign_train : benign_train + benign_cal]
+            ],
+            "report": [
+                f"{subdir}/{run_id}"
+                for run_id in benign[benign_train + benign_cal :]
+                + attacks[attack_train:]
+            ],
+        }
+    path = root.parent / "splits.json"
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def build_lab_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    """Synthetic corpora long enough to resolve production FP budgets."""
+
+    root = tmp_path / "lab"
+    generate(out_dir=root / "d1", seed=42, benign_runs=48, attack_runs=4)
+    generate_scan_corpus(
+        out_dir=root / "d2", seed=42, benign_runs=104, attack_runs=8
+    )
+    generate_brute_corpus(
+        out_dir=root / "d3", seed=42, benign_runs=104, attack_runs=8
+    )
+    generate_beacon_corpus(
+        out_dir=root / "d5", seed=42, benign_runs=150, attack_runs=8
+    )
+    generate_dns_corpus(
+        out_dir=root / "d7", seed=42, benign_runs=104, attack_runs=8
+    )
+    splits = _write_splits(
+        root,
+        {
+            "D1": ("d1", 4, 42, 2),
+            "D2": ("d2", 4, 98, 3),
+            "D3": ("d3", 4, 98, 3),
+            "D5": ("d5", 4, 144, 3),
+            "D7": ("d7", 4, 98, 3),
         },
     )
+    return root, splits
 
-    assert set(summary["detectors"]) == {"D1", "D2", "D3", "D5", "D7"}
-    assert summary["excluded_detectors"] == ["D4", "D6"]
-    assert sorted(
-        path.name for path in (tmp_path / "lab-eval" / "detections").glob("*.jsonl")
-    ) == ["anomaly.jsonl", "beacon.jsonl", "brute.jsonl", "dns.jsonl", "scan.jsonl"]
-    load_alerts(tmp_path / "lab-eval" / "alerts.jsonl")
-    assert (tmp_path / "lab-eval" / "risk.md").is_file()
-    assert (tmp_path / "lab-eval" / "summary.json").is_file()
-    lab_report = (tmp_path / "lab-eval" / "lab.md").read_text(encoding="utf-8")
-    assert "D4/D6 excluded: no malware scenario / no Windows SMB victim." in lab_report
+
+def _small_lab_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "small"
+    generate(out_dir=root / "d1", seed=42, benign_runs=6, attack_runs=4)
+    generate_scan_corpus(out_dir=root / "d2", seed=42)
+    generate_brute_corpus(out_dir=root / "d3", seed=42)
+    generate_beacon_corpus(out_dir=root / "d5", seed=42)
+    generate_dns_corpus(out_dir=root / "d7", seed=42)
+    splits = _write_splits(
+        root,
+        {
+            "D1": ("d1", 2, 2, 1),
+            "D2": ("d2", 2, 2, 2),
+            "D3": ("d3", 2, 2, 2),
+            "D5": ("d5", 2, 2, 2),
+            "D7": ("d7", 2, 2, 2),
+        },
+    )
+    return root, splits
+
+
+def report_run_ids(splits: Path) -> set[str]:
+    payload = json.loads(splits.read_text(encoding="utf-8"))
+    return {
+        Path(entry).name
+        for split in payload.values()
+        if isinstance(split, dict)
+        for entry in split["report"]
+    }
+
+
+def test_lab_train_then_eval_uses_report_only(tmp_path: Path) -> None:
+    root, splits = build_lab_fixture(tmp_path)
+    summary = train_lab_models(root, splits, tmp_path / "models")
+    models = tmp_path / "models"
+    manifest = json.loads((models / "MANIFEST.json").read_text(encoding="utf-8"))
+
+    assert manifest["splits_sha256"] == hashlib.sha256(splits.read_bytes()).hexdigest()
+    assert len(manifest["commit"]) == 40
+    assert manifest["created_at"]
+    assert set(manifest["models"]) == set(MODEL_NAMES)
+    for entry in manifest["models"].values():
+        assert "status" not in entry, entry
+        assert entry["scorer"]
+        assert entry["calibration"]
+    assert set(summary["models"]) == set(MODEL_NAMES)
+
+    checksums = (models / "SHA256SUMS").read_text(encoding="utf-8")
+    assert f"{hashlib.sha256((models / 'MANIFEST.json').read_bytes()).hexdigest()}  MANIFEST.json" in checksums
+    assert "  cards/anomaly.md" in checksums
+    assert sorted(path.name for path in (models / "cards").glob("*.md")) == sorted(
+        f"{name}.md" for name in MODEL_NAMES
+    )
+
+    out = run_lab_eval(root, splits, models, tmp_path / "eval")
+    evaluated = {run for entry in out["detectors"].values() for run in entry["runs"]}
+    assert evaluated == report_run_ids(splits)
+    assert "alert_fp_per_day" in out["total"]
+    assert set(out["detectors"]) == {"D1", "D2", "D3", "D5", "D7"}
+    assert out["skipped"] == []
+    assert (tmp_path / "eval" / "summary.json").is_file()
+    d5_report = json.loads(splits.read_text(encoding="utf-8"))["D5"]["report"]
+    staged = tmp_path / "eval" / "report-runs" / "D5" / Path(d5_report[0]).name
+    assert staged.is_symlink()
+
+
+def test_lab_train_records_calibration_skips(tmp_path: Path) -> None:
+    root, splits = _small_lab_fixture(tmp_path)
+    summary = train_lab_models(root, splits, tmp_path / "models")
+
+    manifest = json.loads(
+        (tmp_path / "models" / "MANIFEST.json").read_text(encoding="utf-8")
+    )
+    assert set(summary["models"]) == set(MODEL_NAMES)
+    for name, entry in manifest["models"].items():
+        assert entry["status"] == "skipped", (name, entry)
+        assert "insufficient benign windows for calibration" in entry["reason"]
+        assert not (tmp_path / "models" / name).exists()
+
+    out = run_lab_eval(root, splits, tmp_path / "models", tmp_path / "eval")
+    assert out["detectors"] == {}
+    assert {entry["detector"] for entry in out["skipped"]} == {
+        "D1",
+        "D2",
+        "D3",
+        "D5",
+        "D7",
+    }
+    assert "alert_fp_per_day" in out["total"]

@@ -204,3 +204,42 @@ def test_observed_days_rejects_zero_duration() -> None:
         observed_days(
             [run(start="2026-12-01T00:00:00Z", end="2026-12-01T00:00:00Z")]
         )
+
+
+def test_load_splits_ignores_underscore_metadata(tmp_path: Path) -> None:
+    root = make_runs(tmp_path, benign=3, attack=0)
+    path = tmp_path / "splits.json"
+    path.write_text(
+        json.dumps(
+            {
+                "_note": "v0 - metadata only",
+                "D1": {
+                    "train": ["benign-00"],
+                    "calibration": ["benign-01"],
+                    "report": ["benign-02"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    splits = load_splits(path, root)
+    assert set(splits) == {"D1"}
+
+
+def test_load_splits_rejects_empty_calibration(tmp_path: Path) -> None:
+    root = make_runs(tmp_path, benign=3, attack=0)
+    path = tmp_path / "splits.json"
+    path.write_text(
+        json.dumps(
+            {
+                "D1": {
+                    "train": ["benign-00"],
+                    "calibration": [],
+                    "report": ["benign-01", "benign-02"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="calibration"):
+        load_splits(path, root)

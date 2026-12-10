@@ -1,0 +1,85 @@
+{
+  "_note": "v0 — benign laptop vs attack PVE, vi phạm spec §6.1; chỉ để smoke pipeline",
+  "D1": {
+    "train": [
+      "d1/laptop-benign-01",
+      "d1/laptop-benign-02",
+      "d1/laptop-benign-03",
+      "d1/laptop-benign-04"
+    ],
+    "calibration": ["d1/laptop-benign-05"],
+    "report": ["d1/laptop-benign-06"]
+  },
+  "D2": {
+    "train": [
+      "d2/laptop-benign-01",
+      "d2/laptop-benign-02",
+      "d2/laptop-benign-03",
+      "d2/laptop-benign-04",
+      "d2/d2-scan-01",
+      "d2/d2-scan-02",
+      "d2/d2-scan-03"
+    ],
+    "calibration": ["d2/laptop-benign-05"],
+    "report": [
+      "d2/laptop-benign-06",
+      "d2/d2-scan-04",
+      "d2/d2-scan-05",
+      "d2/d2-scan-06"
+    ]
+  },
+  "D3": {
+    "train": [
+      "d3/d3-benign-01",
+      "d3/d3-benign-02",
+      "d3/d3-benign-03",
+      "d3/d3-benign-04",
+      "d3/cic-ftp-patator-1",
+      "d3/cic-ftp-patator-2",
+      "d3/cic-ftp-patator-3"
+    ],
+    "calibration": ["d3/d3-benign-05"],
+    "report": [
+      "d3/d3-benign-06",
+      "d3/cic-ssh-patator-1",
+      "d3/cic-ssh-patator-2",
+      "d3/cic-ssh-patator-3"
+    ]
+  },
+  "D5": {
+    "train": [
+      "d5/laptop-benign-01",
+      "d5/laptop-benign-02",
+      "d5/laptop-benign-03",
+      "d5/laptop-benign-04",
+      "d5/d5-beacon-01",
+      "d5/d5-beacon-02",
+      "d5/d5-beacon-03"
+    ],
+    "calibration": ["d5/laptop-benign-05"],
+    "report": [
+      "d5/laptop-benign-06",
+      "d5/d5-beacon-04",
+      "d5/d5-beacon-05",
+      "d5/d5-beacon-06"
+    ]
+  },
+  "D7": {
+    "train": [
+      "d7/laptop-benign-01",
+      "d7/laptop-benign-02",
+      "d7/laptop-benign-03",
+      "d7/laptop-benign-04",
+      "d7/d7-dns-01",
+      "d7/d7-dns-02",
+      "d7/d7-dns-03"
+    ],
+    "calibration": ["d7/laptop-benign-05"],
+    "report": [
+      "d7/laptop-benign-06",
+      "d7/d7-dns-04",
+      "d7/d7-dns-05",
+      "d7/d7-dns-06"
+    ]
+  }
+}

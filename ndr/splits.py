@@ -143,7 +143,14 @@ def load_splits(path: Path, runs_root: Path) -> dict[str, RunSplit]:
 
     splits: dict[str, RunSplit] = {}
     for dataset, raw in payload.items():
+        if dataset.startswith("_"):
+            continue
         split = RunSplit.model_validate(raw)
+        if not split.calibration:
+            raise ValueError(
+                f"{path}: dataset {dataset} has an empty calibration section; "
+                "thresholds must be calibrated on held-out benign runs"
+            )
         seen: dict[str, str] = {}
         resolved: dict[str, list[Path]] = {}
         for section in SECTIONS:

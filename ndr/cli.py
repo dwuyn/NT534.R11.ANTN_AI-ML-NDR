@@ -20,7 +20,12 @@ from ndr.datasets import prepare_datasets, train_datasets
 from ndr.dns.score import score_dns
 from ndr.dns.train import train_dns
 from ndr.elk import ElkConfig, export_alerts
-from ndr.lab import load_lab_manifest, prepare_lab_runs, run_lab_eval
+from ndr.lab import (
+    load_lab_manifest,
+    prepare_lab_runs,
+    run_lab_eval,
+    train_lab_models,
+)
 from ndr.llm.eval import build_eval_alerts, evaluate_triage
 from ndr.llm.provider import MockProvider, OpenAICompatibleProvider
 from ndr.llm.triage import triage_alerts
@@ -494,18 +499,24 @@ def _cmd_lab_prep(args: argparse.Namespace) -> int:
 
 def _cmd_lab_eval(args: argparse.Namespace) -> int:
     summary = run_lab_eval(
-        runs_dir=Path(args.runs),
+        runs_root=Path(args.runs),
+        splits_path=Path(args.splits),
+        models_dir=Path(args.models),
         workdir=Path(args.workdir),
-        model_dirs={
-            "anomaly": Path(args.anomaly_model),
-            "scan": Path(args.scan_model),
-            "brute": Path(args.brute_model),
-            "beacon": Path(args.beacon_model),
-            "dns": Path(args.dns_model),
-        },
         enrichment_path=Path(args.enrichment) if args.enrichment else None,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+def _cmd_lab_train(args: argparse.Namespace) -> int:
+    manifest = train_lab_models(
+        runs_root=Path(args.runs),
+        splits_path=Path(args.splits),
+        out_dir=Path(args.out),
+        seed=args.seed,
+    )
+    print(json.dumps(manifest, indent=2, sort_keys=True))
     return 0
 
 
@@ -1071,16 +1082,22 @@ def _build_parser() -> argparse.ArgumentParser:
     lab_prep.add_argument("--out", default="data/lab/runs")
     lab_prep.set_defaults(func=_cmd_lab_prep)
 
-    lab_eval = subparsers.add_parser(
-        "lab-eval", help="score prepared lab runs with existing models"
+    lab_train = subparsers.add_parser(
+        "lab-train", help="train lab detectors from a split manifest"
     )
-    lab_eval.add_argument("--runs", default="data/lab/runs")
+    lab_train.add_argument("--runs", default="data/lab")
+    lab_train.add_argument("--splits", default="configs/lab-splits.json")
+    lab_train.add_argument("--out", default="models-lab")
+    lab_train.add_argument("--seed", type=int, default=42)
+    lab_train.set_defaults(func=_cmd_lab_train)
+
+    lab_eval = subparsers.add_parser(
+        "lab-eval", help="score the report split of trained lab models"
+    )
+    lab_eval.add_argument("--runs", default="data/lab")
+    lab_eval.add_argument("--splits", default="configs/lab-splits.json")
+    lab_eval.add_argument("--models", default="models-lab")
     lab_eval.add_argument("--workdir", default="data/lab/eval")
-    lab_eval.add_argument("--anomaly-model", default="data/model/anomaly")
-    lab_eval.add_argument("--scan-model", default="data/model/scan")
-    lab_eval.add_argument("--brute-model", default="data/model/brute")
-    lab_eval.add_argument("--beacon-model", default="data/model/beacon")
-    lab_eval.add_argument("--dns-model", default="data/model/dns")
     lab_eval.add_argument("--enrichment", default=None)
     lab_eval.set_defaults(func=_cmd_lab_eval)
 

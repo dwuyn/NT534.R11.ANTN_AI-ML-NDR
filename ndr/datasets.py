@@ -21,8 +21,7 @@ from ndr.beacon.train import train_beacon
 from ndr.brute.train import train_brute
 from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.dns.train import train_dns
-from ndr.features.calibration import InsufficientBenignWindows
-from ndr.lab import prepare_lab_runs
+from ndr.lab import prepare_lab_runs, train_or_skip
 from ndr.lateral.train import train_lateral
 from ndr.malware.train import train_malware
 from ndr.scan.train import train_scan
@@ -1157,33 +1156,11 @@ def _train_or_skip(
     train_fn,
     **train_kwargs,
 ) -> tuple[ModelMetadata | None, dict]:
-    """Train a supervised detector, or report why the corpus cannot calibrate.
+    """Train a detector on an ordered split, skipping unresolvable calibration."""
 
-    Public corpora are shorter than the 2/F days a production budget needs,
-    and the conformal calibrator also needs
-    ``|B| >= max(2, components)/alpha`` (>= 200 windows for one component and
-    >= 300 for D5's three components at ``alpha_max = 0.01``). A resolution
-    failure skips the detector with the runtime counts instead of fabricating
-    a model; other errors propagate.
-    """
-
-    try:
-        model = train_fn(
-            ordered_split(runs), out_dir=out_dir, **train_kwargs
-        )
-    except InsufficientBenignWindows as exc:
-        return None, {
-            "status": "skipped",
-            "reason": (
-                "insufficient benign windows for calibration: "
-                f"{exc.got} < {exc.need}"
-            ),
-        }
-    return model, {
-        "model": model.model_name,
-        "threshold": model.threshold,
-        "metrics": model.metrics,
-    }
+    return train_or_skip(
+        ordered_split(runs), out_dir, train_fn, **train_kwargs
+    )
 
 
 def train_datasets(
