@@ -8,7 +8,7 @@ Ghi lại input public dùng bởi `ndr dataset-prep`. Dữ liệu tải về đ
 | CIC | [CIC-IDS-2017](https://www.unb.ca/cic/datasets/ids-2017.html) | `data/datasets/cic-ids-2017/*.pcap`, `*.csv` | D3 robustness (Patator), D4 benign HTTP, D5 robustness, D2 fallback | Cite Sharafaldin, Habibi Lashkari, Ghorbani, ICISSP 2018 |
 | MTA | [Malware-Traffic-Analysis exercises](https://malware-traffic-analysis.net/training-exercises.html) | `data/datasets/mta/*.pcap` | D4 attack mẫu, feature dev | Theo điều khoản của site; không redistribute malware |
 | GraphTunnel | [DNS-Tunnel-Datasets](https://github.com/ggyggy666/DNS-Tunnel-Datasets) | `data/datasets/graph-tunnel/normal/normal/*.pcap`, `tunnel/*.pcap`, `tunnel/*/*.pcap` | D7 pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Cite GraphTunnel paper và dataset |
-| D6 | `ndr.synth.lateral.generate_lateral_corpus` | sinh tại `data/runs/d6` | D6 lateral movement | Synthetic; chưa xác minh corpus SMB/DCE-RPC public |
+| D6 | `ndr.synth.lateral.generate_lateral_corpus` | sinh tại `data/runs-v2/d6` | D6 lateral movement | Synthetic; chưa xác minh corpus SMB/DCE-RPC public |
 
 ## Nguyên tắc dùng public
 
@@ -34,7 +34,7 @@ PCAP MTA có thể chứa malware sống. Chỉ xử lý trong VM dataset cô l�
 - `uv run pytest -q` xanh.
 - Input thật đã có: UWF CSV (10 MB / 0.6 MB), CIC Tuesday/Friday PCAP (11 GB / 8.3 GB), 11 PCAP MTA, GraphTunnel (234 MB).
 - UWF full Parquet tuần chỉ có **conn** (50.444 dòng, 27 cột), không có `ssh/http/files/ssl/smb/dns`; không giải quyết D3/D4/D6/D7.
-- `dataset-prep` tạo D1=72, D2=78, D3=12, D4=12, D5=51, D6=12, D7=36 run.
+- `dataset-prep` tạo D1=252, D2=258, D3=12, D4=12, D5=51, D6=158, D7=36 run (theo `data/runs-v2/summary.json`).
 - Run chuẩn bị trước bản sửa dedup không còn hợp lệ: dedup theo `uid` làm mất các dòng DNS/HTTP nhiều transaction trên cùng một `uid`; dùng `data/runs-v2` do `dataset-prep` sinh sau bản sửa (chỉ bỏ event trùng khít).
 - `dataset-train` bỏ qua (skip) detector không đủ benign window calibration ở ngân sách production; không tạo model giả. Public chỉ còn vai trò feature/robustness, không có số liệu v2 để báo cáo.
 - Image v2 chỉ chứa code; model do `ndr lab-train` sinh theo split manifest và mount lúc chạy. Image v1 `ndr-ml:0.2.0` có model + smoke fixture là artifact lịch sử, không tái lập từ repo.
