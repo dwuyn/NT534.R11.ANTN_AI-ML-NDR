@@ -80,7 +80,7 @@ class ScanTracker:
     frontier: float | None = None
 
     @classmethod
-    def from_baseline(cls, baseline: BaselineProfile) -> "ScanTracker":
+    def from_baseline(cls, baseline: BaselineProfile) -> ScanTracker:
         return cls(
             theta0=baseline.first_contact_success(),
             seeded=set(baseline.dst_host_counts),

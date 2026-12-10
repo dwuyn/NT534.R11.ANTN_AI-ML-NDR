@@ -114,8 +114,6 @@ def compute_conn_features(
         raise ValueError("cannot compute features for an empty window")
 
     count = float(len(records))
-    unique_dst_hosts = float(len({record.resp_h for record in records}))
-    unique_dst_ports = float(len({record.resp_p for record in records}))
     failed = sum(1 for record in records if is_failed_conn(record))
     syn_only = sum(1 for record in records if record.conn_state == "S0")
     bytes_out = float(sum(record.orig_bytes for record in records))
