@@ -228,7 +228,10 @@ def prepare_lab_runs(
         (out_dir / run.run_id).mkdir()
 
     counts = {run.run_id: 0 for run in runs}
-    seen: set[tuple[str, str, str]] = set()
+    # Zeek reuses one uid across many dns/http/... transactions, so only the
+    # serialized event identifies a duplicate (overlapping raw roots). Store
+    # a fixed-size digest per (run, log type) to keep memory bounded.
+    seen: dict[tuple[str, str], set[bytes]] = {}
     files_found = False
 
     for run in runs:
@@ -253,12 +256,9 @@ def prepare_lab_runs(
                             event = _parse_raw_event(path, lineno, line)
                             timestamp = float(event["ts"])
                             serialized = json.dumps(event, sort_keys=True)
-                            uid = event.get("uid")
-                            dedup_key = (
-                                uid
-                                if isinstance(uid, str) and uid
-                                else serialized
-                            )
+                            digest = hashlib.blake2b(
+                                serialized.encode("utf-8"), digest_size=16
+                            ).digest()
                             for run in runs:
                                 if not (
                                     run.start_ts.timestamp()
@@ -266,10 +266,12 @@ def prepare_lab_runs(
                                     < run.end_ts.timestamp()
                                 ):
                                     continue
-                                key = (run.run_id, log_type, dedup_key)
-                                if key in seen:
+                                bucket = seen.setdefault(
+                                    (run.run_id, log_type), set()
+                                )
+                                if digest in bucket:
                                     continue
-                                seen.add(key)
+                                bucket.add(digest)
                                 writers.write(
                                     run.run_id, log_type, serialized + "\n"
                                 )

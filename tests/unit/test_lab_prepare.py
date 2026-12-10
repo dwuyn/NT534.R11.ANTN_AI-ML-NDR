@@ -179,3 +179,74 @@ def test_prepare_bounds_open_log_handles(tmp_path: Path) -> None:
     ]
     for run in runs:
         assert (out / run.run_id / "ftp.jsonl").is_file()
+
+
+def test_prepare_keeps_dns_and_http_events_sharing_uid(tmp_path: Path) -> None:
+    """Zeek writes many dns/http transactions per uid; none may be dropped."""
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "dns.log").write_text(
+        "\n".join(
+            json.dumps(event)
+            for event in (
+                {"ts": 12.0, "uid": "D1", "trans_id": 1, "query": "a.example"},
+                {"ts": 13.0, "uid": "D1", "trans_id": 2, "query": "b.example"},
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (raw / "http.log").write_text(
+        "\n".join(
+            json.dumps(event)
+            for event in (
+                {"ts": 14.0, "uid": "H1", "method": "GET", "uri": "/a"},
+                {"ts": 15.0, "uid": "H1", "method": "GET", "uri": "/b"},
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "runs"
+    prepare_lab_runs([raw], [_run("a", 10, 20)], out)
+
+    assert [event["query"] for event in _read_lines(out / "a" / "dns.jsonl")] == [
+        "a.example",
+        "b.example",
+    ]
+    assert [event["uri"] for event in _read_lines(out / "a" / "http.jsonl")] == [
+        "/a",
+        "/b",
+    ]
+
+
+def test_prepare_deduplicates_identical_events_across_raw_roots(
+    tmp_path: Path,
+) -> None:
+    """Overlapping raw roots (current + archive) repeat events verbatim."""
+
+    lines = "\n".join(
+        json.dumps(event)
+        for event in (
+            {"ts": 12.0, "uid": "D1", "trans_id": 1, "query": "a.example"},
+            {"ts": 13.0, "uid": "D1", "trans_id": 2, "query": "b.example"},
+        )
+    )
+    for name in ("raw-current", "raw-archive"):
+        root = tmp_path / name
+        root.mkdir()
+        (root / "dns.log").write_text(lines + "\n", encoding="utf-8")
+
+    out = tmp_path / "runs"
+    prepare_lab_runs(
+        [tmp_path / "raw-current", tmp_path / "raw-archive"],
+        [_run("a", 10, 20)],
+        out,
+    )
+
+    assert [event["query"] for event in _read_lines(out / "a" / "dns.jsonl")] == [
+        "a.example",
+        "b.example",
+    ]
