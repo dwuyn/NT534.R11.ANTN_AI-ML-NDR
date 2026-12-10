@@ -545,7 +545,13 @@ def _cmd_dataset_prep(args: argparse.Namespace) -> int:
 
 
 def _cmd_dataset_qc(args: argparse.Namespace) -> int:
-    report = qc_runs(Path(args.runs))
+    thresholds: dict[str, float] = {}
+    for item in args.threshold or []:
+        key, separator, value = item.partition("=")
+        if not separator:
+            raise ValueError(f"--threshold expects KEY=VALUE, got {item!r}")
+        thresholds[key.strip()] = float(value)
+    report = qc_runs(Path(args.runs), thresholds=thresholds)
     if args.json:
         write_qc(report, Path(args.json))
         print(
@@ -555,6 +561,9 @@ def _cmd_dataset_qc(args: argparse.Namespace) -> int:
                     "sources": len(report["sources"]),
                     "flagged_runs": len(report["flagged_runs"]),
                     "flagged_sources": report["flagged_sources"],
+                    "duplicate_captures": len(
+                        report["duplicate_captures"]
+                    ),
                 },
                 sort_keys=True,
             )
@@ -1147,6 +1156,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     dataset_qc.add_argument("--runs", required=True)
     dataset_qc.add_argument("--json", default=None)
+    dataset_qc.add_argument(
+        "--threshold",
+        action="append",
+        default=None,
+        help="override a QC threshold, e.g. window_coverage=0.9",
+    )
     dataset_qc.set_defaults(func=_cmd_dataset_qc)
 
     dataset_train = subparsers.add_parser(

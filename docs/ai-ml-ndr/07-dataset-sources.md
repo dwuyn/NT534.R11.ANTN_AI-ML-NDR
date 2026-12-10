@@ -8,7 +8,7 @@ Ghi lại input public dùng bởi `ndr dataset-prep`. Dữ liệu tải về đ
 | CIC | [CIC-IDS-2017](https://www.unb.ca/cic/datasets/ids-2017.html) | `data/datasets/cic-ids-2017/*.pcap`, `*.csv` | D3 robustness (Patator), D4 benign HTTP, D5 robustness, D2 fallback | Cite Sharafaldin, Habibi Lashkari, Ghorbani, ICISSP 2018 |
 | MTA | [Malware-Traffic-Analysis exercises](https://malware-traffic-analysis.net/training-exercises.html) | `data/datasets/mta/*.pcap` | D4 attack mẫu, feature dev | Theo điều khoản của site; không redistribute malware |
 | GraphTunnel | [DNS-Tunnel-Datasets](https://github.com/ggyggy666/DNS-Tunnel-Datasets) | `data/datasets/graph-tunnel/normal/normal/*.pcap`, `tunnel/*.pcap`, `tunnel/*/*.pcap` | D7 pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Cite GraphTunnel paper và dataset |
-| D6 | `ndr.synth.lateral.generate_lateral_corpus` | sinh tại `data/runs-v2/d6` | D6 lateral movement | Synthetic; chưa xác minh corpus SMB/DCE-RPC public |
+| D6 | `ndr.synth.lateral.generate_lateral_corpus` | sinh tại `data/runs-v3/d6` | D6 lateral movement | Synthetic; chưa xác minh corpus SMB/DCE-RPC public |
 
 ## Nguyên tắc dùng public
 
@@ -21,8 +21,8 @@ Theo spec [09](./09-ml-redesign.md) §6.1, §6.3–6.4:
 
 ## Yêu cầu CIC-IDS-2017
 
-- Một PCAP Tuesday và một PCAP Friday. Chỉ thêm Monday khi cần D4 benign HTTP fallback.
-- CSV flow-label có `Timestamp`, `Label`, `Source IP`, `Destination IP`.
+- PCAP Tuesday, Friday và Monday. Monday là ngày toàn BENIGN và là nguồn block benign CIC dùng chung; PCAP Monday replay một lần vào `raw/monday` rồi xoá (replay được cache).
+- CSV flow-label có `Timestamp`, `Label`, `Source IP`, `Destination IP`. Khi chọn block benign, loại **mọi** nhãn khác BENIGN trong CSV của ngày (DDoS, web attack, infiltration, ...), không chỉ nhãn mà detector dựng run.
 - Nếu một ngày bị chia nhiều PCAP, merge bằng `mergecap` trước `dataset-prep`.
 
 ## An toàn
@@ -32,12 +32,12 @@ PCAP MTA có thể chứa malware sống. Chỉ xử lý trong VM dataset cô l�
 ## Trạng thái kiểm chứng hiện tại
 
 - `uv run pytest -q` xanh.
-- Input thật đã có: UWF CSV (10 MB / 0.6 MB), CIC Tuesday/Friday PCAP (11 GB / 8.3 GB), 11 PCAP MTA, GraphTunnel (234 MB).
+- Input thật đã có: UWF CSV (10 MB / 0.6 MB), CIC Tuesday/Friday PCAP (11 GB / 8.3 GB) + replay Monday trong `raw/monday` (PCAP Monday đã xoá sau replay), 11 PCAP MTA, GraphTunnel (234 MB).
 - UWF full Parquet tuần chỉ có **conn** (50.444 dòng, 27 cột), không có `ssh/http/files/ssl/smb/dns`; không giải quyết D3/D4/D6/D7.
-- `dataset-prep` tạo D1=245, D2=247, D3=4, D4=8, D5=15, D6=158, D7=36 run (theo `data/runs-v3/summary.json`).
-- Run CIC là block liên tục ≥ 1 h: benign lấy các đoạn ngoài attack ±15 phút, attack lấy cả khoảng tấn công ±5 phút; D1/D2/D3/D5 không còn slice 5–10 phút.
-- `dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json` ghi QC từng run/nguồn (distinct timestamp, dòng trùng, DNS request/response tách uid, coverage window 300 s). Nguồn vi phạm ngưỡng bị loại khỏi vai trò benign, ghi trong báo cáo.
-- QC `data/runs-v3`: CIC sạch (coverage 0.92–0.95, DNS split 0). `graph-tunnel-normal` bị cờ do timestamp DNS sụp (tỷ lệ phân biệt 0.003) và request/response tách uid (0.79); `uwf-benign` (0.41, bucket 10 phút), `mta` (0.00, run một transaction) và corpus D6 synthetic (0.50) bị cờ coverage; không dùng các nguồn này làm benign.
+- `dataset-prep` tạo D1=244, D2=246, D3=6, D4=10, D5=16, D6=158, D7=40 run (theo `data/runs-v3/summary.json`).
+- Run CIC benign là pool 4 block liên tục ≥ 1 h dùng chung cho D1/D3/D4/D5/D7, lấy từ Monday (toàn BENIGN, 11:56–15:56 UTC); attack lấy cả khoảng tấn công ±5 phút; block benign loại mọi nhãn attack trong CSV (kể cả DDoS Friday) với guard 15 phút.
+- `dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json` ghi QC từng run/nguồn, từng loại log: distinct timestamp, dòng trùng khít, DNS request/response tách uid + tỷ lệ row một phía, coverage window 300 s + gap nội bộ. QC còn cờ benign có conn tới attacker/C2 của attack run trùng thời gian cùng source, victim broadcast/network, và capture trùng nội dung (content hash). Ngưỡng đổi bằng `--threshold KEY=VALUE`; nguồn vi phạm bị loại khỏi vai trò benign, ghi trong báo cáo.
+- QC `data/runs-v3`: 460 run vật lý/15 nguồn; `cic-ids-2017`, `uwf`, `mta` sạch (coverage 1.000, DNS split 0). `graph-tunnel` có 12 run normal bị cờ `distinct_ts:dns` (0.003–0.005) và `dns_split` (0.77–0.79), 2 run thêm coverage 0.43/0.77; 11 biến thể D6 synthetic bị cờ coverage/distinct. Duplicate capture, benign-contamination và broadcast victim = 0.
 - Run chuẩn bị trước bản sửa dedup không còn hợp lệ: dedup theo `uid` làm mất các dòng DNS/HTTP nhiều transaction trên cùng một `uid`; dùng `data/runs-v3` do `dataset-prep` sinh sau bản sửa (chỉ bỏ event trùng khít).
 - `dataset-train` bỏ qua (skip) detector không đủ benign window calibration ở ngân sách production; không tạo model giả. Public chỉ còn vai trò feature/robustness, không có số liệu v2 để báo cáo.
 - Image v2 chỉ chứa code; model do `ndr lab-train` sinh theo split manifest và mount lúc chạy. Image v1 `ndr-ml:0.2.0` có model + smoke fixture là artifact lịch sử, không tái lập từ repo.

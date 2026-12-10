@@ -2,25 +2,30 @@
 
 A prepared run is only usable when its logs are real observations: the same
 timestamp repeated for every row (a collapsed capture), exact duplicate rows,
-DNS request and response rows split into separate ``uid`` values, or a run too
-short to contain the detector windows all make the derived features lie. The
-audit computes those ratios per run and per source and flags the thresholds in
-:data:`QC_THRESHOLDS`; the audit gates benign roles, so a source that fails is
-excluded and documented rather than silently used.
+DNS request and response rows split into separate ``uid`` values or one-sided
+rows, a capture whose events skip a stretch, or a benign window that overlaps
+an attack window and contacts its peers all make the derived features lie. The
+audit also flags broadcast/multicast attack victims and runs that are
+byte-identical copies of another capture. Ratios are computed per log type
+(the DNS log is checked on its own) and per source, with the thresholds in
+:data:`QC_THRESHOLDS` overridable per invocation; a source that fails gates
+benign roles instead of being silently used.
 
-Window coverage uses the base 300 s / 60 s sliding window (D1/D2/D7): the
-run's data must span every window it emits, and its last hops still produce
-windows crossing the run end. Short slices therefore fail coverage even when
-their rows are clean; a contiguous block of an hour or more passes.
+Window coverage splits the run into tumbling 300 s windows and reports the
+fraction holding at least one event plus the largest gap between consecutive
+events, so a capture whose events skip a stretch in the middle is flagged even
+when its first and last timestamps span the interval.
 """
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import math
 import os
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ndr.contracts import GroundTruthRun
@@ -33,9 +38,27 @@ QC_THRESHOLDS = {
     "dns_split_ratio": 0.2,
     "window_coverage": 0.8,
 }
-# The output is half-open (``run.end_ts`` is exclusive), so a record one second
-# before the end still covers a window ending at the end.
-COVERAGE_TOLERANCE_SECONDS = 1.0
+DETECTOR_DIRS = frozenset(
+    {"d1", "d2", "d3", "d4", "d5", "d6", "d7"}
+)
+# For these scenarios the ``victim_ip`` is the external C2/resolver, so a
+# benign run contacting it is contamination too.
+C2_SCENARIOS = frozenset({"c2_beaconing", "dns_tunneling"})
+
+
+def merged_thresholds(
+    overrides: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    thresholds = dict(QC_THRESHOLDS)
+    for key, value in (overrides or {}).items():
+        if key not in thresholds:
+            raise ValueError(
+                f"unknown QC threshold {key!r}; expected "
+                f"{sorted(thresholds)}"
+            )
+        thresholds[key] = float(value)
+    return thresholds
+
 
 def _iter_events(path: Path):
     with path.open("r", encoding="utf-8") as handle:
@@ -70,30 +93,46 @@ def _dns_key(event: dict) -> tuple:
     )
 
 
-def _dns_split_ratio(keys: dict[tuple, list[tuple[str, bool, bool]]]) -> dict:
-    """Fraction of DNS keys with request and response rows under distinct uids.
+def _dns_split_ratio(
+    keys: dict[tuple, list[tuple[str, bool, bool, bool]]],
+    rows: int,
+) -> dict:
+    """Request/response split ratio plus one-sided DNS row fractions.
 
     Zeek normally logs one row per request carrying the response, so a split
     pair means the capture wrote the two sides as separate events with
     different ``uid`` values. One side lacks answers (and, in some exports,
     ``rcode``); the key is counted only when at least one row carries each.
+    The row fractions expose asymmetric taps: a request-only row has no
+    answers and a response-only row has no ``qtype``.
     """
 
     split = 0
-    for rows in keys.values():
-        if len({uid for uid, _, _ in rows}) < 2:
+    request_only = 0
+    response_only = 0
+    for key_rows in keys.values():
+        if len({row[0] for row in key_rows}) < 2:
             continue
-        has_answers = any(answers for _, answers, _ in rows)
-        lacks_answers = any(not answers for _, answers, _ in rows)
-        has_rcode = any(rcode for _, _, rcode in rows)
-        lacks_rcode = any(not rcode for _, _, rcode in rows)
+        has_answers = any(row[1] for row in key_rows)
+        lacks_answers = any(not row[1] for row in key_rows)
+        has_rcode = any(row[2] for row in key_rows)
+        lacks_rcode = any(not row[2] for row in key_rows)
         if (has_answers and lacks_answers) or (has_rcode and lacks_rcode):
             split += 1
+    for key_rows in keys.values():
+        for row in key_rows:
+            if not row[1]:
+                request_only += 1
+            if not row[3]:
+                response_only += 1
     total = len(keys)
     return {
         "keys": total,
         "split_keys": split,
         "split_ratio": split / total if total else 0.0,
+        "rows": rows,
+        "request_only_ratio": request_only / rows if rows else 0.0,
+        "response_only_ratio": response_only / rows if rows else 0.0,
     }
 
 
@@ -104,49 +143,69 @@ def _coverage(
     window_seconds: int,
     hop_seconds: int,
 ) -> dict:
-    """Fraction of the run's windows the run's own data fully covers.
+    """Data-coverage fraction and largest internal gap.
 
-    Windows start every ``hop_seconds`` between the run start and run end, so
-    the last hops of a run produce windows that cross its end. Those are
-    exactly the truncated windows a short slice hands to the detector, and a
-    run under an hour keeps a large share of them.
+    Windows are tumbling ``window_seconds`` slots from the run start. A window
+    is covered when at least one event falls in it, so a run whose events miss
+    a stretch in the middle is flagged even though its first and last
+    timestamps span the whole interval. ``hop_seconds`` is kept for the report
+    grid only.
     """
 
-    if not observed or end_ts <= start_ts:
-        return {"windows": 0, "full_windows": 0, "fraction": 0.0}
-    first = math.ceil(start_ts / hop_seconds) * hop_seconds
-    count = max(0, math.floor((end_ts - 1.0 - first) / hop_seconds) + 1)
-    if count == 0:
-        return {"windows": 0, "full_windows": 0, "fraction": 0.0}
-    lowest = min(observed)
-    highest = max(observed)
-    full = 0
-    for index in range(count):
-        window_start = first + index * hop_seconds
-        window_end = window_start + window_seconds
-        if (
-            window_end <= end_ts
-            and lowest <= window_start
-            and highest >= window_end - COVERAGE_TOLERANCE_SECONDS
-        ):
-            full += 1
+    empty = {
+        "windows": 0,
+        "covered_windows": 0,
+        "fraction": 0.0,
+        "max_gap_seconds": 0.0,
+    }
+    if end_ts <= start_ts or not observed:
+        return empty
+    values = sorted(
+        float(value) for value in observed if start_ts <= value < end_ts
+    )
+    if not values:
+        return empty
+    count = max(
+        1, math.ceil((end_ts - start_ts) / window_seconds)
+    )
+    covered = 0
+    index = 0
+    for slot in range(count):
+        slot_start = start_ts + slot * window_seconds
+        slot_end = slot_start + window_seconds
+        while index < len(values) and values[index] < slot_start:
+            index += 1
+        if index < len(values) and values[index] < slot_end:
+            covered += 1
+    gap = max(
+        (later - earlier for earlier, later in zip(values, values[1:])),
+        default=0.0,
+    )
     return {
         "windows": count,
-        "full_windows": full,
-        "fraction": full / count,
+        "covered_windows": covered,
+        "fraction": covered / count,
+        "max_gap_seconds": gap,
     }
 
 
-def _log_stats(path: Path) -> tuple[dict, dict[tuple, list[tuple[str, bool, bool]]], list[float]]:
+def _log_stats(
+    path: Path,
+) -> tuple[dict, dict[tuple, list[tuple[str, bool, bool, bool]]], list[float], set[str]]:
     timestamps: set[float] = set()
     seen: set[str] = set()
     duplicates = 0
     rows = 0
     observed: list[float] = []
-    dns_keys: dict[tuple, list[tuple[str, bool, bool]]] = defaultdict(list)
+    peers: set[str] = set()
+    digest = hashlib.sha256()
+    dns_keys: dict[tuple, list[tuple[str, bool, bool, bool]]] = defaultdict(list)
     is_dns = path.stem == "dns"
+    is_conn = path.stem == "conn"
     for event, line in _iter_events(path):
         rows += 1
+        digest.update(line.encode("utf-8"))
+        digest.update(b"\n")
         if line in seen:
             duplicates += 1
         else:
@@ -156,12 +215,18 @@ def _log_stats(path: Path) -> tuple[dict, dict[tuple, list[tuple[str, bool, bool
             value = float(timestamp)
             timestamps.add(value)
             observed.append(value)
+        if is_conn:
+            for name in ("id.orig_h", "id.resp_h"):
+                peer = _field(event, name)
+                if isinstance(peer, str) and peer:
+                    peers.add(peer)
         if is_dns:
             dns_keys[_dns_key(event)].append(
                 (
                     str(event.get("uid", "")),
                     bool(event.get("answers")),
                     "rcode" in event,
+                    bool(event.get("qtype")),
                 )
             )
     stats = {
@@ -170,26 +235,55 @@ def _log_stats(path: Path) -> tuple[dict, dict[tuple, list[tuple[str, bool, bool
         "distinct_ts_ratio": len(timestamps) / rows if rows else 1.0,
         "exact_duplicates": duplicates,
         "exact_duplicate_ratio": duplicates / rows if rows else 0.0,
+        "digest": digest.hexdigest(),
     }
-    return stats, dns_keys, observed
+    return stats, dns_keys, observed, peers
 
 
-def _flags(logs: dict, dns: dict, coverage: dict) -> list[str]:
+def _flags(
+    logs: dict,
+    dns: dict,
+    coverage: dict,
+    thresholds: Mapping[str, float],
+) -> list[str]:
     flags: list[str] = []
     for name, stats in sorted(logs.items()):
         if stats["rows"] == 0:
             continue
-        if stats["distinct_ts_ratio"] < QC_THRESHOLDS["distinct_ts_ratio"]:
+        if stats["distinct_ts_ratio"] < thresholds["distinct_ts_ratio"]:
             flags.append(f"distinct_ts:{name}")
         if (
             stats["exact_duplicate_ratio"]
-            > QC_THRESHOLDS["exact_duplicate_ratio"]
+            > thresholds["exact_duplicate_ratio"]
         ):
             flags.append(f"exact_duplicates:{name}")
-    if dns["keys"] and dns["split_ratio"] > QC_THRESHOLDS["dns_split_ratio"]:
+    if dns["keys"] and dns["split_ratio"] > thresholds["dns_split_ratio"]:
         flags.append("dns_split")
-    if coverage["fraction"] < QC_THRESHOLDS["window_coverage"]:
+    if coverage["fraction"] < thresholds["window_coverage"]:
         flags.append("window_coverage")
+    return flags
+
+
+def _is_broadcast_or_network(value: str) -> bool:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return True
+    if address.is_unspecified or address.is_multicast:
+        return True
+    if isinstance(address, ipaddress.IPv4Address):
+        last = str(address).rsplit(".", 1)[-1]
+        if last in {"0", "255"}:
+            return True
+    return False
+
+
+def _attack_flags(run: GroundTruthRun) -> list[str]:
+    flags: list[str] = []
+    if run.victim_ip and _is_broadcast_or_network(run.victim_ip):
+        flags.append("broadcast_victim")
+    if run.attacker_ip and run.attacker_ip == run.victim_ip:
+        flags.append("attacker_equals_victim")
     return flags
 
 
@@ -198,24 +292,32 @@ def qc_run(
     *,
     window_seconds: int = QC_WINDOW_SECONDS,
     hop_seconds: int = QC_WINDOW_HOP_SECONDS,
+    thresholds: Mapping[str, float] | None = None,
 ) -> dict:
     """Audit one prepared run directory holding ``run.json`` and JSON lines."""
 
+    limits = merged_thresholds(thresholds)
     run_dir = Path(run_dir)
     manifest = run_dir / "run.json"
     run = GroundTruthRun.model_validate_json(
         manifest.read_text(encoding="utf-8")
     )
     logs: dict[str, dict] = {}
-    dns_keys: dict[tuple, list[tuple[str, bool, bool]]] = defaultdict(list)
+    dns_keys: dict[tuple, list[tuple[str, bool, bool, bool]]] = defaultdict(list)
     observed: list[float] = []
+    peers: set[str] = set()
+    digest = hashlib.sha256()
     for path in sorted(run_dir.glob("*.jsonl")):
-        stats, keys, timestamps = _log_stats(path)
+        stats, keys, timestamps, log_peers = _log_stats(path)
         logs[path.stem] = stats
         observed.extend(timestamps)
+        peers.update(log_peers)
+        digest.update(f"{path.stem}:{stats['digest']}\n".encode("utf-8"))
         for key, rows in keys.items():
             dns_keys[key].extend(rows)
-    dns = _dns_split_ratio(dns_keys)
+    dns = _dns_split_ratio(
+        dns_keys, logs.get("dns", {}).get("rows", 0)
+    )
     coverage = _coverage(
         run.start_ts.timestamp(),
         run.end_ts.timestamp(),
@@ -223,16 +325,23 @@ def qc_run(
         window_seconds,
         hop_seconds,
     )
+    flags = _flags(logs, dns, coverage, limits)
+    if run.kind == "attack":
+        flags.extend(_attack_flags(run))
     return {
         "run_id": run.run_id,
         "run_dir": str(run_dir),
-        "source": run.variant,
+        "source": run.source or run.variant,
         "kind": run.kind,
+        "attacker_ip": run.attacker_ip,
+        "victim_ip": run.victim_ip,
         "declared_seconds": run.end_ts.timestamp() - run.start_ts.timestamp(),
         "logs": logs,
         "dns": dns,
         "coverage": coverage,
-        "flags": _flags(logs, dns, coverage),
+        "peers": sorted(peers),
+        "content_digest": digest.hexdigest(),
+        "flags": flags,
     }
 
 
@@ -260,28 +369,69 @@ def _merge_logs(runs: Sequence[dict]) -> dict:
     return merged
 
 
-def _source_report(runs: Sequence[dict]) -> dict:
+def _source_report(
+    runs: Sequence[dict], thresholds: Mapping[str, float]
+) -> dict:
     logs = _merge_logs(runs)
     keys = sum(run["dns"]["keys"] for run in runs)
     split = sum(run["dns"]["split_keys"] for run in runs)
+    dns_rows = sum(run["dns"]["rows"] for run in runs)
     dns = {
         "keys": keys,
         "split_keys": split,
         "split_ratio": split / keys if keys else 0.0,
+        "rows": dns_rows,
+        "request_only_ratio": (
+            sum(
+                run["dns"]["request_only_ratio"] * run["dns"]["rows"]
+                for run in runs
+            )
+            / dns_rows
+            if dns_rows
+            else 0.0
+        ),
+        "response_only_ratio": (
+            sum(
+                run["dns"]["response_only_ratio"] * run["dns"]["rows"]
+                for run in runs
+            )
+            / dns_rows
+            if dns_rows
+            else 0.0
+        ),
     }
     windows = sum(run["coverage"]["windows"] for run in runs)
-    full = sum(run["coverage"]["full_windows"] for run in runs)
+    covered = sum(run["coverage"]["covered_windows"] for run in runs)
     coverage = {
         "windows": windows,
-        "full_windows": full,
-        "fraction": full / windows if windows else 0.0,
+        "covered_windows": covered,
+        "fraction": covered / windows if windows else 0.0,
+        "max_gap_seconds": max(
+            (run["coverage"]["max_gap_seconds"] for run in runs),
+            default=0.0,
+        ),
     }
+    flags = _flags(logs, dns, coverage, thresholds)
+    # A source fails QC when any of its runs fails: aggregating a collapsed
+    # DNS log with clean logs would otherwise hide it.
+    for extra in sorted(
+        {flag for run in runs for flag in run["flags"]}
+    ):
+        if extra not in flags:
+            flags.append(extra)
     return {
         "runs": len(runs),
         "logs": logs,
         "dns": dns,
         "coverage": coverage,
-        "flags": _flags(logs, dns, coverage),
+        "flagged_runs": sum(1 for run in runs if run["flags"]),
+        "contaminated_runs": sum(
+            1 for run in runs if "attack_peer_contact" in run["flags"]
+        ),
+        "duplicate_runs": sum(
+            1 for run in runs if "duplicate_capture" in run["flags"]
+        ),
+        "flags": flags,
     }
 
 
@@ -305,46 +455,140 @@ def discover_runs(root: Path) -> list[Path]:
     return sorted(paths)
 
 
+def _read_manifest(path: Path) -> GroundTruthRun:
+    return GroundTruthRun.model_validate_json(
+        (Path(path) / "run.json").read_text(encoding="utf-8")
+    )
+
+
+def _physical_identity(path: Path) -> tuple:
+    """Manifest identity of the capture behind a run directory.
+
+    Copies for different detectors may disagree on ``expected_detection`` and
+    notes, but they describe the same run when id, variant, kind and interval
+    match.
+    """
+
+    run = _read_manifest(path)
+    return (run.run_id, run.variant, run.kind, run.start_ts, run.end_ts)
+
+
+def _source_key(run: GroundTruthRun, path: Path, root: Path) -> str:
+    if run.source:
+        return run.source
+    parts = Path(path).relative_to(root).parts
+    if len(parts) > 1 and parts[0].lower() not in DETECTOR_DIRS:
+        return parts[0]
+    return run.variant
+
+
+def _overlap(left: GroundTruthRun, right: GroundTruthRun) -> bool:
+    return (
+        left.start_ts < right.end_ts and right.start_ts < left.end_ts
+    )
+
+
 def qc_runs(
     root: Path,
     *,
     window_seconds: int = QC_WINDOW_SECONDS,
     hop_seconds: int = QC_WINDOW_HOP_SECONDS,
+    thresholds: Mapping[str, float] | None = None,
 ) -> dict:
     """Audit every prepared run under ``root`` and aggregate per source."""
 
+    limits = merged_thresholds(thresholds)
     root = Path(root)
     paths = discover_runs(root)
     if not paths:
         raise ValueError(f"{root}: no run.json found")
     runs: dict[str, dict] = {}
+    manifests: dict[str, GroundTruthRun] = {}
+    groups: dict[str, list[str]] = defaultdict(list)
+    seen: set[tuple] = set()
     for path in paths:
+        identity = _physical_identity(path)
+        # One physical run is materialized into several detector corpora
+        # (D1/D3/D4/D5/D7 share the CIC benign blocks). Audit it once so the
+        # source totals do not double-count the same capture.
+        if identity in seen:
+            continue
+        seen.add(identity)
+        run = _read_manifest(path)
         report = qc_run(
-            path, window_seconds=window_seconds, hop_seconds=hop_seconds
+            path,
+            window_seconds=window_seconds,
+            hop_seconds=hop_seconds,
+            thresholds=limits,
         )
         report["run_dir"] = str(path.relative_to(root))
-        # One physical run can be materialized into several detector corpora
-        # (D1 copies the D3/D5 benign runs). Keep both audits but give the
-        # copy a stable key instead of dropping or merging its rows.
-        key = report["run_id"]
-        if key in runs:
-            key = f"{report['run_id']}@{path.parent.name}"
-        if key in runs:
-            raise ValueError(f"{path}: duplicate run_id {key}")
-        runs[key] = report
-    grouped: dict[str, list[dict]] = defaultdict(list)
+        report["peers"] = sorted(report["peers"])
+        if report["run_id"] in runs:
+            raise ValueError(f"{path}: duplicate run_id {report['run_id']}")
+        runs[report["run_id"]] = report
+        manifests[report["run_id"]] = run
+        groups[_source_key(run, path, root)].append(report["run_id"])
+
+    duplicate_groups: list[list[str]] = []
+    by_digest: dict[str, list[str]] = defaultdict(list)
+    for run_id, report in runs.items():
+        by_digest[report["content_digest"]].append(run_id)
+    for run_ids in by_digest.values():
+        if len(run_ids) < 2:
+            continue
+        duplicate_groups.append(sorted(run_ids))
+        for run_id in run_ids:
+            runs[run_id]["flags"].append("duplicate_capture")
+    duplicate_groups.sort()
+
+    for source_run_ids in groups.values():
+        attack_runs = [
+            manifests[run_id]
+            for run_id in source_run_ids
+            if manifests[run_id].kind == "attack"
+        ]
+        if not attack_runs:
+            continue
+        for run_id in source_run_ids:
+            run = manifests[run_id]
+            if run.kind != "benign":
+                continue
+            overlapping = [
+                attack for attack in attack_runs if _overlap(run, attack)
+            ]
+            if not overlapping:
+                continue
+            peers = set()
+            for attack in overlapping:
+                if attack.attacker_ip:
+                    peers.add(attack.attacker_ip)
+                if (
+                    attack.scenario in C2_SCENARIOS
+                    and attack.victim_ip
+                ):
+                    peers.add(attack.victim_ip)
+            contacts = peers & set(runs[run_id]["peers"])
+            if contacts:
+                runs[run_id]["flags"].append("attack_peer_contact")
+                runs[run_id]["contamination"] = {
+                    "peers": sorted(contacts)
+                }
+
+    sources: dict[str, dict] = {}
+    for key, source_run_ids in sorted(groups.items()):
+        sources[key] = _source_report(
+            [runs[run_id] for run_id in source_run_ids], limits
+        )
     for report in runs.values():
-        grouped[report["source"]].append(report)
-    sources = {
-        source: _source_report(source_runs)
-        for source, source_runs in sorted(grouped.items())
-    }
+        report.pop("peers", None)
+
     return {
-        "thresholds": dict(QC_THRESHOLDS),
+        "thresholds": dict(limits),
         "window_seconds": window_seconds,
         "hop_seconds": hop_seconds,
         "runs": dict(sorted(runs.items())),
         "sources": sources,
+        "duplicate_captures": duplicate_groups,
         "flagged_runs": sorted(
             run_id for run_id, report in runs.items() if report["flags"]
         ),

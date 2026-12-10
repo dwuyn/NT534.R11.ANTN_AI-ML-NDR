@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 from pathlib import Path
 
 import pytest
 
 from ndr.datasets import (
+    _attack_intervals,
     _attack_windows,
+    _benign_blocks,
     _blocks,
     _bot_runs,
     _cic_labels,
+    _materialize_one,
     _portscan_runs,
     _train_or_skip,
 )
@@ -65,10 +69,19 @@ def test_cic_label_parsing(tmp_path: Path) -> None:
                 "Destination IP": "10.0.0.2",
             }
         )
+        writer.writerow(
+            {
+                "Timestamp": "2017-07-07 15:56",
+                "Label": "DDoS",
+                "Source IP": "172.16.0.1",
+                "Destination IP": "192.168.10.50",
+            }
+        )
     rows = _cic_labels([path])
-    assert len(rows) == 2
+    assert len(rows) == 3
     assert rows[0]["label"] == "ftp-patator"
     assert rows[1]["label"] == "benign"
+    assert rows[2]["label"] == "ddos"
 
 
 def test_cic_attack_and_portscan_windows() -> None:
@@ -215,3 +228,81 @@ def test_train_or_skip_brute_propagates_corpus_errors(tmp_path: Path) -> None:
             min_events=3,
         )
     assert not isinstance(info.value, InsufficientBenignWindows)
+
+
+def test_attack_intervals_include_every_attack_label() -> None:
+    labels = [
+        {"ts": 100.0, "label": "benign", "src": "", "dst": ""},
+        {"ts": 7200.0, "label": "ddos", "src": "", "dst": ""},
+        {"ts": 9000.0, "label": "ddos", "src": "", "dst": ""},
+    ]
+    assert _attack_intervals(labels) == [(7200.0, 9000.0)]
+
+
+def test_benign_blocks_remove_unlisted_attack_time_with_guard() -> None:
+    labels = [
+        {"ts": 100.0 + index, "label": "benign", "src": "", "dst": ""}
+        for index in range(0, 6 * 3600, 60)
+    ]
+    labels.extend(
+        [
+            {"ts": 7200.0, "label": "ddos", "src": "", "dst": ""},
+            {"ts": 9000.0, "label": "ddos", "src": "", "dst": ""},
+        ]
+    )
+    blocks = _benign_blocks(labels, (0.0, 6 * 3600.0))
+
+    assert blocks
+    for start, end in blocks:
+        assert end - start >= 3600
+        assert end <= 7200.0 - 900.0 or start >= 9000.0 + 900.0
+
+
+def test_portscan_attacker_uses_labels_not_busiest_host(
+    tmp_path: Path,
+) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rows = []
+    for port in range(20):
+        rows.append(
+            {
+                "ts": 1000.0 + port,
+                "uid": f"scan{port}",
+                "id.orig_h": "172.16.0.1",
+                "id.orig_p": 40000,
+                "id.resp_h": "192.168.10.50",
+                "id.resp_p": port,
+                "proto": "tcp",
+            }
+        )
+    for index in range(100):
+        rows.append(
+            {
+                "ts": 1000.0 + index * 0.01,
+                "uid": f"busy{index}",
+                "id.orig_h": "192.168.10.8",
+                "id.orig_p": 50000,
+                "id.resp_h": "192.168.10.50",
+                "id.resp_p": 80,
+                "proto": "tcp",
+            }
+        )
+    (raw / "conn.log").write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    labels = [
+        {
+            "ts": 1000.0 + index,
+            "label": "portscan",
+            "src": "172.16.0.1",
+            "dst": "192.168.10.50",
+        }
+        for index in range(20)
+    ]
+    run = _portscan_runs(labels)[0]
+    run_dir = _materialize_one(raw, run, tmp_path / "out")
+    manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+
+    assert manifest["attacker_ip"] == "172.16.0.1"

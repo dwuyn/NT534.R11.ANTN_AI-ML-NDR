@@ -161,11 +161,10 @@ def test_d1_corpus_calibration_quarter_covers_two_over_fp_days(
     )
 
     uwf = _prepare_uwf(tmp_path)
-    # D3/D5 benign blocks mirror the production one-hour minimum.
-    d3_benign = [_run_stub(f"d3-benign-{index:02d}", 3780) for index in range(2)]
-    d5_benign = [_run_stub(f"d5-benign-{index:02d}", 5400) for index in range(3)]
-    runs = _d1_runs(uwf, d3_benign, d5_benign)
-    assert len(runs) == D1_UWF_BENIGN_RUNS + 5
+    # The shared CIC benign pool mirrors the production four one-hour blocks.
+    cic_benign = [_run_stub(f"cic-benign-{index:02d}", 5400) for index in range(4)]
+    runs = _d1_runs(uwf, cic_benign)
+    assert len(runs) == D1_UWF_BENIGN_RUNS + 4
 
     runs_dir = tmp_path / "d1"
     for run in runs:
@@ -208,9 +207,8 @@ def test_d2_corpus_calibration_quarter_holds_conformal_floor(
     )
 
     uwf = _prepare_uwf(tmp_path)
-    d3_benign = [_run_stub(f"d3-benign-{index:02d}", 3780) for index in range(2)]
-    d5_benign = [_run_stub(f"d5-benign-{index:02d}", 5400) for index in range(3)]
-    runs = _d1_runs(uwf, d3_benign, d5_benign)
+    cic_benign = [_run_stub(f"cic-benign-{index:02d}", 5400) for index in range(4)]
+    runs = _d1_runs(uwf, cic_benign)
 
     runs_dir = tmp_path / "d1"
     for run in runs:
