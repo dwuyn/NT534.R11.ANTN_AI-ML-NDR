@@ -230,3 +230,31 @@ def test_model_metadata_scorer_and_calibration_defaults() -> None:
         update={"scorer": "iforest", "calibration": {"alpha": 0.05}}
     )
     assert ModelMetadata.model_validate_json(calibrated.model_dump_json()) == calibrated
+
+
+def test_ground_truth_run_source_is_optional_and_roundtrips() -> None:
+    from ndr.contracts import GroundTruthRun
+
+    run = GroundTruthRun(
+        run_id="public-run",
+        scenario="s",
+        kind="benign",
+        variant="v",
+        start_ts=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_ts=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        tool="benign",
+        source="iot-23",
+    )
+    restored = GroundTruthRun.model_validate_json(run.model_dump_json())
+    assert restored.source == "iot-23"
+
+    legacy = GroundTruthRun(
+        run_id="legacy",
+        scenario="s",
+        kind="benign",
+        variant="v",
+        start_ts=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_ts=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        tool="benign",
+    )
+    assert legacy.source is None

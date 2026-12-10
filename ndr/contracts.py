@@ -184,3 +184,6 @@ class GroundTruthRun(StrictModel):
     mitre_technique: list[str] = Field(default_factory=list)
     expected_detection: list[str] = Field(default_factory=list)
     notes: str = ""
+    source: str | None = None
+    environment: str | None = None
+    cv_group: str | None = None

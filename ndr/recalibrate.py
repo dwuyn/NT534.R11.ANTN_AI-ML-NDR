@@ -1,0 +1,624 @@
+"""Refit only a model's benign calibrators on a target-environment benign set.
+
+Spec §6.1 requires deployment thresholds to come from benign traffic of the
+target environment. A model trained on public data therefore ships with a
+public calibration and must be recalibrated before deployment: this module
+copies the scorer artifacts unchanged, rebuilds the calibration windows with
+the model's saved baseline and window defaults, refits the conformal calibrator
+arrays, and records ``calibration_source = "target"`` in the metadata.
+
+It refuses, rather than silently produces a wrong threshold, when the model's
+feature version/order differs from the code that would score it, when a target
+run is not benign, when a target run fails QC, or when the target benign set
+yields no windows or cannot resolve the FP budget.
+"""
+
+from __future__ import annotations
+
+import shutil
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+
+import joblib
+import numpy as np
+
+from ndr.beacon.model import anomaly_raw
+from ndr.contracts import GroundTruthRun, ModelMetadata
+from ndr.dataqc import qc_run
+from ndr.features.calibration import (
+    BenignCalibrator,
+    InsufficientBenignWindows,
+    zero_window_floor,
+)
+from ndr.features.windows import MIN_EVENTS, WINDOW_HOP_SECONDS, WINDOW_SECONDS
+from ndr.splits import observed_days
+
+MODEL_NAMES = {
+    "anomaly_iforest": "D1",
+    "scan_heuristic": "D2",
+    "brute_heuristic": "D3",
+    "malware_lgbm": "D4",
+    "beaconing_heuristic_iforest": "D5",
+    "lateral_lgbm": "D6",
+    "dns_tunnel_lgbm": "D7",
+}
+SUPPORTED = ", ".join(f"{name} ({detector})" for name, detector in MODEL_NAMES.items())
+MANIFEST = "run.json"
+
+
+def _detector(metadata: ModelMetadata) -> str:
+    detector = MODEL_NAMES.get(metadata.model_name)
+    if detector is None:
+        raise ValueError(
+            f"unsupported model {metadata.model_name!r}; expected one of: {SUPPORTED}"
+        )
+    return detector
+
+
+def _expected_contract(detector: str) -> tuple[str, tuple[str, ...]]:
+    if detector == "D1":
+        from ndr.features.conn import FEATURE_NAMES, FEATURE_SET_VERSION
+
+        return FEATURE_SET_VERSION, FEATURE_NAMES
+    if detector == "D2":
+        from ndr.features.scan import SCAN_FEATURE_NAMES, SCAN_FEATURE_SET_VERSION
+
+        return SCAN_FEATURE_SET_VERSION, SCAN_FEATURE_NAMES
+    if detector == "D3":
+        from ndr.features.brute import BRUTE_FEATURE_NAMES, BRUTE_FEATURE_SET_VERSION
+
+        return BRUTE_FEATURE_SET_VERSION, BRUTE_FEATURE_NAMES
+    if detector == "D4":
+        from ndr.features.malware import (
+            MALWARE_FEATURE_NAMES,
+            MALWARE_FEATURE_SET_VERSION,
+        )
+
+        return MALWARE_FEATURE_SET_VERSION, MALWARE_FEATURE_NAMES
+    if detector == "D5":
+        from ndr.features.beacon import (
+            BEACON_FEATURE_NAMES,
+            BEACON_FEATURE_SET_VERSION,
+        )
+
+        return BEACON_FEATURE_SET_VERSION, BEACON_FEATURE_NAMES
+    if detector == "D6":
+        from ndr.features.lateral import (
+            LATERAL_FEATURE_NAMES,
+            LATERAL_FEATURE_SET_VERSION,
+        )
+
+        return LATERAL_FEATURE_SET_VERSION, LATERAL_FEATURE_NAMES
+    from ndr.features.dns import DNS_FEATURE_NAMES, DNS_FEATURE_SET_VERSION
+
+    return DNS_FEATURE_SET_VERSION, DNS_FEATURE_NAMES
+
+
+def _check_contract(metadata: ModelMetadata, detector: str) -> None:
+    version, names = _expected_contract(detector)
+    if metadata.feature_set_version != version:
+        raise ValueError(
+            f"model {detector} feature_set_version {metadata.feature_set_version!r} "
+            f"!= current {version!r}; refusing to recalibrate a mismatched scorer"
+        )
+    if list(metadata.features) != list(names):
+        raise ValueError(
+            f"model {detector} feature list differs from {detector} features; "
+            "refusing to recalibrate a mismatched scorer"
+        )
+
+
+def _load_target_runs(
+    run_dirs: Sequence[Path],
+) -> list[tuple[GroundTruthRun, Path]]:
+    if not run_dirs:
+        raise ValueError("recalibrate needs at least one benign run directory")
+    expanded: list[Path] = []
+    for entry in run_dirs:
+        run_dir = Path(entry)
+        if run_dir.is_file() and run_dir.name == MANIFEST:
+            run_dir = run_dir.parent
+        if (run_dir / MANIFEST).is_file():
+            expanded.append(run_dir)
+            continue
+        if run_dir.is_dir():
+            from ndr.public import discover_run_dirs
+
+            found = discover_run_dirs(run_dir)
+            if not found:
+                raise FileNotFoundError(
+                    f"{run_dir}: no {MANIFEST} run directory found"
+                )
+            expanded.extend(found)
+            continue
+        raise FileNotFoundError(run_dir / MANIFEST)
+
+    runs: list[tuple[GroundTruthRun, Path]] = []
+    problems: list[str] = []
+    seen: set[str] = set()
+    for run_dir in expanded:
+        manifest = run_dir / MANIFEST
+        run = GroundTruthRun.model_validate_json(
+            manifest.read_text(encoding="utf-8")
+        )
+        if run.run_id in seen:
+            raise ValueError(f"duplicate run_id {run.run_id} in target runs")
+        seen.add(run.run_id)
+        if run.kind != "benign":
+            raise ValueError(
+                f"{run.run_id}: recalibration needs only benign runs, got "
+                f"{run.kind}"
+            )
+        report = qc_run(run_dir)
+        if report["flags"]:
+            problems.append(f"{run.run_id}: {', '.join(report['flags'])}")
+        runs.append((run, run_dir))
+    if problems:
+        raise ValueError(
+            "target benign runs failed QC; refusing to calibrate on them: "
+            + "; ".join(problems)
+        )
+    return sorted(runs, key=lambda item: item[0].run_id)
+
+
+def _fit(
+    name: str,
+    raw: np.ndarray,
+    runs: Sequence[GroundTruthRun],
+    budget: float,
+    components: int = 1,
+) -> tuple[BenignCalibrator, float]:
+    if raw.size == 0:
+        raise InsufficientBenignWindows(name, zero_window_floor(components), 0)
+    calibrator = BenignCalibrator.fit(raw, observed_days(runs), name)
+    return calibrator, calibrator.threshold(budget, components=components)
+
+
+def _matrix(snapshots: Sequence, names: Sequence[str]) -> np.ndarray:
+    return np.asarray(
+        [[snapshot.features[name] for name in names] for snapshot in snapshots],
+        dtype=float,
+    )
+
+
+def _write_metadata(
+    out_dir: Path,
+    metadata: ModelMetadata,
+    detector: str,
+    runs: Sequence[GroundTruthRun],
+    old_model: Path,
+    budget: float,
+    windows: int,
+) -> ModelMetadata:
+    training = dict(metadata.training)
+    training["previous_calibration_source"] = training.get(
+        "calibration_source", "public"
+    )
+    training["previous_calibration_runs"] = list(
+        training.get("calibration_runs", [])
+    )
+    training["calibration_source"] = "target"
+    training["calibration_runs"] = [run.run_id for run in runs]
+    training["calibration_windows"] = windows
+    training["fp_budget_per_day"] = float(budget)
+    training["recalibrated_from"] = str(old_model)
+    training["recalibrated_at"] = datetime.now(UTC).isoformat()
+    updated = metadata.model_copy(
+        update={"training": training, "created_at": datetime.now(UTC)}
+    )
+    (out_dir / "metadata.json").write_text(
+        updated.model_dump_json(indent=2), encoding="utf-8"
+    )
+    return updated
+
+
+def _calibrator_summary(
+    calibrator: BenignCalibrator, budget: float, components: int = 1
+) -> dict[str, float]:
+    summary = calibrator.summary(budget)
+    alpha = summary["alpha"]
+    summary["resolution_floor"] = float(
+        np.ceil(max(2, components) / alpha) if alpha > 0 else 0
+    )
+    return summary
+
+
+def _recalibrate_d1(
+    out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    from ndr.anomaly.train import raw_scores
+    from ndr.features.baseline import load_profile
+    from ndr.features.conn import build_snapshots
+    from ndr.zeek import iter_conn_jsonl
+
+    pipeline = joblib.load(out_dir / "model.joblib")
+    profile = load_profile(out_dir / "baseline.json")
+    window = int(metadata.training.get("window_seconds", WINDOW_SECONDS))
+    snapshots = []
+    for _, run_dir in runs:
+        snapshots.extend(
+            build_snapshots(
+                iter_conn_jsonl(run_dir / "conn.jsonl"),
+                profile,
+                min_events=MIN_EVENTS,
+                window_sec=window,
+                hop_sec=WINDOW_HOP_SECONDS,
+            )
+        )
+    raw = raw_scores(pipeline, snapshots)
+    calibrator, threshold = _fit(
+        "D1", raw, [run for run, _ in runs], budget
+    )
+    calibrator.save(out_dir / "calibration.npz")
+    metadata = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": calibrator.summary(budget),
+        }
+    )
+    return metadata, len(snapshots)
+
+
+def _recalibrate_d2(
+    out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    from ndr.features.baseline import load_profile
+    from ndr.features.heuristics import raw_score, scan_contributions
+    from ndr.features.scan import build_scan_snapshots
+    from ndr.zeek import iter_conn_jsonl
+
+    profile = load_profile(out_dir / "baseline.json")
+    window = int(metadata.training.get("window_seconds", 300))
+    min_events = int(metadata.training.get("min_events", 10))
+    snapshots = []
+    for _, run_dir in runs:
+        snapshots.extend(
+            build_scan_snapshots(
+                list(iter_conn_jsonl(run_dir / "conn.jsonl")),
+                profile,
+                min_events=min_events,
+                window_sec=window,
+            )
+        )
+    raw = np.asarray(
+        [raw_score(scan_contributions(snapshot.features)) for snapshot in snapshots],
+        dtype=float,
+    )
+    calibrator, threshold = _fit("D2", raw, [run for run, _ in runs], budget)
+    calibrator.save(out_dir / "calibration.npz")
+    metadata = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": calibrator.summary(budget),
+        }
+    )
+    return metadata, len(snapshots)
+
+
+def _recalibrate_d3(
+    out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    from ndr.features.brute import (
+        build_brute_snapshots,
+        load_auth_records,
+        load_brute_profile,
+    )
+    from ndr.features.heuristics import brute_contributions, raw_score
+
+    profile = load_brute_profile(out_dir / "baseline.json")
+    window = int(metadata.training.get("window_seconds", 300))
+    min_events = int(metadata.training.get("min_events", 5))
+    snapshots = []
+    for _, run_dir in runs:
+        snapshots.extend(
+            build_brute_snapshots(
+                load_auth_records(run_dir),
+                profile,
+                min_events=min_events,
+                window_sec=window,
+            )
+        )
+    raw = np.asarray(
+        [raw_score(brute_contributions(snapshot.features)) for snapshot in snapshots],
+        dtype=float,
+    )
+    calibrator, threshold = _fit("D3", raw, [run for run, _ in runs], budget)
+    calibrator.save(out_dir / "calibration.npz")
+    metadata = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": calibrator.summary(budget),
+        }
+    )
+    return metadata, len(snapshots)
+
+
+def _recalibrate_d4(
+    out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    from ndr.features.lgbm import raw_scores
+    from ndr.features.malware import (
+        MALWARE_FEATURE_NAMES,
+        build_download_snapshots,
+        load_download_profile,
+    )
+
+    profile = load_download_profile(out_dir / "download_baseline.json")
+    lgbm = joblib.load(out_dir / "lgbm.joblib")
+    snapshots = []
+    for _, run_dir in runs:
+        snapshots.extend(build_download_snapshots(run_dir, profile))
+    raw = raw_scores(lgbm, _matrix(snapshots, MALWARE_FEATURE_NAMES))
+    calibrator, threshold = _fit("D4", raw, [run for run, _ in runs], budget)
+    calibrator.save(out_dir / "calibration.npz")
+    metadata = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": calibrator.summary(budget),
+        }
+    )
+    return metadata, len(snapshots)
+
+
+def _recalibrate_d5(
+    out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    from ndr.beacon.train import (
+        COMPONENTS,
+        LEVEL_ORDER,
+        heuristic_raw_scores,
+        iforest_matrix,
+        novelty_raw_scores,
+    )
+    from ndr.features.baseline import load_profile
+    from ndr.features.beacon import build_beacon_snapshots
+    from ndr.zeek import iter_conn_jsonl
+
+    profile = load_profile(out_dir / "baseline.json")
+    iforest = joblib.load(out_dir / "iforest.joblib")
+    records = [run for run, _ in runs]
+    levels_info = metadata.training.get("levels", {})
+    levels: dict[str, dict] = {}
+    calibration: dict[str, float] = {}
+    windows = 0
+    for level in LEVEL_ORDER:
+        info = levels_info.get(level)
+        if info is None:
+            raise ValueError(f"model metadata is missing D5 level {level!r}")
+        window_sec = int(info["window_seconds"])
+        hop_sec = int(info["hop_seconds"])
+        min_events = int(info.get("min_events", 8))
+        snapshots = []
+        for _, run_dir in runs:
+            snapshots.extend(
+                build_beacon_snapshots(
+                    list(iter_conn_jsonl(run_dir / "conn.jsonl")),
+                    profile,
+                    min_events=min_events,
+                    window_sec=window_sec,
+                    hop_sec=hop_sec,
+                    level=level,
+                )
+            )
+        if not snapshots:
+            raise InsufficientBenignWindows(
+                f"D5-{level}", zero_window_floor(COMPONENTS), 0
+            )
+        windows += len(snapshots)
+        matrix = iforest_matrix(snapshots)
+        calibrator_heuristic, threshold = _fit(
+            f"D5-{level}-heuristic",
+            heuristic_raw_scores(snapshots),
+            records,
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_iforest, _ = _fit(
+            f"D5-{level}-iforest",
+            anomaly_raw(iforest, matrix),
+            records,
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_novelty, _ = _fit(
+            f"D5-{level}-novelty",
+            novelty_raw_scores(snapshots),
+            records,
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_heuristic.save(
+            out_dir / f"calibration_{level}_heuristic.npz"
+        )
+        calibrator_iforest.save(out_dir / f"calibration_{level}_iforest.npz")
+        calibrator_novelty.save(out_dir / f"calibration_{level}_novelty.npz")
+        levels[level] = {
+            "window_seconds": window_sec,
+            "hop_seconds": hop_sec,
+            "min_events": min_events,
+            "threshold": float(threshold),
+            "fp_budget_per_day": float(budget),
+            "calibration_windows": len(snapshots),
+            "heuristic": calibrator_heuristic.summary(budget),
+            "iforest": calibrator_iforest.summary(budget),
+            "novelty": calibrator_novelty.summary(budget),
+        }
+        calibration[f"{level}_threshold"] = float(threshold)
+        calibration[f"{level}_window_seconds"] = float(window_sec)
+        calibration[f"{level}_hop_seconds"] = float(hop_sec)
+        for key, value in calibrator_heuristic.summary(budget).items():
+            calibration[f"{level}_heuristic_{key}"] = value
+        for key, value in calibrator_iforest.summary(budget).items():
+            calibration[f"{level}_iforest_{key}"] = value
+        for key, value in calibrator_novelty.summary(budget).items():
+            calibration[f"{level}_novelty_{key}"] = value
+
+    training = dict(metadata.training)
+    training["levels"] = levels
+    metadata = metadata.model_copy(
+        update={
+            "threshold": float(levels[LEVEL_ORDER[-1]]["threshold"]),
+            "calibration": calibration,
+            "training": training,
+        }
+    )
+    return metadata, windows
+
+
+def _recalibrate_d6(
+    out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    from ndr.features.lateral import (
+        LATERAL_FEATURE_NAMES,
+        build_lateral_snapshots,
+        load_lateral_events,
+        load_lateral_profile,
+    )
+    from ndr.features.lgbm import raw_scores
+
+    profile = load_lateral_profile(out_dir / "lateral_baseline.json")
+    lgbm = joblib.load(out_dir / "lgbm.joblib")
+    min_events = int(metadata.training.get("min_events", 3))
+    snapshots = []
+    for _, run_dir in runs:
+        snapshots.extend(
+            build_lateral_snapshots(
+                load_lateral_events(run_dir), profile, min_events=min_events
+            )
+        )
+    raw = raw_scores(lgbm, _matrix(snapshots, LATERAL_FEATURE_NAMES))
+    calibrator, threshold = _fit("D6", raw, [run for run, _ in runs], budget)
+    calibrator.save(out_dir / "calibration.npz")
+    metadata = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": calibrator.summary(budget),
+        }
+    )
+    return metadata, len(snapshots)
+
+
+def _recalibrate_d7(
+    out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    from ndr.dns.train import COMPONENTS, heuristic_raw_scores
+    from ndr.features.dns import DNS_FEATURE_NAMES, build_dns_snapshots
+    from ndr.features.dns_baseline import load_dns_profile
+    from ndr.features.lgbm import raw_scores
+    from ndr.zeek import iter_dns_jsonl
+
+    profile = load_dns_profile(out_dir / "dns_baseline.json")
+    lgbm = joblib.load(out_dir / "lgbm.joblib")
+    min_events = int(metadata.training.get("min_events", 10))
+    snapshots = []
+    for _, run_dir in runs:
+        snapshots.extend(
+            build_dns_snapshots(
+                list(iter_dns_jsonl(run_dir / "dns.jsonl")),
+                profile,
+                min_events=min_events,
+            )
+        )
+    records = [run for run, _ in runs]
+    calibrator_lgbm, threshold = _fit(
+        "D7-lgbm",
+        raw_scores(lgbm, _matrix(snapshots, DNS_FEATURE_NAMES)),
+        records,
+        budget,
+        components=COMPONENTS,
+    )
+    calibrator_heuristic, _ = _fit(
+        "D7-heuristic",
+        heuristic_raw_scores(snapshots),
+        records,
+        budget,
+        components=COMPONENTS,
+    )
+    calibrator_lgbm.save(out_dir / "calibration_lgbm.npz")
+    calibrator_heuristic.save(out_dir / "calibration_heuristic.npz")
+    calibration = dict(metadata.calibration)
+    calibration["lgbm"] = calibrator_lgbm.summary(budget)
+    calibration["heuristic"] = calibrator_heuristic.summary(budget)
+    calibration["threshold"] = float(threshold)
+    metadata = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": calibration,
+        }
+    )
+    return metadata, len(snapshots)
+
+
+_REFIT = {
+    "D1": _recalibrate_d1,
+    "D2": _recalibrate_d2,
+    "D3": _recalibrate_d3,
+    "D4": _recalibrate_d4,
+    "D5": _recalibrate_d5,
+    "D6": _recalibrate_d6,
+    "D7": _recalibrate_d7,
+}
+
+
+def recalibrate_model(
+    model_dir: Path,
+    run_dirs: Sequence[Path],
+    out_dir: Path,
+    fp_budget_per_day: float | None = None,
+) -> ModelMetadata:
+    """Copy ``model_dir`` to ``out_dir`` and refit its calibrators on target benign."""
+
+    model = Path(model_dir).resolve()
+    out = Path(out_dir).resolve()
+    metadata_path = model / "metadata.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(metadata_path)
+    metadata = ModelMetadata.model_validate_json(
+        metadata_path.read_text(encoding="utf-8")
+    )
+    detector = _detector(metadata)
+    _check_contract(metadata, detector)
+
+    runs = _load_target_runs(run_dirs)
+    budget = float(
+        fp_budget_per_day
+        if fp_budget_per_day is not None
+        else metadata.training.get("fp_budget_per_day", 1.0)
+    )
+    if not np.isfinite(budget) or budget <= 0.0:
+        raise ValueError(f"fp_budget_per_day must be > 0, got {budget}")
+
+    if out == model or model in out.parents:
+        raise ValueError(f"{out}: refusing to recalibrate into the model directory")
+    if out.exists():
+        if not out.is_dir():
+            raise ValueError(f"{out}: output must be a directory")
+        if next(out.iterdir(), None) is not None:
+            raise ValueError(f"{out}: output directory must be empty")
+        out.rmdir()
+
+    shutil.copytree(model, out)
+    try:
+        updated, windows = _REFIT[detector](
+            out, runs, metadata, budget
+        )
+        return _write_metadata(
+            out,
+            updated,
+            detector,
+            [run for run, _ in runs],
+            model,
+            budget,
+            windows,
+        )
+    except Exception:
+        shutil.rmtree(out, ignore_errors=True)
+        raise

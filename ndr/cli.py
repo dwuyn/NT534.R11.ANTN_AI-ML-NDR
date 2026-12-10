@@ -834,6 +834,82 @@ def _add_llm_provider_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+# --- public-source commands (Task 3) -------------------------------------
+def _cmd_public_prep(args: argparse.Namespace) -> int:
+    from ndr.public import prepare_public_source
+
+    summary = prepare_public_source(
+        Path(args.source),
+        Path(args.out),
+    )
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+def _cmd_recalibrate(args: argparse.Namespace) -> int:
+    from ndr.recalibrate import recalibrate_model
+
+    metadata = recalibrate_model(
+        Path(args.model),
+        [Path(path) for path in args.runs],
+        Path(args.out),
+        fp_budget_per_day=args.fp_budget,
+    )
+    print(
+        json.dumps(
+            {
+                "model": metadata.model_name,
+                "threshold": metadata.threshold,
+                "calibration": metadata.calibration,
+                "calibration_source": metadata.training.get(
+                    "calibration_source"
+                ),
+                "calibration_runs": metadata.training.get(
+                    "calibration_runs", []
+                ),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from ndr.audit import run_audit
+
+    report = run_audit(
+        args.detector,
+        [Path(path) for path in args.runs],
+        Path(args.out),
+        folds=args.folds,
+        seed=args.seed,
+        fp_budget_per_day=args.fp_budget,
+        max_windows_per_run=(
+            None if args.max_windows_per_run == 0 else args.max_windows_per_run
+        ),
+    )
+    print(
+        json.dumps(
+            {
+                "detector": report["detector"],
+                "out": str(Path(args.out)),
+                "sources": len(report["sources"]),
+                "qc_excluded_sources": report["qc_excluded_sources"],
+                "environment_probe": report["environment_probe"].get(
+                    "verdict", "unavailable"
+                ),
+                "recommendation": report["recommendation"],
+                "warnings": len(report["warnings"]),
+                "runtime_seconds": report["runtime_seconds"],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ndr")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1156,6 +1232,45 @@ def _build_parser() -> argparse.ArgumentParser:
     dataset_train.add_argument("--models", required=True)
     dataset_train.add_argument("--seed", type=int, default=42)
     dataset_train.set_defaults(func=_cmd_dataset_train)
+
+    # --- public-source commands (Task 3) ---------------------------------
+    from ndr.audit import DETECTORS as AUDIT_DETECTORS
+
+    public_prep = subparsers.add_parser(
+        "public-prep",
+        help="materialize a labeled public source into run directories",
+    )
+    public_prep.add_argument("--source", required=True)
+    public_prep.add_argument("--out", required=True)
+    public_prep.set_defaults(func=_cmd_public_prep)
+
+    recalibrate = subparsers.add_parser(
+        "recalibrate",
+        help="refit a model's calibrators on target-environment benign runs",
+    )
+    recalibrate.add_argument("--model", required=True)
+    recalibrate.add_argument("--runs", nargs="+", required=True)
+    recalibrate.add_argument("--out", required=True)
+    recalibrate.add_argument("--fp-budget", type=float, default=None)
+    recalibrate.set_defaults(func=_cmd_recalibrate)
+
+    audit = subparsers.add_parser(
+        "audit",
+        help="run the §6.4 environment, held-out and robustness audit",
+    )
+    audit.add_argument("--detector", required=True, choices=sorted(AUDIT_DETECTORS))
+    audit.add_argument("--runs", nargs="+", required=True)
+    audit.add_argument("--out", required=True)
+    audit.add_argument("--folds", type=int, default=5)
+    audit.add_argument("--seed", type=int, default=42)
+    audit.add_argument("--fp-budget", type=float, default=None)
+    audit.add_argument(
+        "--max-windows-per-run",
+        type=int,
+        default=10_000,
+        help="deterministic per-run window cap (0 disables)",
+    )
+    audit.set_defaults(func=_cmd_audit)
 
     infer = subparsers.add_parser(
         "infer", help="score live or prepared runs and write alerts"

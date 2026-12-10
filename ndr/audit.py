@@ -1,0 +1,2515 @@
+"""Detector-generic public-corpus audit (spec §6.4, §7).
+
+The audit answers three questions per detector before a learned scorer trained
+on public traffic may replace the heuristic:
+
+1. **Environment probe** — can a classifier recover the source from benign
+   windows? Grouped k-fold by run, with the raw feature set and two corrected
+   sets (per-environment rank-normalized and behavioral-only). ROC-AUC above
+   :data:`PROBE_AUC_GATE` means the features still encode the capture setup.
+2. **Held-out ranking** — leave-one-family-out, leave-one-source-out (target
+   threshold calibrated on one disjoint half of the target's own benign runs)
+   and unseen-tool arms compare the learned scorer with the heuristic at the
+   detector's FP budget.
+3. **Robustness** — hard-negative FPR and the no-volume ablation show whether
+   a win is just capture volume/size.
+
+Methodology corrections from the two D7 spike reviews are structural here:
+folds are grouped by run, thresholds come only from benign windows of
+train/calibration folds, percentile tables are fitted per environment on those
+folds (never by label), rank ties are broken with a seeded draw, rarity
+baselines are fitted on other benign runs of the same environment (target LOSO
+rebuilds use the calibration half only), QC-failed sources never enter a
+benign role, and attack-only sources are excluded from LOSO directions.
+
+Every detector contributes one :class:`DetectorSpec` to :data:`DETECTORS`:
+window builder and defaults, feature names, environment-dependent and volume
+feature lists, heuristic scorer, guard, and an optional learned-scorer kind.
+Tasks 4–7 extend that registry; this module does not special-case detectors.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import time
+import zlib
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, fields
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from sklearn.ensemble import IsolationForest
+from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import RobustScaler
+
+from ndr.contracts import FeatureSnapshot, GroundTruthRun
+from ndr.dataqc import qc_run
+from ndr.features.baseline import BaselineProfile, build_raw_profile
+from ndr.features.beacon import (
+    BEACON_FEATURE_NAMES,
+    BEACON_FEATURE_SET_VERSION,
+    build_beacon_snapshots,
+)
+from ndr.features.brute import (
+    BRUTE_FEATURE_NAMES,
+    BRUTE_FEATURE_SET_VERSION,
+    BruteBaselineProfile,
+    build_brute_snapshots,
+    build_raw_brute_profile,
+    load_auth_records,
+)
+from ndr.features.calibration import (
+    BenignCalibrator,
+    InsufficientBenignWindows,
+)
+from ndr.features.conn import FEATURE_NAMES as CONN_FEATURE_NAMES
+from ndr.features.conn import FEATURE_SET_VERSION as CONN_FEATURE_SET_VERSION
+from ndr.features.conn import build_snapshots
+from ndr.features.dns import (
+    DNS_FEATURE_NAMES,
+    DNS_FEATURE_SET_VERSION,
+    build_dns_snapshots,
+)
+from ndr.features.dns_baseline import (
+    DnsBaselineProfile,
+    build_raw_dns_profile,
+)
+from ndr.features.heuristics import (
+    beacon_contributions,
+    beacon_guard,
+    brute_contributions,
+    brute_guard,
+    dns_contributions,
+    dns_guard,
+    raw_score,
+    scan_contributions,
+    scan_guard,
+)
+from ndr.features.lateral import (
+    LATERAL_FEATURE_NAMES,
+    LATERAL_FEATURE_SET_VERSION,
+    LateralBaselineProfile,
+    build_lateral_snapshots,
+    build_raw_lateral_profile,
+    load_lateral_events,
+)
+from ndr.features.lgbm import fit_lgbm
+from ndr.features.lgbm import raw_scores as lgbm_raw_scores
+from ndr.features.malware import (
+    MALWARE_FEATURE_NAMES,
+    MALWARE_FEATURE_SET_VERSION,
+    DownloadBaselineProfile,
+    build_download_snapshots,
+    build_raw_download_profile,
+)
+from ndr.features.scan import (
+    SCAN_FEATURE_NAMES,
+    SCAN_FEATURE_SET_VERSION,
+    build_scan_snapshots,
+)
+from ndr.features.source_norm import SourceNormalizer
+from ndr.features.windows import (
+    BEACON_MIN_EVENTS,
+    BEACON_WINDOW_HOP_SECONDS,
+    BEACON_WINDOW_SECONDS,
+    MIN_EVENTS,
+    WINDOW_HOP_SECONDS,
+    WINDOW_SECONDS,
+)
+from ndr.public import discover_run_dirs
+from ndr.splits import observed_days
+from ndr.zeek import iter_conn_jsonl, iter_dns_jsonl
+
+AUDIT_VERSION = "1.0"
+PROBE_AUC_GATE = 0.75
+ALPHA_MAX = 0.01
+HARD_NEGATIVE_PATTERNS = ("wildcard", "hard-negative", "hard_negative")
+DEFAULT_MAX_WINDOWS_PER_RUN = 10_000
+DEFAULT_FOLDS = 5
+
+
+# ---------------------------------------------------------------------------
+# Detector registry
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DetectorSpec:
+    detector: str
+    name: str
+    run_filename: str
+    window_seconds: int
+    hop_seconds: int | None
+    min_events: int
+    feature_names: tuple[str, ...]
+    feature_set_version: str
+    env_features: tuple[str, ...]
+    volume_features: tuple[str, ...]
+    heuristic: Callable[[Mapping[str, float]], float] | None
+    guard: Callable[[Mapping[str, float]], bool]
+    build: Callable[[Path, object], list[FeatureSnapshot]]
+    baseline: Callable[[Path], object]
+    empty_baseline: Callable[[], object]
+    learned: str | None = None
+    behavioral_features: tuple[str, ...] | None = None
+    hard_negative_patterns: tuple[str, ...] = HARD_NEGATIVE_PATTERNS
+    default_fp_budget_per_day: float = 1.0
+    notes: str = ""
+
+
+def _build_conn(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+    return build_snapshots(
+        iter_conn_jsonl(run_dir / "conn.jsonl"), baseline
+    )
+
+
+def _build_scan(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+    return build_scan_snapshots(
+        list(iter_conn_jsonl(run_dir / "conn.jsonl")), baseline
+    )
+
+
+def _build_brute(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+    return build_brute_snapshots(load_auth_records(run_dir), baseline)
+
+
+def _build_malware(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+    return build_download_snapshots(run_dir, baseline)
+
+
+def _build_beacon(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+    return build_beacon_snapshots(
+        list(iter_conn_jsonl(run_dir / "conn.jsonl")),
+        baseline,
+        min_events=BEACON_MIN_EVENTS,
+        window_sec=BEACON_WINDOW_SECONDS,
+        hop_sec=BEACON_WINDOW_HOP_SECONDS,
+        level="suspicion",
+    )
+
+
+def _build_lateral(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+    return build_lateral_snapshots(load_lateral_events(run_dir), baseline)
+
+
+def _build_dns(run_dir: Path, baseline) -> list[FeatureSnapshot]:
+    return build_dns_snapshots(
+        list(iter_dns_jsonl(run_dir / "dns.jsonl")), baseline
+    )
+
+
+def _conn_baseline(run_dir: Path) -> BaselineProfile:
+    return build_raw_profile(iter_conn_jsonl(run_dir / "conn.jsonl"))
+
+
+def _brute_baseline(run_dir: Path) -> BruteBaselineProfile:
+    return build_raw_brute_profile(load_auth_records(run_dir))
+
+
+def _malware_baseline(run_dir: Path) -> DownloadBaselineProfile:
+    from ndr.features.malware import load_downloads
+
+    return build_raw_download_profile(load_downloads(run_dir))
+
+
+def _lateral_baseline(run_dir: Path) -> LateralBaselineProfile:
+    return build_raw_lateral_profile(load_lateral_events(run_dir))
+
+
+def _dns_baseline(run_dir: Path) -> DnsBaselineProfile:
+    return build_raw_dns_profile(iter_dns_jsonl(run_dir / "dns.jsonl"))
+
+
+def _malware_heuristic(f: Mapping[str, float]) -> float:
+    return float(
+        f["host_rarity"]
+        + f["user_agent_rarity"]
+        + f["file_ext_executable"]
+        + f["file_ext_script"]
+        + f["content_type_mismatch"]
+        + f["first_seen_file"]
+    )
+
+
+def _malware_guard(f: Mapping[str, float]) -> bool:
+    return bool(
+        f["file_ext_executable"] > 0.0
+        or f["file_ext_script"] > 0.0
+        or f["file_ext_archive"] > 0.0
+    )
+
+
+def _lateral_heuristic(f: Mapping[str, float]) -> float:
+    chain = (
+        2.0 * f["smb_admin_share_count"]
+        + 2.0 * f["smb_exe_write_count"]
+        + 2.0 * (f["dce_rpc_svcctl_count"] + f["dce_rpc_atsvc_count"])
+        + f["smb_write_to_service_delta"]
+    )
+    graph = (
+        f["graph_new_edges"]
+        + f["graph_betweenness"]
+        + 0.5 * f["smb_mapping_rarity"]
+    )
+    return float(chain + graph)
+
+
+def _lateral_guard(f: Mapping[str, float]) -> bool:
+    return bool(
+        f["smb_admin_share_count"] > 0.0
+        or f["dce_rpc_svcctl_count"] > 0.0
+        or f["dce_rpc_atsvc_count"] > 0.0
+        or f["smb_write_to_service_delta"] > 0.0
+    )
+
+
+DETECTORS: dict[str, DetectorSpec] = {
+    "D1": DetectorSpec(
+        detector="D1",
+        name="anomaly (conn, iforest)",
+        run_filename="conn.jsonl",
+        window_seconds=WINDOW_SECONDS,
+        hop_seconds=WINDOW_HOP_SECONDS,
+        min_events=MIN_EVENTS,
+        feature_names=CONN_FEATURE_NAMES,
+        feature_set_version=CONN_FEATURE_SET_VERSION,
+        env_features=(
+            "conn_count",
+            "unique_dst_hosts",
+            "unique_dst_ports",
+            "bytes_out",
+            "bytes_in",
+            "bytes_ratio",
+            "bytes_per_pkt",
+            "duration_mean",
+            "duration_std",
+            "dst_port_rarity",
+            "host_pair_novelty_ratio",
+            "scan_rate",
+        ),
+        volume_features=("conn_count", "bytes_out", "bytes_in", "scan_rate"),
+        heuristic=None,
+        guard=lambda f: True,
+        build=_build_conn,
+        baseline=_conn_baseline,
+        empty_baseline=lambda: build_raw_profile([]),
+        learned="iforest",
+        notes="iforest is the production scorer; no heuristic baseline exists",
+    ),
+    "D2": DetectorSpec(
+        detector="D2",
+        name="port scan (conn)",
+        run_filename="conn.jsonl",
+        window_seconds=300,
+        hop_seconds=60,
+        min_events=10,
+        feature_names=SCAN_FEATURE_NAMES,
+        feature_set_version=SCAN_FEATURE_SET_VERSION,
+        env_features=(
+            "scan_unique_ports",
+            "scan_unique_hosts",
+            "scan_rate",
+            "scan_new_host_ratio",
+        ),
+        volume_features=("scan_unique_ports", "scan_unique_hosts", "scan_rate"),
+        heuristic=lambda f: raw_score(scan_contributions(f)),
+        guard=scan_guard,
+        build=_build_scan,
+        baseline=_conn_baseline,
+        empty_baseline=lambda: build_raw_profile([]),
+        default_fp_budget_per_day=1.0,
+    ),
+    "D3": DetectorSpec(
+        detector="D3",
+        name="brute force (auth)",
+        run_filename="ssh.jsonl",
+        window_seconds=300,
+        hop_seconds=60,
+        min_events=5,
+        feature_names=BRUTE_FEATURE_NAMES,
+        feature_set_version=BRUTE_FEATURE_SET_VERSION,
+        env_features=(
+            "auth_conn_count",
+            "auth_unique_dst",
+            "auth_bytes_per_attempt",
+            "ssh_client_banner_rarity",
+        ),
+        volume_features=(
+            "auth_conn_count",
+            "auth_fail_count",
+            "auth_bytes_per_attempt",
+        ),
+        heuristic=lambda f: raw_score(brute_contributions(f)),
+        guard=brute_guard,
+        build=_build_brute,
+        baseline=_brute_baseline,
+        empty_baseline=lambda: build_raw_brute_profile([]),
+        default_fp_budget_per_day=1.0,
+    ),
+    "D4": DetectorSpec(
+        detector="D4",
+        name="malware download (http/files)",
+        run_filename="http.jsonl",
+        window_seconds=1,
+        hop_seconds=None,
+        min_events=1,
+        feature_names=MALWARE_FEATURE_NAMES,
+        feature_set_version=MALWARE_FEATURE_SET_VERSION,
+        env_features=(
+            "host_rarity",
+            "user_agent_rarity",
+            "mime_rarity",
+            "ja3_rarity",
+            "ja4_rarity",
+            "sni_rarity",
+            "download_source_rarity",
+            "resp_body_len",
+            "file_size",
+            "uri_length",
+        ),
+        volume_features=("resp_body_len", "file_size", "uri_length"),
+        heuristic=_malware_heuristic,
+        guard=_malware_guard,
+        build=_build_malware,
+        baseline=_malware_baseline,
+        empty_baseline=lambda: build_raw_download_profile([]),
+        learned="lgbm",
+        behavioral_features=(
+            "http_method_get",
+            "http_method_post",
+            "http_status",
+            "uri_entropy",
+            "file_ext_executable",
+            "file_ext_script",
+            "file_ext_archive",
+            "file_ext_other",
+            "hash_intel_match",
+            "domain_intel_match",
+            "content_type_mismatch",
+            "first_seen_file",
+        ),
+        default_fp_budget_per_day=0.5,
+    ),
+    "D5": DetectorSpec(
+        detector="D5",
+        name="beaconing (host pair, suspicion level)",
+        run_filename="conn.jsonl",
+        window_seconds=BEACON_WINDOW_SECONDS,
+        hop_seconds=BEACON_WINDOW_HOP_SECONDS,
+        min_events=BEACON_MIN_EVENTS,
+        feature_names=BEACON_FEATURE_NAMES,
+        feature_set_version=BEACON_FEATURE_SET_VERSION,
+        env_features=(
+            "conn_count",
+            "conn_rate",
+            "interval_mean",
+            "interval_std",
+            "interval_median",
+            "interval_mad",
+            "interval_min",
+            "interval_max",
+            "bytes_out_mean",
+            "bytes_in_mean",
+            "dst_rarity",
+            "host_pair_novelty_ratio",
+        ),
+        volume_features=(
+            "conn_count",
+            "conn_rate",
+            "interval_mean",
+            "bytes_out_mean",
+            "bytes_in_mean",
+        ),
+        heuristic=lambda f: raw_score(beacon_contributions(f)),
+        guard=beacon_guard,
+        build=_build_beacon,
+        baseline=_conn_baseline,
+        empty_baseline=lambda: build_raw_profile([]),
+        behavioral_features=(
+            "interval_cv",
+            "autocorr_lag1",
+            "fft_peak_ratio",
+            "fft_entropy",
+            "same_size_ratio",
+            "bytes_cv",
+            "duration_cv",
+            "periodicity_score",
+            "ts_skew",
+            "ts_madm",
+            "ts_conn",
+            "ds_skew",
+            "ds_madm",
+        ),
+        default_fp_budget_per_day=1.0,
+        notes="audit uses the 15 min suspicion level; Task 5 extends the confirmed level",
+    ),
+    "D6": DetectorSpec(
+        detector="D6",
+        name="lateral movement (SMB/DCE-RPC)",
+        run_filename="smb_mapping.jsonl",
+        window_seconds=600,
+        hop_seconds=60,
+        min_events=3,
+        feature_names=LATERAL_FEATURE_NAMES,
+        feature_set_version=LATERAL_FEATURE_SET_VERSION,
+        env_features=(
+            "smb_mapping_rarity",
+            "graph_out_degree",
+            "graph_betweenness",
+            "asset_criticality",
+        ),
+        volume_features=(
+            "smb_unique_dsts",
+            "smb_admin_share_count",
+            "smb_exe_write_count",
+            "dce_rpc_svcctl_count",
+            "dce_rpc_atsvc_count",
+            "graph_out_degree",
+        ),
+        heuristic=_lateral_heuristic,
+        guard=_lateral_guard,
+        build=_build_lateral,
+        baseline=_lateral_baseline,
+        empty_baseline=lambda: build_raw_lateral_profile([]),
+        learned="lgbm",
+        behavioral_features=(
+            "smb_admin_share_count",
+            "smb_exe_write_count",
+            "dce_rpc_svcctl_count",
+            "dce_rpc_atsvc_count",
+            "service_creation_count",
+            "smb_write_to_service_delta",
+            "new_host_pair_count",
+            "graph_new_edges",
+        ),
+        default_fp_budget_per_day=0.5,
+    ),
+    "D7": DetectorSpec(
+        detector="D7",
+        name="DNS tunnelling (host, parent domain)",
+        run_filename="dns.jsonl",
+        window_seconds=300,
+        hop_seconds=60,
+        min_events=10,
+        feature_names=DNS_FEATURE_NAMES,
+        feature_set_version=DNS_FEATURE_SET_VERSION,
+        env_features=(
+            "query_count",
+            "query_rate",
+            "unique_subdomains",
+            "unique_subdomain_ratio",
+            "answer_count_mean",
+            "ttl_mean",
+            "interval_cv",
+            "parent_rarity",
+            "subdomain_rarity_mean",
+        ),
+        volume_features=(
+            "query_count",
+            "query_rate",
+            "unique_subdomains",
+            "tunnel_score",
+        ),
+        heuristic=lambda f: raw_score(dns_contributions(f)),
+        guard=dns_guard,
+        build=_build_dns,
+        baseline=_dns_baseline,
+        empty_baseline=lambda: build_raw_dns_profile([]),
+        learned="lgbm",
+        behavioral_features=(
+            "query_len_mean",
+            "query_len_max",
+            "label_count_mean",
+            "label_count_max",
+            "first_label_len_mean",
+            "first_label_len_max",
+            "entropy_mean",
+            "entropy_max",
+            "unique_char_ratio_mean",
+            "digit_ratio_mean",
+            "vowel_ratio_mean",
+            "consonant_ratio_mean",
+            "dga_like_score_mean",
+            "txt_ratio",
+            "null_ratio",
+            "nxdomain_ratio",
+        ),
+        default_fp_budget_per_day=1.0,
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Baselines
+# ---------------------------------------------------------------------------
+
+
+def _merge_counts(target: dict, source: Mapping) -> None:
+    for key, value in source.items():
+        target[key] = target.get(key, 0) + int(value)
+
+
+def combine_baselines(
+    contributions: Sequence[object], empty: Callable[[], object]
+) -> object:
+    """Add the raw count contributions of several benign runs."""
+
+    if not contributions:
+        return empty()
+    base = copy.deepcopy(contributions[0])
+    for other in contributions[1:]:
+        for item in fields(base):
+            current = getattr(base, item.name)
+            incoming = getattr(other, item.name)
+            if item.name in {"feature_mean", "feature_std"}:
+                continue
+            if isinstance(current, dict):
+                _merge_counts(current, incoming)
+            elif isinstance(current, set):
+                current.update(incoming)
+            elif isinstance(current, int) and not isinstance(current, bool):
+                setattr(base, item.name, current + int(incoming))
+    if isinstance(base, BaselineProfile):
+        base.num_ports = len(base.port_counts)
+    return base
+
+
+# ---------------------------------------------------------------------------
+# Loading and roles
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RunEntry:
+    run: GroundTruthRun
+    run_dir: Path
+    source: str
+    dataset: str
+    family: str
+    tool: str
+    flags: tuple[str, ...]
+    hard_negative: bool
+    role: str
+
+
+@dataclass
+class RunFeatures:
+    entry: RunEntry
+    x: np.ndarray
+    labels: np.ndarray
+    guard: np.ndarray
+    total_windows: int
+    sampled: bool
+
+    @property
+    def run_id(self) -> str:
+        return self.entry.run.run_id
+
+    @property
+    def source(self) -> str:
+        return self.entry.source
+
+    @property
+    def family(self) -> str:
+        return self.entry.family
+
+    @property
+    def cv_group(self) -> str:
+        return self.entry.run.cv_group or self.run_id
+
+    @property
+    def dataset(self) -> str:
+        return self.entry.dataset
+
+    @property
+    def tool(self) -> str:
+        return self.entry.tool
+
+    @property
+    def kind(self) -> str:
+        return self.entry.run.kind
+
+
+def _collect_run_dirs(roots: Sequence[Path]) -> list[Path]:
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        root = Path(root)
+        if (root / "run.json").is_file():
+            candidates = [root]
+        else:
+            candidates = discover_run_dirs(root)
+        for path in candidates:
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                paths.append(path)
+    if not paths:
+        raise ValueError("audit: no run.json found under --runs")
+    run_ids: dict[str, Path] = {}
+    for path in paths:
+        run_id = GroundTruthRun.model_validate_json(
+            (path / "run.json").read_text(encoding="utf-8")
+        ).run_id
+        if run_id in run_ids:
+            raise ValueError(
+                f"duplicate run_id {run_id!r} under {run_ids[run_id]} and {path}"
+            )
+        run_ids[run_id] = path
+    return sorted(paths, key=lambda path: str(path))
+
+
+def _qc_flag_map(roots: Sequence[Path], run_dirs: Sequence[Path]) -> dict[str, tuple[str, ...]]:
+    flags: dict[str, tuple[str, ...]] = {}
+    for root in roots:
+        root = Path(root)
+        if (root / "run.json").is_file():
+            continue
+        report = None
+        qc_path = root / "qc.json"
+        if qc_path.is_file():
+            try:
+                report = json.loads(qc_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                report = None
+        if report is None:
+            continue
+        for item in report.get("runs", {}).values():
+            resolved = (root / str(item.get("run_dir", ""))).resolve()
+            value = tuple(str(flag) for flag in item.get("flags", []))
+            flags[str(resolved)] = value
+            run_id = str(item.get("run_id", ""))
+            if run_id:
+                flags.setdefault(f"id:{run_id}", value)
+    for run_dir in run_dirs:
+        key = str(run_dir.resolve())
+        if key in flags:
+            continue
+        run = GroundTruthRun.model_validate_json(
+            (run_dir / "run.json").read_text(encoding="utf-8")
+        )
+        by_id = flags.get(f"id:{run.run_id}")
+        if by_id is not None:
+            flags[key] = by_id
+            continue
+        flags[key] = tuple(qc_run(run_dir)["flags"])
+    return flags
+
+
+def _load_entries(roots: Sequence[Path]) -> list[RunEntry]:
+    run_dirs = _collect_run_dirs(roots)
+    flags = _qc_flag_map(roots, run_dirs)
+    entries: list[RunEntry] = []
+    for run_dir in run_dirs:
+        run = GroundTruthRun.model_validate_json(
+            (run_dir / "run.json").read_text(encoding="utf-8")
+        )
+        source = run.environment or run.source or run.variant
+        dataset = run.source or run.variant
+        family = run.variant
+        haystack = f"{run.run_id} {run.variant} {source}".lower()
+        hard_negative = any(
+            pattern in haystack for pattern in HARD_NEGATIVE_PATTERNS
+        )
+        entries.append(
+            RunEntry(
+                run=run,
+                run_dir=run_dir,
+                source=source,
+                dataset=dataset,
+                family=family,
+                tool=run.tool,
+                flags=flags.get(str(run_dir.resolve()), ()),
+                hard_negative=hard_negative,
+                role="",
+            )
+        )
+    return entries
+
+
+def _assign_roles(entries: Sequence[RunEntry]) -> dict[str, dict]:
+    by_source: dict[str, list[RunEntry]] = defaultdict(list)
+    for entry in entries:
+        by_source[entry.source].append(entry)
+    sources: dict[str, dict] = {}
+    for source, source_entries in sorted(by_source.items()):
+        benign = [entry for entry in source_entries if entry.run.kind == "benign"]
+        attack = [entry for entry in source_entries if entry.run.kind == "attack"]
+        qc_failed_benign = any(entry.flags for entry in benign)
+        qc_failed_attack = any(entry.flags for entry in attack)
+        hard_negative = [entry for entry in benign if entry.hard_negative]
+        eligible_benign = [
+            entry
+            for entry in benign
+            if not entry.flags and not entry.hard_negative
+        ]
+        exclusions: list[str] = []
+        if not benign:
+            exclusions.append("attack_only")
+        if qc_failed_benign:
+            exclusions.append("qc_failed_benign")
+        if benign and not eligible_benign:
+            exclusions.append("no_benign_run")
+        if benign and all(entry.hard_negative for entry in benign):
+            exclusions.append("hard_negative_only")
+        benign_role = bool(eligible_benign) and not qc_failed_benign
+        sources[source] = {
+            "datasets": sorted({entry.dataset for entry in source_entries}),
+            "runs": len(source_entries),
+            "benign_runs": len(benign),
+            "attack_runs": len(attack),
+            "hard_negative_runs": len(hard_negative),
+            "attack_only": not benign,
+            "qc_failed_benign": qc_failed_benign,
+            "qc_failed_attack": qc_failed_attack,
+            "benign_role": benign_role,
+            "exclusions": exclusions,
+        }
+        for entry in source_entries:
+            if entry.run.kind == "attack":
+                entry.role = "attack"
+            elif entry.hard_negative:
+                entry.role = "hard_negative"
+            elif benign_role and not entry.flags:
+                entry.role = "benign"
+            else:
+                entry.role = "excluded"
+    return sources
+
+
+# ---------------------------------------------------------------------------
+# Feature building
+# ---------------------------------------------------------------------------
+
+
+def _sample_indices(count: int, cap: int | None, seed: int, run_id: str) -> tuple[np.ndarray, bool]:
+    if cap is None or count <= cap:
+        return np.arange(count), False
+    rng = np.random.default_rng(seed ^ zlib.crc32(run_id.encode("utf-8")))
+    indices = np.sort(rng.choice(count, size=cap, replace=False))
+    return indices, True
+
+
+def _build_features(
+    spec: DetectorSpec,
+    entry: RunEntry,
+    baseline: object,
+    seed: int,
+    cap: int | None,
+) -> RunFeatures:
+    snapshots = spec.build(entry.run_dir, baseline)
+    total = len(snapshots)
+    indices, sampled = _sample_indices(total, cap, seed, entry.run.run_id)
+    if sampled:
+        snapshots = [snapshots[int(index)] for index in indices]
+    names = spec.feature_names
+    if snapshots:
+        x = np.asarray(
+            [[snapshot.features[name] for name in names] for snapshot in snapshots],
+            dtype=np.float32,
+        )
+    else:
+        x = np.empty((0, len(names)), dtype=np.float32)
+    if entry.run.kind == "attack" and entry.run.attacker_ip is None:
+        # Without an attacker entity every window of the run is a positive;
+        # the caller records the warning so the metric is read with care.
+        pass
+    labels = np.asarray(
+        [
+            1
+            if entry.run.kind == "attack"
+            and (
+                entry.run.attacker_ip is None
+                or snapshot.entity.src_ip == entry.run.attacker_ip
+            )
+            else 0
+            for snapshot in snapshots
+        ],
+        dtype=np.int8,
+    )
+    guard = np.asarray(
+        [bool(spec.guard(snapshot.features)) for snapshot in snapshots],
+        dtype=bool,
+    )
+    return RunFeatures(
+        entry=entry,
+        x=x,
+        labels=labels,
+        guard=guard,
+        total_windows=total,
+        sampled=sampled,
+    )
+
+
+def _explicit_baseline(
+    contributions: Sequence[object], empty: Callable[[], object]
+) -> object:
+    return combine_baselines(contributions, empty)
+
+
+# ---------------------------------------------------------------------------
+# Scorers and metrics
+# ---------------------------------------------------------------------------
+
+
+def _heuristic_raw(
+    spec: DetectorSpec, x: np.ndarray, drop_volume: bool = False
+) -> np.ndarray:
+    if spec.heuristic is None:
+        raise ValueError(f"{spec.detector}: no heuristic scorer")
+    names = spec.feature_names
+    if x.size == 0:
+        return np.empty(0, dtype=float)
+    volume = set(spec.volume_features) if drop_volume else set()
+    raw = np.empty(x.shape[0], dtype=float)
+    for index, row in enumerate(x):
+        features = {
+            name: 0.0 if name in volume else float(row[position])
+            for position, name in enumerate(names)
+        }
+        raw[index] = spec.heuristic(features)
+    return raw
+
+
+def _fit_learned(
+    spec: DetectorSpec,
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    seed: int,
+) -> Callable[[np.ndarray], np.ndarray] | None:
+    if spec.learned is None or x_train.size == 0:
+        return None
+    if spec.learned == "iforest":
+        pipeline = Pipeline(
+            steps=[
+                ("scaler", RobustScaler()),
+                (
+                    "iforest",
+                    IsolationForest(
+                        n_estimators=200,
+                        max_samples="auto",
+                        random_state=seed,
+                        n_jobs=-1,
+                    ),
+                ),
+            ]
+        )
+        pipeline.fit(x_train)
+        return lambda matrix: -pipeline.decision_function(matrix)
+    if len(np.unique(y_train)) < 2:
+        return None
+    model, _ = fit_lgbm(x_train, y_train, seed)
+    return lambda matrix: lgbm_raw_scores(model, matrix)
+
+
+def _p_values(calibrator: BenignCalibrator, raw: np.ndarray) -> np.ndarray:
+    if raw.size == 0:
+        return np.empty(0, dtype=float)
+    count = calibrator.benign.size
+    k = count - np.searchsorted(calibrator.benign, raw, side="left")
+    return (k + 1.0) / (count + 1.0)
+
+
+def _stack(runs: Sequence[RunFeatures]) -> np.ndarray:
+    if not runs:
+        return np.empty((0, 0), dtype=np.float32)
+    return np.vstack([run.x for run in runs])
+
+
+def _concat(arrays: Sequence[np.ndarray], width: int) -> np.ndarray:
+    if not arrays:
+        return np.empty((0, width), dtype=np.float32)
+    return np.concatenate(arrays, axis=0)
+
+
+def _evaluate_arm(
+    spec: DetectorSpec,
+    scorer: Callable[[np.ndarray], np.ndarray],
+    calibration_runs: Sequence[RunFeatures],
+    test_benign: Sequence[RunFeatures],
+    positive_runs: Sequence[RunFeatures],
+    budget: float,
+    name: str,
+) -> dict:
+    x_calibration = _stack(calibration_runs)
+    raw_calibration = scorer(x_calibration) if x_calibration.size else np.empty(0)
+    benign_x = _stack(test_benign)
+    benign_raw = scorer(benign_x) if benign_x.size else np.empty(0)
+    benign_guard = (
+        np.concatenate([run.guard for run in test_benign])
+        if test_benign
+        else np.empty(0, dtype=bool)
+    )
+
+    positive_x: list[np.ndarray] = []
+    positive_guard: list[np.ndarray] = []
+    positive_run_ids: list[str] = []
+    attack_runs_total = 0
+    for run in positive_runs:
+        attack_runs_total += 1
+        mask = run.labels == 1
+        if mask.any():
+            positive_x.append(run.x[mask])
+            positive_guard.append(run.guard[mask])
+            positive_run_ids.extend([run.run_id] * int(mask.sum()))
+    positives = _concat(positive_x, x_calibration.shape[1] if x_calibration.ndim == 2 else 0)
+    pos_raw = scorer(positives) if positives.size else np.empty(0)
+    pos_guard = (
+        np.concatenate(positive_guard) if positive_guard else np.empty(0, dtype=bool)
+    )
+
+    result: dict[str, Any] = {
+        "name": name,
+        "calibration_windows": int(raw_calibration.size),
+        "benign_windows": int(benign_raw.size),
+        "positive_windows": int(pos_raw.size),
+        "attack_runs": attack_runs_total,
+        "status": "ok",
+        "pr_auc": None,
+        "recall": None,
+        "fpr": None,
+        "fp_per_day": None,
+        "run_recall": None,
+        "detected_runs": 0,
+        "alpha": None,
+        "threshold": None,
+    }
+    if pos_raw.size and benign_raw.size:
+        labels = np.concatenate(
+            [np.ones(pos_raw.size, dtype=int), np.zeros(benign_raw.size, dtype=int)]
+        )
+        result["pr_auc"] = float(
+            average_precision_score(labels, np.concatenate([pos_raw, benign_raw]))
+        )
+    try:
+        calibrator = BenignCalibrator.fit(
+            raw_calibration,
+            observed_days([run.entry.run for run in calibration_runs]),
+            name,
+        )
+        threshold = calibrator.threshold(budget)
+    except (ValueError, InsufficientBenignWindows) as exc:
+        result["status"] = "insufficient_calibration"
+        result["reason"] = str(exc)
+        result["pr_auc"] = result["pr_auc"]
+        return result
+
+    alpha = 1.0 - threshold
+    result["alpha"] = float(alpha)
+    result["threshold"] = float(threshold)
+    benign_alerts = int(
+        np.sum((_p_values(calibrator, benign_raw) <= alpha) & benign_guard)
+    ) if benign_raw.size else 0
+    benign_count = int(benign_raw.size)
+    result["fpr"] = benign_alerts / benign_count if benign_count else None
+    days = observed_days([run.entry.run for run in test_benign])
+    result["fp_per_day"] = float(benign_alerts / days) if days > 0 else None
+
+    if pos_raw.size:
+        pos_alerts = (
+            _p_values(calibrator, pos_raw) <= alpha
+        ) & pos_guard
+        result["recall"] = float(np.mean(pos_alerts)) if pos_alerts.size else 0.0
+        detected: set[str] = set()
+        for run_id, alert in zip(positive_run_ids, pos_alerts):
+            if alert:
+                detected.add(run_id)
+        result["detected_runs"] = len(detected)
+        result["run_recall"] = (
+            len(detected) / attack_runs_total if attack_runs_total else None
+        )
+    else:
+        result["recall"] = 0.0 if attack_runs_total else None
+        result["run_recall"] = 0.0 if attack_runs_total else None
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Folds
+# ---------------------------------------------------------------------------
+
+
+def _make_folds(
+    runs: Sequence[RunFeatures],
+    n_splits: int,
+    seed: int,
+    stratify: bool,
+    group_key: str = "cv_group",
+) -> tuple[list[list[RunFeatures]], str]:
+    if len(runs) < 2:
+        return [], "need >= 2 benign runs for folds"
+    if group_key == "run":
+        groups = np.asarray([run.run_id for run in runs])
+    else:
+        groups = np.asarray([run.cv_group for run in runs])
+    group_count = len(set(groups.tolist()))
+    if group_count < 2:
+        return [], f"need >= 2 CV groups, got {group_count}"
+    n = max(2, min(n_splits, len(runs), group_count))
+    features = np.zeros((len(runs), 1))
+    labels = np.asarray([run.source for run in runs])
+    if stratify and len(set(labels)) >= 2 and min(Counter(labels).values()) >= n:
+        splitter = StratifiedGroupKFold(
+            n_splits=n, shuffle=True, random_state=seed
+        )
+        try:
+            splits = list(splitter.split(features, labels, groups))
+        except ValueError:
+            splits = None
+    else:
+        splits = None
+    method = "stratified_group_kfold"
+    if splits is None:
+        n = min(n, len(runs), group_count)
+        splitter = GroupKFold(n_splits=n)
+        splits = list(splitter.split(features, labels, groups))
+        method = "group_kfold"
+    folds: list[list[RunFeatures]] = []
+    for _, test_index in splits:
+        folds.append([runs[int(index)] for index in test_index])
+    return folds, method
+
+
+def _fold_index(folds: Sequence[Sequence[RunFeatures]], run: RunFeatures) -> int | None:
+    for index, fold in enumerate(folds):
+        if any(candidate.run_id == run.run_id for candidate in fold):
+            return index
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Environment probe
+# ---------------------------------------------------------------------------
+
+
+def _probe_sets(spec: DetectorSpec) -> dict[str, tuple[tuple[str, ...], bool]]:
+    names = list(spec.feature_names)
+    behavioral = list(
+        spec.behavioral_features
+        or [name for name in names if name not in set(spec.env_features)]
+    )
+    no_volume = [name for name in names if name not in set(spec.volume_features)]
+    return {
+        "raw": (tuple(names), False),
+        "env_normalized": (tuple(names), True),
+        "behavioral": (tuple(behavioral), False),
+        "behavioral_env": (tuple(behavioral), True),
+        "no_volume": (tuple(no_volume), True),
+    }
+
+
+def _fit_normalizer(
+    runs: Sequence[RunFeatures], names: Sequence[str], seed: int
+) -> SourceNormalizer:
+    tables: dict[str, dict[str, np.ndarray]] = {}
+    by_source: dict[str, list[np.ndarray]] = defaultdict(list)
+    for run in runs:
+        by_source[run.source].append(run.x)
+    for source, matrices in by_source.items():
+        matrix = np.vstack(matrices)
+        tables[source] = {
+            name: np.sort(matrix[:, position].astype(float))
+            for position, name in enumerate(names)
+        }
+    return SourceNormalizer(
+        feature_names=tuple(names), tables=tables, seed=seed
+    )
+
+
+def _column_indices(spec: DetectorSpec, names: Sequence[str]) -> list[int]:
+    order = {name: index for index, name in enumerate(spec.feature_names)}
+    return [order[name] for name in names]
+
+
+def _normalize_runs(
+    normalizer: SourceNormalizer,
+    runs: Sequence[RunFeatures],
+    names: Sequence[str],
+    spec: DetectorSpec,
+    seed: int,
+    warnings: list[str],
+    label: str,
+) -> np.ndarray:
+    indices = _column_indices(spec, names)
+    arrays: list[np.ndarray] = []
+    missing: set[str] = set()
+    for run in runs:
+        matrix = run.x[:, indices]
+        try:
+            arrays.append(normalizer.transform_matrix(run.source, matrix))
+        except KeyError:
+            missing.add(run.source)
+            arrays.append(matrix.astype(float))
+    if missing:
+        warnings.append(
+            f"probe set {label}: environment(s) {', '.join(sorted(missing))} "
+            "had no benign train-fold table; their windows kept raw values"
+        )
+    if not arrays:
+        return np.empty((0, len(names)), dtype=float)
+    return np.vstack(arrays)
+
+
+def _mean_abs_shap(model, matrix: np.ndarray, names: Sequence[str]) -> list[dict]:
+    contributions = np.asarray(model.predict(matrix, pred_contrib=True), dtype=float)
+    classes = len(getattr(model, "classes_", []))
+    if contributions.ndim == 2:
+        width = len(names) + 1
+        if classes > 2 and contributions.shape[1] == width * classes:
+            # LightGBM flattens multiclass contributions as
+            # (n_samples, (n_features + 1) * n_classes).
+            contributions = contributions.reshape(
+                contributions.shape[0], width, classes
+            )[:, :-1, :]
+            mean = np.abs(contributions).mean(axis=(0, 2))
+        else:
+            if contributions.shape[1] == width:
+                contributions = contributions[:, :-1]
+            mean = np.abs(contributions).mean(axis=0)
+    elif contributions.ndim == 3:
+        width = len(names) + 1
+        if contributions.shape[1] == width:
+            contributions = contributions[:, :-1, :]
+        elif contributions.shape[2] == width:
+            contributions = contributions[:, :, :-1]
+        mean = np.abs(contributions).mean(axis=(0, 2))
+    else:
+        return []
+    ordered = np.argsort(mean)[::-1][:5]
+    return [
+        {
+            "feature": str(names[int(index)]),
+            "mean_abs_shap": float(mean[int(index)]),
+        }
+        for index in ordered
+    ]
+
+
+def _environment_probe(
+    spec: DetectorSpec,
+    benign_runs: Sequence[RunFeatures],
+    folds_requested: int,
+    seed: int,
+    warnings: list[str],
+) -> dict:
+    counts = Counter(run.source for run in benign_runs)
+    eligible = sorted(source for source, count in counts.items() if count >= 2)
+    if len(eligible) < 2:
+        return {
+            "available": False,
+            "reason": (
+                "need >= 2 benign environments with >= 2 runs each; got "
+                + ", ".join(f"{source}:{count}" for source, count in sorted(counts.items()))
+            ),
+            "gate_auc_max": PROBE_AUC_GATE,
+        }
+    runs = [run for run in benign_runs if run.source in eligible]
+    folds, method = _make_folds(
+        runs, folds_requested, seed, stratify=True, group_key="run"
+    )
+    if len(folds) < 2:
+        return {
+            "available": False,
+            "reason": "grouped folds could not be built",
+            "gate_auc_max": PROBE_AUC_GATE,
+        }
+
+    sets = _probe_sets(spec)
+    environments = sorted({run.source for run in runs})
+    environment_index = {
+        name: index for index, name in enumerate(environments)
+    }
+    results: dict[str, dict] = {}
+    for set_name, (names, normalize) in sets.items():
+        indices = _column_indices(spec, names)
+        y_all: list[int] = []
+        proba_all: list[np.ndarray] = []
+        fold_aucs: list[float] = []
+        shap_rows: list[list[dict]] = []
+        fold_errors: list[str] = []
+        for fold_number, test_fold in enumerate(folds):
+            test_runs = list(test_fold)
+            train_runs = [
+                run
+                for fold in folds
+                if fold is not test_fold
+                for run in fold
+            ]
+            if normalize:
+                normalizer = _fit_normalizer(train_runs, names, seed)
+                x_train = _normalize_runs(
+                    normalizer, train_runs, names, spec, seed, warnings, set_name
+                )
+                x_test = _normalize_runs(
+                    normalizer, test_runs, names, spec, seed, warnings, set_name
+                )
+            else:
+                x_train = np.vstack([run.x[:, indices] for run in train_runs])
+                x_test = np.vstack([run.x[:, indices] for run in test_runs])
+            y_train = np.asarray(
+                [run.source for run in train_runs for _ in range(run.x.shape[0])]
+            )
+            y_test = np.asarray(
+                [run.source for run in test_runs for _ in range(run.x.shape[0])]
+            )
+            if (
+                set(y_train) != set(environments)
+                or len(set(y_test) | set(y_train)) < 2
+                or x_train.size == 0
+                or x_test.size == 0
+            ):
+                fold_errors.append(
+                    f"fold {fold_number}: train fold is missing an environment"
+                )
+                continue
+            model, _ = fit_lgbm(x_train, y_train, seed)
+            proba = model.predict_proba(x_test)
+            aligned = np.zeros((x_test.shape[0], len(environments)))
+            for column, name in enumerate(model.classes_):
+                if str(name) in environment_index:
+                    aligned[:, environment_index[str(name)]] = proba[:, column]
+            encoded = np.asarray(
+                [environment_index[str(name)] for name in y_test], dtype=int
+            )
+            try:
+                if len(set(encoded.tolist())) < 2:
+                    fold_auc = float("nan")
+                elif aligned.shape[1] == 2:
+                    fold_auc = float(roc_auc_score(encoded, aligned[:, 1]))
+                else:
+                    fold_auc = float(
+                        roc_auc_score(
+                            encoded, aligned, multi_class="ovr", average="macro"
+                        )
+                    )
+            except ValueError:
+                fold_auc = float("nan")
+            fold_aucs.append(fold_auc)
+            proba_all.append(aligned)
+            y_all.extend(int(value) for value in encoded)
+            shap_items = _mean_abs_shap(model, x_test, names)
+            if shap_items:
+                shap_rows.append(shap_items)
+        finite = [value for value in fold_aucs if math.isfinite(value)]
+        if not finite or not proba_all:
+            results[set_name] = {
+                "features": len(names),
+                "roc_auc": None,
+                "pass": None,
+                "reason": "; ".join(fold_errors) or "no folds",
+            }
+            continue
+        stacked = np.vstack(proba_all)
+        try:
+            if len(set(y_all)) < 2:
+                pooled = float(np.mean(finite))
+            elif stacked.shape[1] == 2:
+                pooled = float(roc_auc_score(np.asarray(y_all), stacked[:, 1]))
+            else:
+                pooled = float(
+                    roc_auc_score(
+                        np.asarray(y_all),
+                        stacked,
+                        multi_class="ovr",
+                        average="macro",
+                    )
+                )
+        except ValueError:
+            pooled = float(np.mean(finite))
+        top_shap: list[dict] = []
+        if shap_rows:
+            accumulated: dict[str, list[float]] = defaultdict(list)
+            for row in shap_rows:
+                for item in row:
+                    accumulated[item["feature"]].append(item["mean_abs_shap"])
+            ranked = sorted(
+                (
+                    (feature, float(np.mean(values)))
+                    for feature, values in accumulated.items()
+                ),
+                key=lambda item: item[1],
+                reverse=True,
+            )[:5]
+            top_shap = [
+                {"feature": feature, "mean_abs_shap": value}
+                for feature, value in ranked
+            ]
+        results[set_name] = {
+            "features": len(names),
+            "n_windows": len(y_all),
+            "n_environments": len(set(y_all)),
+            "roc_auc": pooled,
+            "fold_mean": float(np.mean(finite)),
+            "fold_sd": float(np.std(finite)),
+            "fold_aucs": [float(value) for value in fold_aucs],
+            "pass": bool(pooled <= PROBE_AUC_GATE),
+            "top_shap": top_shap,
+            "fold_errors": fold_errors,
+        }
+    raw_pass = results.get("raw", {}).get("pass")
+    return {
+        "available": True,
+        "gate_auc_max": PROBE_AUC_GATE,
+        "folds": len(folds),
+        "fold_method": method,
+        "environments": eligible,
+        "sets": results,
+        "verdict": "pass" if raw_pass else "fail" if raw_pass is not None else "unknown",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Held-out arms
+# ---------------------------------------------------------------------------
+
+
+def _hash_choice(value: str, modulo: int) -> int:
+    return zlib.crc32(value.encode("utf-8")) % modulo
+
+
+def _held_out_arm(
+    spec: DetectorSpec,
+    held_value: str,
+    attribute: str,
+    attack_runs: Sequence[RunFeatures],
+    benign_folds: Sequence[Sequence[RunFeatures]],
+    budget: float,
+    seed: int,
+    learned_enabled: bool,
+    warnings: list[str],
+) -> dict | None:
+    if len(benign_folds) < 2:
+        return None
+    test_attack = [
+        run for run in attack_runs if getattr(run, attribute) == held_value
+    ]
+    train_attack = [
+        run for run in attack_runs if getattr(run, attribute) != held_value
+    ]
+    if not test_attack:
+        return None
+    threshold_fold = _hash_choice(held_value, len(benign_folds))
+    test_fold = (threshold_fold + 1) % len(benign_folds)
+    train_folds = [
+        index
+        for index in range(len(benign_folds))
+        if index not in (threshold_fold, test_fold)
+    ]
+    calibration = list(benign_folds[threshold_fold])
+    test_benign = list(benign_folds[test_fold])
+    result: dict[str, Any] = {
+        "held_out": held_value,
+        "runs": len(test_attack),
+        "threshold_fold": threshold_fold,
+        "test_fold": test_fold,
+        "train_folds": train_folds,
+    }
+    if spec.heuristic is not None:
+        result["heuristic"] = _evaluate_arm(
+            spec,
+            lambda x: _heuristic_raw(spec, x),
+            calibration,
+            test_benign,
+            test_attack,
+            budget,
+            f"{spec.detector}-heuristic-{held_value}",
+        )
+        if spec.volume_features:
+            result["heuristic_no_volume"] = _evaluate_arm(
+                spec,
+                lambda x: _heuristic_raw(spec, x, drop_volume=True),
+                calibration,
+                test_benign,
+                test_attack,
+                budget,
+                f"{spec.detector}-heuristic-novol-{held_value}",
+            )
+    if spec.learned is not None and learned_enabled:
+        train_benign = [
+            run for index in train_folds for run in benign_folds[index]
+        ]
+        if len(train_folds) == 0:
+            warnings.append(
+                f"{attribute}={held_value}: no benign train fold; learned arm skipped"
+            )
+        else:
+            x_train = _stack(train_benign + list(train_attack))
+            y_train = np.concatenate(
+                [
+                    np.zeros(
+                        sum(run.x.shape[0] for run in train_benign), dtype=int
+                    ),
+                    *[run.labels for run in train_attack],
+                ]
+            )
+            if spec.learned == "iforest":
+                scorer = _fit_learned(spec, _stack(train_benign), None, seed)
+            else:
+                scorer = _fit_learned(spec, x_train, y_train, seed)
+            if scorer is None:
+                result["learned"] = {
+                    "status": "unavailable",
+                    "reason": "training data has fewer than two classes",
+                }
+            else:
+                result["learned"] = _evaluate_arm(
+                    spec,
+                    scorer,
+                    calibration,
+                    test_benign,
+                    test_attack,
+                    budget,
+                    f"{spec.detector}-learned-{held_value}",
+                )
+                if spec.volume_features:
+                    keep = [
+                        index
+                        for index, name in enumerate(spec.feature_names)
+                        if name not in set(spec.volume_features)
+                    ]
+                    if spec.learned == "iforest":
+                        base_scorer = _fit_learned(
+                            spec, _stack(train_benign)[:, keep], None, seed
+                        )
+                    else:
+                        base_scorer = _fit_learned(
+                            spec, x_train[:, keep], y_train, seed
+                        )
+                    if base_scorer is not None:
+                        no_vol_scorer = (
+                            lambda matrix, base=base_scorer, columns=keep: base(
+                                matrix[:, columns]
+                            )
+                        )
+                        result["learned_no_volume"] = _evaluate_arm(
+                            spec,
+                            no_vol_scorer,
+                            calibration,
+                            test_benign,
+                            test_attack,
+                            budget,
+                            f"{spec.detector}-learned-novol-{held_value}",
+                        )
+    return result
+
+
+def _mean_present(values: Sequence[Any]) -> float | None:
+    present = [float(value) for value in values if value is not None]
+    return float(np.mean(present)) if present else None
+
+
+def _aggregate_arms(arms: Sequence[dict], key: str) -> dict | None:
+    values = [
+        arm[key]
+        for arm in arms
+        if isinstance(arm.get(key), dict)
+        and arm[key].get("status") == "ok"
+        and arm[key].get("recall") is not None
+    ]
+    if not values:
+        return None
+    return {
+        "arms": len(values),
+        "mean_recall": float(np.mean([value["recall"] for value in values])),
+        "mean_pr_auc": _mean_present([value.get("pr_auc") for value in values]),
+        "mean_fpr": _mean_present([value.get("fpr") for value in values]),
+        "mean_run_recall": _mean_present(
+            [value.get("run_recall") for value in values]
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Leave-one-source-out
+# ---------------------------------------------------------------------------
+
+
+def _split_halves(runs: Sequence[RunFeatures]) -> tuple[list[RunFeatures], list[RunFeatures]]:
+    ordered = sorted(runs, key=lambda run: run.run_id)
+    return ordered[::2], ordered[1::2]
+
+
+def _loso(
+    spec: DetectorSpec,
+    sources: Mapping[str, dict],
+    benign_runs: Sequence[RunFeatures],
+    attack_runs: Sequence[RunFeatures],
+    contributions: Mapping[str, object],
+    seed: int,
+    cap: int | None,
+    budget: float,
+    warnings: list[str],
+) -> dict:
+    by_source_benign: dict[str, list[RunFeatures]] = defaultdict(list)
+    by_source_attack: dict[str, list[RunFeatures]] = defaultdict(list)
+    for run in benign_runs:
+        by_source_benign[run.source].append(run)
+    for run in attack_runs:
+        by_source_attack[run.source].append(run)
+
+    directions: list[dict] = []
+    eligible_sources = [
+        source
+        for source in sorted(by_source_benign)
+        if sources.get(source, {}).get("benign_role")
+        and len(by_source_benign[source]) >= 2
+    ]
+    if len(eligible_sources) < 2:
+        return {
+            "available": False,
+            "reason": (
+                "need >= 2 benign sources with >= 2 runs each to leave one out"
+            ),
+            "directions": [],
+            "excluded_sources": sorted(
+                source
+                for source, info in sources.items()
+                if info.get("attack_only") or not info.get("benign_role")
+            ),
+        }
+    for source in eligible_sources:
+        target_benign = by_source_benign[source]
+        other_benign = [
+            run for run in benign_runs if run.source != source
+        ]
+        other_attack = [
+            run for run in attack_runs if run.source != source
+        ]
+        halves = _split_halves(target_benign)
+        rotations: list[dict] = []
+        for calibration_half, test_half in ((0, 1), (1, 0)):
+            calibration_base = list(halves[calibration_half])
+            test_base = list(halves[test_half])
+            if not calibration_base or not test_base:
+                continue
+            baseline = combine_baselines(
+                [
+                    contributions[run.run_id]
+                    for run in calibration_base
+                    if run.run_id in contributions
+                ],
+                spec.empty_baseline,
+            )
+            rebuilt: dict[str, RunFeatures] = {}
+            for run in list(target_benign) + list(by_source_attack.get(source, [])):
+                rebuilt[run.run_id] = _build_features(
+                    spec,
+                    run.entry,
+                    baseline,
+                    seed,
+                    cap,
+                )
+            calibration = [rebuilt[run.run_id] for run in calibration_base]
+            test_benign = [rebuilt[run.run_id] for run in test_base]
+            target_attack = [
+                rebuilt[run.run_id]
+                for run in by_source_attack.get(source, [])
+            ]
+            rotation: dict[str, Any] = {
+                "calibration_half": calibration_half,
+                "test_half": test_half,
+                "calibration_windows": sum(
+                    run.x.shape[0] for run in calibration
+                ),
+                "test_windows": sum(run.x.shape[0] for run in test_benign),
+                "attack_runs": len(target_attack),
+            }
+            if spec.heuristic is not None:
+                rotation["heuristic"] = _evaluate_arm(
+                    spec,
+                    lambda x: _heuristic_raw(spec, x),
+                    calibration,
+                    test_benign,
+                    target_attack,
+                    budget,
+                    f"{spec.detector}-loso-heuristic-{source}",
+                )
+            if spec.learned is not None:
+                x_train = _stack(list(other_benign) + list(other_attack))
+                y_train = np.concatenate(
+                    [
+                        np.zeros(
+                            sum(run.x.shape[0] for run in other_benign),
+                            dtype=int,
+                        ),
+                        *[run.labels for run in other_attack],
+                    ]
+                ) if (other_benign or other_attack) else np.empty(0, dtype=int)
+                scorer = (
+                    _fit_learned(spec, _stack(list(other_benign)), None, seed)
+                    if spec.learned == "iforest"
+                    else _fit_learned(spec, x_train, y_train, seed)
+                )
+                if scorer is None:
+                    rotation["learned"] = {
+                        "status": "unavailable",
+                        "reason": "no training runs outside the target source",
+                    }
+                else:
+                    rotation["learned"] = _evaluate_arm(
+                        spec,
+                        scorer,
+                        calibration,
+                        test_benign,
+                        target_attack,
+                        budget,
+                        f"{spec.detector}-loso-learned-{source}",
+                    )
+            rotations.append(rotation)
+        directions.append(
+            {
+                "source": source,
+                "benign_runs": len(target_benign),
+                "attack_runs": len(by_source_attack.get(source, [])),
+                "rotations": rotations,
+                "mean": {
+                    "heuristic": _aggregate_arms(rotations, "heuristic"),
+                    "learned": _aggregate_arms(rotations, "learned"),
+                },
+            }
+        )
+    return {
+        "available": bool(directions),
+        "directions": directions,
+        "excluded_sources": sorted(
+            source
+            for source, info in sources.items()
+            if info.get("attack_only") or not info.get("benign_role")
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Audit driver
+# ---------------------------------------------------------------------------
+
+
+def _decision(
+    spec: DetectorSpec,
+    probe: Mapping,
+    lofo: Mapping,
+    loso: Mapping,
+) -> dict:
+    raw_pass = None
+    if probe.get("available"):
+        raw_pass = probe.get("sets", {}).get("raw", {}).get("pass")
+    lofo_heuristic = _aggregate_arms(
+        list((lofo.get("families") or {}).values()), "heuristic"
+    )
+    lofo_learned = _aggregate_arms(
+        list((lofo.get("families") or {}).values()), "learned"
+    )
+    loso_heuristic = _aggregate_arms(
+        [rotation for direction in loso.get("directions", []) for rotation in direction["rotations"]],
+        "heuristic",
+    )
+    loso_learned = _aggregate_arms(
+        [rotation for direction in loso.get("directions", []) for rotation in direction["rotations"]],
+        "learned",
+    )
+
+    def _beats(learned: Mapping | None, heuristic: Mapping | None) -> bool | None:
+        if not learned or not heuristic:
+            return None
+        if (
+            learned.get("mean_pr_auc") is None
+            or heuristic.get("mean_pr_auc") is None
+        ):
+            return None
+        return bool(
+            learned["mean_pr_auc"] >= heuristic["mean_pr_auc"]
+            and learned["mean_recall"] >= heuristic["mean_recall"] - 1e-9
+            and learned["mean_fpr"] <= max(heuristic["mean_fpr"], 0.01)
+        )
+
+    lofo_wins = _beats(lofo_learned, lofo_heuristic)
+    loso_wins = _beats(loso_learned, loso_heuristic)
+    if spec.learned is None:
+        recommendation = "heuristic" if spec.heuristic is not None else "insufficient-evidence"
+        reason = "detector has no learned scorer in the audit registry"
+    elif spec.heuristic is None:
+        recommendation = "insufficient-evidence"
+        reason = "detector has no heuristic baseline to compare against"
+    elif raw_pass is True and lofo_wins and loso_wins:
+        recommendation = "learned"
+        reason = "probe, leave-one-family-out and leave-one-source-out all pass"
+    else:
+        recommendation = "heuristic"
+        failures = []
+        if raw_pass is not True:
+            failures.append("environment probe not passed on raw features")
+        if lofo_wins is not True:
+            failures.append("learned does not beat heuristic across families")
+        if loso_wins is not True:
+            failures.append("learned does not beat heuristic across sources")
+        reason = "; ".join(failures) or "held-out comparisons unavailable"
+    return {
+        "recommendation": recommendation,
+        "reason": reason,
+        "environment_probe_pass": raw_pass,
+        "lofo_learned_beats_heuristic": lofo_wins,
+        "loso_learned_beats_heuristic": loso_wins,
+        "lofo_heuristic": lofo_heuristic,
+        "lofo_learned": lofo_learned,
+        "loso_heuristic": loso_heuristic,
+        "loso_learned": loso_learned,
+    }
+
+
+def run_audit(
+    detector: str,
+    runs: Sequence[Path],
+    out_dir: Path,
+    *,
+    folds: int = DEFAULT_FOLDS,
+    seed: int = 42,
+    fp_budget_per_day: float | None = None,
+    max_windows_per_run: int | None = DEFAULT_MAX_WINDOWS_PER_RUN,
+) -> dict:
+    """Run every §6.4 audit experiment for ``detector`` and write the report."""
+
+    started = time.perf_counter()
+    spec = DETECTORS.get(detector)
+    if spec is None:
+        raise ValueError(
+            f"unknown detector {detector!r}; choose one of "
+            f"{', '.join(sorted(DETECTORS))}"
+        )
+    if folds < 2:
+        raise ValueError(f"folds must be >= 2, got {folds}")
+    if max_windows_per_run is not None and max_windows_per_run < 1:
+        raise ValueError(
+            f"max_windows_per_run must be >= 1 or None, got {max_windows_per_run}"
+        )
+    budget = float(
+        fp_budget_per_day
+        if fp_budget_per_day is not None
+        else spec.default_fp_budget_per_day
+    )
+    if not np.isfinite(budget) or budget <= 0.0:
+        raise ValueError(f"fp_budget_per_day must be > 0, got {budget}")
+
+    warnings: list[str] = []
+    entries = _load_entries(runs)
+    sources = _assign_roles(entries)
+
+    contributions: dict[str, object] = {}
+    contributions_by_source: dict[str, list[tuple[str, object]]] = defaultdict(list)
+    for entry in entries:
+        if entry.role != "benign":
+            continue
+        contribution = spec.baseline(entry.run_dir)
+        contributions[entry.run.run_id] = contribution
+        contributions_by_source[entry.source].append(
+            (entry.run.run_id, contribution)
+        )
+
+    run_features: dict[str, RunFeatures] = {}
+    for entry in entries:
+        if entry.role not in {"benign", "hard_negative", "attack"}:
+            continue
+        others = [
+            contribution
+            for run_id, contribution in contributions_by_source[entry.source]
+            if run_id != entry.run.run_id
+        ]
+        baseline = combine_baselines(others, spec.empty_baseline)
+        run_features[entry.run.run_id] = _build_features(
+            spec, entry, baseline, seed, max_windows_per_run
+        )
+
+    benign_runs = [
+        run for run in run_features.values() if run.entry.role == "benign"
+    ]
+    hard_negative_runs = [
+        run for run in run_features.values() if run.entry.role == "hard_negative"
+    ]
+    attack_runs = [
+        run for run in run_features.values() if run.entry.role == "attack"
+    ]
+    for run in attack_runs:
+        if run.x.shape[0] == 0:
+            warnings.append(
+                f"{run.run_id}: attack run produced no window at the "
+                f"{spec.detector} defaults (min_events {spec.min_events})"
+            )
+        elif not run.labels.any():
+            warnings.append(
+                f"{run.run_id}: no window entity matches attacker_ip "
+                f"{run.entry.run.attacker_ip!r}; window-level recall is 0"
+            )
+
+    for source, info in sources.items():
+        source_benign = [
+            run for run in benign_runs if run.source == source
+        ]
+        source_attack = [
+            run for run in attack_runs if run.source == source
+        ]
+        info["benign_windows"] = int(
+            sum(run.x.shape[0] for run in source_benign)
+        )
+        info["attack_windows"] = int(
+            sum(run.x.shape[0] for run in source_attack)
+        )
+        if info["benign_role"] and not source_benign:
+            warnings.append(
+                f"{source}: benign role eligible but no benign window passed "
+                "the detector defaults; source removed from benign roles"
+            )
+            info["benign_role"] = False
+            info["exclusions"].append("no_benign_windows")
+            for run in source_benign:
+                run.entry.role = "excluded"
+    benign_runs = [
+        run for run in benign_runs if run.entry.role == "benign"
+    ]
+
+    benign_folds, fold_method = _make_folds(benign_runs, folds, seed, stratify=True)
+    probe = _environment_probe(spec, benign_runs, folds, seed, warnings)
+
+    families = sorted({run.family for run in attack_runs})
+    lofo: dict[str, Any] = {
+        "available": bool(benign_folds) and bool(families),
+        "fold_method": fold_method,
+        "families": {},
+    }
+    if benign_folds and families:
+        for family in families:
+            arm = _held_out_arm(
+                spec,
+                family,
+                "family",
+                attack_runs,
+                benign_folds,
+                budget,
+                seed,
+                learned_enabled=len(benign_folds) >= 3,
+                warnings=warnings,
+            )
+            if arm is not None:
+                lofo["families"][family] = arm
+    else:
+        lofo["reason"] = "need >= 2 benign runs and >= 1 attack run"
+
+    loso = _loso(
+        spec,
+        sources,
+        benign_runs,
+        attack_runs,
+        contributions,
+        seed,
+        max_windows_per_run,
+        budget,
+        warnings,
+    )
+
+    tools = sorted({run.tool for run in attack_runs})
+    unseen: dict[str, Any] = {
+        "available": len(tools) >= 2 and bool(benign_folds),
+        "tools": {},
+    }
+    if unseen["available"]:
+        for tool in tools:
+            arm = _held_out_arm(
+                spec,
+                tool,
+                "tool",
+                attack_runs,
+                benign_folds,
+                budget,
+                seed,
+                learned_enabled=len(benign_folds) >= 3,
+                warnings=warnings,
+            )
+            if arm is not None:
+                unseen["tools"][tool] = arm
+    elif not benign_folds:
+        unseen["reason"] = "need >= 2 benign runs for threshold/test folds"
+    else:
+        unseen["reason"] = "need >= 2 attack tools"
+
+    heuristic_baseline: dict[str, Any] = {"available": False}
+    if spec.heuristic is not None and len(benign_runs) >= 2 and attack_runs:
+        rotations = []
+        halves = _split_halves(benign_runs)
+        for calibration_half, test_half in ((0, 1), (1, 0)):
+            calibration = list(halves[calibration_half])
+            test_benign = list(halves[test_half])
+            if not calibration or not test_benign:
+                continue
+            rotations.append(
+                {
+                    "calibration_half": calibration_half,
+                    "test_half": test_half,
+                    **_evaluate_arm(
+                        spec,
+                        lambda x: _heuristic_raw(spec, x),
+                        calibration,
+                        test_benign,
+                        attack_runs,
+                        budget,
+                        f"{spec.detector}-heuristic-baseline",
+                    ),
+                }
+            )
+        heuristic_baseline = {
+            "available": bool(rotations),
+            "rotations": rotations,
+            "mean": {
+                "recall": _mean_present([r.get("recall") for r in rotations]),
+                "fpr": _mean_present([r.get("fpr") for r in rotations]),
+                "pr_auc": _mean_present([r.get("pr_auc") for r in rotations]),
+                "run_recall": _mean_present(
+                    [r.get("run_recall") for r in rotations]
+                ),
+            },
+            "budget_fp_per_day": budget,
+        }
+    elif spec.heuristic is None:
+        heuristic_baseline["reason"] = "detector has no heuristic scorer"
+    else:
+        heuristic_baseline["reason"] = (
+            "need >= 2 benign runs and >= 1 attack run"
+        )
+
+    hard_negative: dict[str, Any] = {
+        "available": bool(hard_negative_runs),
+        "groups": {},
+    }
+    if hard_negative_runs:
+        calibration = benign_runs
+        if not calibration:
+            hard_negative["available"] = False
+            hard_negative["reason"] = (
+                "hard-negative runs exist but no benign run is available "
+                "for the threshold"
+            )
+        if calibration:
+            try:
+                scorer = lambda x: _heuristic_raw(spec, x)
+                learned_scorer = None
+                if spec.learned is not None:
+                    hard_negative_ids = {
+                        run.run_id for run in hard_negative_runs
+                    }
+                    other_attack = [
+                        run for run in attack_runs
+                        if run.entry.role == "attack"
+                        and run.run_id not in hard_negative_ids
+                    ]
+                    if spec.learned == "iforest":
+                        learned_scorer = _fit_learned(
+                            spec, _stack(calibration), None, seed
+                        )
+                    else:
+                        x_train = _stack(list(calibration) + other_attack)
+                        y_train = np.concatenate(
+                            [
+                                np.zeros(
+                                    sum(run.x.shape[0] for run in calibration),
+                                    dtype=int,
+                                ),
+                                *[run.labels for run in other_attack],
+                            ]
+                        )
+                        learned_scorer = _fit_learned(
+                            spec, x_train, y_train, seed
+                        )
+                calibration_raw = (
+                    scorer(_stack(calibration)) if spec.heuristic is not None else None
+                )
+                if calibration_raw is not None:
+                    calibrator = BenignCalibrator.fit(
+                        calibration_raw,
+                        observed_days([run.entry.run for run in calibration]),
+                        f"{spec.detector}-hard-negative",
+                    )
+                    threshold = calibrator.threshold(budget)
+                    alpha = 1.0 - threshold
+                    for run in hard_negative_runs:
+                        group = f"{run.source}:{run.family}"
+                        raw = scorer(run.x)
+                        alerts = int(
+                            np.sum(
+                                (_p_values(calibrator, raw) <= alpha) & run.guard
+                            )
+                        )
+                        entry = hard_negative["groups"].setdefault(
+                            group,
+                            {
+                                "source": run.source,
+                                "family": run.family,
+                                "runs": 0,
+                                "windows": 0,
+                                "alerts": 0,
+                                "fpr": 0.0,
+                            },
+                        )
+                        entry["runs"] += 1
+                        entry["windows"] += int(raw.size)
+                        entry["alerts"] += alerts
+                    for entry in hard_negative["groups"].values():
+                        entry["fpr"] = (
+                            entry["alerts"] / entry["windows"]
+                            if entry["windows"]
+                            else None
+                        )
+                if spec.learned is not None and learned_scorer is not None:
+                    learned_cal_raw = learned_scorer(_stack(calibration))
+                    learned_cal = BenignCalibrator.fit(
+                        learned_cal_raw,
+                        observed_days([run.entry.run for run in calibration]),
+                        f"{spec.detector}-hard-negative-learned",
+                    )
+                    learned_alpha = 1.0 - learned_cal.threshold(budget)
+                    for run in hard_negative_runs:
+                        group = f"{run.source}:{run.family}"
+                        raw = learned_scorer(run.x)
+                        alerts = int(
+                            np.sum(
+                                (_p_values(learned_cal, raw) <= learned_alpha)
+                                & run.guard
+                            )
+                        )
+                        entry = hard_negative["groups"].get(group)
+                        if entry is not None:
+                            entry["learned_alerts"] = (
+                                entry.get("learned_alerts", 0) + alerts
+                            )
+                    for entry in hard_negative["groups"].values():
+                        windows = entry.get("windows", 0)
+                        entry["learned_fpr"] = (
+                            entry.get("learned_alerts", 0) / windows
+                            if windows
+                            else None
+                        )
+            except (ValueError, InsufficientBenignWindows) as exc:
+                hard_negative["available"] = False
+                hard_negative["reason"] = str(exc)
+    else:
+        hard_negative["reason"] = "no run matches the hard-negative patterns"
+
+    univariate: dict[str, float | None] = {}
+    positives = [
+        run for run in attack_runs if run.labels.any()
+    ]
+    negatives = benign_runs
+    if positives and negatives:
+        y = np.concatenate(
+            [
+                np.ones(sum(int(run.labels.sum()) for run in positives), dtype=int),
+                np.zeros(sum(run.x.shape[0] for run in negatives), dtype=int),
+            ]
+        )
+        for name in spec.volume_features:
+            column = spec.feature_names.index(name)
+            values = np.concatenate(
+                [
+                    *(run.x[run.labels == 1][:, column] for run in positives),
+                    *(run.x[:, column] for run in negatives),
+                ]
+            )
+            try:
+                univariate[name] = (
+                    float(roc_auc_score(y, values))
+                    if len(set(y.tolist())) > 1
+                    else None
+                )
+            except ValueError:
+                univariate[name] = None
+    no_volume = {
+        "univariate": univariate,
+        "families": {
+            family: {
+                key: arm.get(key)
+                for key in (
+                    "heuristic",
+                    "heuristic_no_volume",
+                    "learned",
+                    "learned_no_volume",
+                )
+            }
+            for family, arm in (lofo.get("families") or {}).items()
+        },
+    }
+    if spec.learned is not None and lofo.get("families"):
+        full = _aggregate_arms(list(lofo["families"].values()), "learned")
+        novol = _aggregate_arms(list(lofo["families"].values()), "learned_no_volume")
+        heuristic = _aggregate_arms(list(lofo["families"].values()), "heuristic")
+        heuristic_novol = _aggregate_arms(
+            list(lofo["families"].values()), "heuristic_no_volume"
+        )
+        no_volume["summary"] = {
+            "learned_full": full,
+            "learned_no_volume": novol,
+            "heuristic_full": heuristic,
+            "heuristic_no_volume": heuristic_novol,
+        }
+        if full and novol and heuristic and heuristic_novol:
+            gain_full = (full.get("mean_pr_auc") or 0.0) - (
+                heuristic.get("mean_pr_auc") or 0.0
+            )
+            gain_novol = (novol.get("mean_pr_auc") or 0.0) - (
+                heuristic_novol.get("mean_pr_auc") or 0.0
+            )
+            no_volume["verdict"] = (
+                "volume_dependent"
+                if gain_full > 0.0 and gain_novol <= 0.0
+                else "not_volume_only"
+            )
+        else:
+            no_volume["verdict"] = "insufficient"
+    else:
+        no_volume["verdict"] = "insufficient"
+
+    decision = _decision(spec, probe, lofo, loso)
+    warnings = list(dict.fromkeys(warnings))
+
+    report = {
+        "schema_version": AUDIT_VERSION,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "detector": detector,
+        "name": spec.name,
+        "run_filename": spec.run_filename,
+        "window_seconds": spec.window_seconds,
+        "hop_seconds": spec.hop_seconds,
+        "min_events": spec.min_events,
+        "feature_set_version": spec.feature_set_version,
+        "features": list(spec.feature_names),
+        "env_features": list(spec.env_features),
+        "volume_features": list(spec.volume_features),
+        "seed": seed,
+        "folds_requested": folds,
+        "fp_budget_per_day": budget,
+        "calibration_components": 1,
+        "baseline_scope": "source_benign_leave_one_run_out",
+        "family_key": "variant",
+        "loso_target_baseline_scope": "target_calibration_half",
+        "max_windows_per_run": max_windows_per_run,
+        "n_runs": len(entries),
+        "runs": {
+            entry.run.run_id: {
+                "source": entry.source,
+                "dataset": entry.dataset,
+                "cv_group": entry.run.cv_group,
+                "family": entry.family,
+                "tool": entry.tool,
+                "kind": entry.run.kind,
+                "role": entry.role,
+                "qc_flags": list(entry.flags),
+                "windows": (
+                    run_features[entry.run.run_id].x.shape[0]
+                    if entry.run.run_id in run_features
+                    else 0
+                ),
+                "total_windows": (
+                    run_features[entry.run.run_id].total_windows
+                    if entry.run.run_id in run_features
+                    else 0
+                ),
+                "sampled": (
+                    run_features[entry.run.run_id].sampled
+                    if entry.run.run_id in run_features
+                    else False
+                ),
+            }
+            for entry in entries
+        },
+        "sources": sources,
+        "qc_excluded_sources": sorted(
+            source for source, info in sources.items() if not info["benign_role"]
+        ),
+        "environment_probe": probe,
+        "leave_one_family_out": lofo,
+        "leave_one_source_out": loso,
+        "unseen_tools": unseen,
+        "hard_negative_fpr": hard_negative,
+        "no_volume_ablation": no_volume,
+        "heuristic_baseline": heuristic_baseline,
+        "decision": decision,
+        "recommendation": decision["recommendation"],
+        "warnings": warnings,
+        "runtime_seconds": round(time.perf_counter() - started, 3),
+    }
+    _write_report(report, Path(out_dir))
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+
+def _fmt(value: Any, digits: int = 3) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:.{digits}f}"
+    return str(value)
+
+
+def _render_markdown(report: Mapping) -> str:
+    lines: list[str] = []
+    lines.append(f"# Audit {report['detector']} — {report['name']}")
+    lines.append("")
+    lines.append(
+        f"Generated {report['generated_at']} · seed {report['seed']} · "
+        f"window {report['window_seconds']}s / hop {report['hop_seconds']}s / "
+        f"min_events {report['min_events']} · FP budget "
+        f"{report['fp_budget_per_day']}/day · calibrators use one component "
+        f"(each scorer ranked independently)"
+    )
+    lines.append(
+        f"Feature set {report['feature_set_version']} ({len(report['features'])} features) · "
+        f"max windows/run {report['max_windows_per_run']} · "
+        f"runtime {report['runtime_seconds']}s"
+    )
+    lines.append(
+        "Rarity baseline: other benign runs of the same environment "
+        "(no self-contribution); LOSO target windows are rebuilt with the "
+        "calibration-half benign only. Percentile tables are fitted per "
+        "environment on benign windows of the fold's train/calibration runs."
+    )
+    lines.append("")
+
+    lines.append("## Sources and QC")
+    lines.append("")
+    lines.append("| source | runs | benign | attack | benign role | QC benign | exclusions |")
+    lines.append("|---|---|---|---|---|---|---|")
+    for source, info in sorted(report["sources"].items()):
+        lines.append(
+            f"| {source} | {info['runs']} | {info['benign_runs']} | "
+            f"{info['attack_runs']} | {_fmt(info['benign_role'])} | "
+            f"{'failed' if info['qc_failed_benign'] else 'ok'} | "
+            f"{', '.join(info['exclusions']) or '—'} |"
+        )
+    if report["qc_excluded_sources"]:
+        lines.append("")
+        lines.append(
+            "QC-excluded from benign roles: "
+            + ", ".join(report["qc_excluded_sources"])
+        )
+    lines.append("")
+
+    probe = report["environment_probe"]
+    lines.append("## Environment probe (§6.4)")
+    lines.append("")
+    if not probe.get("available"):
+        lines.append(f"Not available: {probe.get('reason')}")
+    else:
+        lines.append(
+            f"Benign-only source classifier, {probe['folds']} folds "
+            f"({probe['fold_method']}), gate ROC-AUC ≤ {probe['gate_auc_max']}."
+        )
+        lines.append("")
+        lines.append("| set | features | windows | ROC-AUC | fold sd | pass | top SHAP |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for name, result in probe["sets"].items():
+            top = ", ".join(
+                f"{item['feature']} {item['mean_abs_shap']:.2f}"
+                for item in (result.get("top_shap") or [])[:3]
+            )
+            lines.append(
+                f"| {name} | {result.get('features')} | "
+                f"{result.get('n_windows')} | {_fmt(result.get('roc_auc'))} | "
+                f"{_fmt(result.get('fold_sd'))} | {_fmt(result.get('pass'))} | "
+                f"{top or '—'} |"
+            )
+        lines.append("")
+        lines.append(f"Verdict: **{probe.get('verdict', 'unknown')}**")
+    lines.append("")
+
+    lofo = report["leave_one_family_out"]
+    lines.append("## Leave-one-family-out")
+    lines.append("")
+    if not lofo.get("available"):
+        lines.append(f"Not available: {lofo.get('reason')}")
+    else:
+        lines.append("| family | runs | heuristic PR / recall / FPR | learned PR / recall / FPR |")
+        lines.append("|---|---|---|---|")
+
+        def _cell(arm: Mapping) -> str:
+            if not arm:
+                return "—"
+            return (
+                f"{_fmt(arm.get('pr_auc'))} / {_fmt(arm.get('recall'))} / "
+                f"{_fmt(arm.get('fpr'), 4)}"
+            )
+
+        for family, arm in sorted(lofo["families"].items()):
+            lines.append(
+                f"| {family} | {arm.get('runs')} | {_cell(arm.get('heuristic'))} | "
+                f"{_cell(arm.get('learned'))} |"
+            )
+    lines.append("")
+
+    loso = report["leave_one_source_out"]
+    lines.append("## Leave-one-source-out")
+    lines.append("")
+    if not loso.get("available"):
+        lines.append("Not available: no source with >= 2 benign runs.")
+    else:
+        lines.append(
+            "Target benign runs are split into two run-disjoint halves; each "
+            "rotation calibrates on one half (including a target-only rarity "
+            "baseline) and evaluates on the other."
+        )
+        lines.append("")
+        lines.append("| source | rotation | heuristic PR / recall / FPR | learned PR / recall / FPR |")
+        lines.append("|---|---|---|---|")
+
+        def _cell(arm: Mapping | None) -> str:
+            if not arm or arm.get("status") != "ok":
+                return "—"
+            return (
+                f"{_fmt(arm.get('pr_auc'))} / {_fmt(arm.get('recall'))} / "
+                f"{_fmt(arm.get('fpr'), 4)}"
+            )
+
+        for direction in loso["directions"]:
+            for index, rotation in enumerate(direction["rotations"]):
+                lines.append(
+                    f"| {direction['source']} | {index} | "
+                    f"{_cell(rotation.get('heuristic'))} | "
+                    f"{_cell(rotation.get('learned'))} |"
+                )
+        excluded = loso.get("excluded_sources") or []
+        if excluded:
+            lines.append("")
+            lines.append(
+                "Held out of LOSO directions (attack-only or no benign role): "
+                + ", ".join(excluded)
+            )
+    lines.append("")
+
+    unseen = report["unseen_tools"]
+    lines.append("## Unseen tools")
+    lines.append("")
+    if not unseen.get("available"):
+        lines.append(f"Not available: {unseen.get('reason')}")
+    else:
+        lines.append("| tool | runs | heuristic PR / recall | learned PR / recall |")
+        lines.append("|---|---|---|---|")
+
+        def _tool_cell(arm: Mapping | None) -> str:
+            if not arm or arm.get("status") != "ok":
+                return "—"
+            return f"{_fmt(arm.get('pr_auc'))} / {_fmt(arm.get('recall'))}"
+
+        for tool, arm in sorted(unseen["tools"].items()):
+            lines.append(
+                f"| {tool} | {arm.get('runs')} | "
+                f"{_tool_cell(arm.get('heuristic'))} | "
+                f"{_tool_cell(arm.get('learned'))} |"
+            )
+    lines.append("")
+
+    negative = report["hard_negative_fpr"]
+    lines.append("## Hard-negative FPR")
+    lines.append("")
+    if not negative.get("available"):
+        lines.append(f"Not available: {negative.get('reason')}")
+    else:
+        lines.append("| group | runs | windows | heuristic alerts | FPR |")
+        lines.append("|---|---|---|---|---|")
+        for group, item in sorted(negative["groups"].items()):
+            lines.append(
+                f"| {group} | {item['runs']} | {item['windows']} | "
+                f"{item['alerts']} | {_fmt(item.get('fpr'), 4)} |"
+            )
+    lines.append("")
+
+    ablation = report["no_volume_ablation"]
+    lines.append("## No-volume ablation")
+    lines.append("")
+    if ablation.get("univariate"):
+        lines.append("Single-volume-feature ROC-AUC (attack vs benign windows):")
+        lines.append("")
+        lines.append("| feature | ROC-AUC |")
+        lines.append("|---|---|")
+        for feature, value in sorted(ablation["univariate"].items()):
+            lines.append(f"| {feature} | {_fmt(value)} |")
+        lines.append("")
+    summary = ablation.get("summary") or {}
+    if summary:
+        lines.append("| arm | mean PR-AUC | mean recall | mean FPR |")
+        lines.append("|---|---|---|---|")
+        for name in ("learned_full", "learned_no_volume", "heuristic_full", "heuristic_no_volume"):
+            arm = summary.get(name)
+            if arm:
+                lines.append(
+                    f"| {name} | {_fmt(arm.get('mean_pr_auc'))} | "
+                    f"{_fmt(arm.get('mean_recall'))} | {_fmt(arm.get('mean_fpr'), 4)} |"
+                )
+        lines.append("")
+    lines.append(f"Verdict: **{ablation.get('verdict', 'insufficient')}**")
+    lines.append("")
+
+    baseline = report["heuristic_baseline"]
+    lines.append("## Heuristic baseline")
+    lines.append("")
+    if not baseline.get("available"):
+        lines.append(f"Not available: {baseline.get('reason')}")
+    else:
+        mean = baseline.get("mean") or {}
+        lines.append(
+            f"At {baseline.get('budget_fp_per_day')} FP/day, target-style "
+            f"half/half benign rotations: recall {_fmt(mean.get('recall'))}, "
+            f"PR-AUC {_fmt(mean.get('pr_auc'))}, FPR {_fmt(mean.get('fpr'), 4)}, "
+            f"run recall {_fmt(mean.get('run_recall'))}."
+        )
+    lines.append("")
+
+    decision = report["decision"]
+    lines.append("## Decision")
+    lines.append("")
+    lines.append(
+        f"Recommendation: **{decision['recommendation']}** — {decision['reason']}."
+    )
+    lines.append("")
+    if report.get("warnings"):
+        lines.append("## Warnings")
+        lines.append("")
+        for warning in report["warnings"]:
+            lines.append(f"- {warning}")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def _write_report(report: Mapping, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "audit.json").write_text(
+        json.dumps(_jsonable(dict(report)), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    (out_dir / "audit.md").write_text(
+        _render_markdown(report), encoding="utf-8"
+    )
