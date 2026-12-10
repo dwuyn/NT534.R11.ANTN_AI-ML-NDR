@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import pytest
-
 from ndr.risk.engine import load_alerts
 
 
@@ -40,13 +38,5 @@ def test_prelab_pipeline_end_to_end(prelab_run) -> None:
         assert token in report
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "D8 base saturates under conformal scores; restored by Task 9 "
-        "rarity-based risk"
-    ),
-)
 def test_prelab_response_denies_an_alert(prelab_run) -> None:
     assert prelab_run.summary["response"]["denied"] >= 1

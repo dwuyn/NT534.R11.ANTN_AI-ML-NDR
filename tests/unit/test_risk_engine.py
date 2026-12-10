@@ -10,6 +10,7 @@ from ndr.contracts import (
     DetectionEvent,
     Entity,
     ModelInfo,
+    Rarity,
     RuleInfo,
     Window,
 )
@@ -20,6 +21,7 @@ from ndr.risk.engine import (
     build_alerts,
     load_detections,
     load_enrichment,
+    rarity_base,
     response_for,
     risk_level,
 )
@@ -38,6 +40,8 @@ def _detection(
     timestamp: float,
     score: float,
     *,
+    efp: float | None = 1.0,
+    is_alert: bool = True,
     dst: str | None = "203.0.113.10",
     dst_port: int | None = 443,
     domain: str | None = "tunnel.test",
@@ -80,19 +84,25 @@ def _detection(
         )
         rule = RuleInfo(id=rule_id, name="ML DNS Tunneling", version="0.1.0")
 
+    rarity = (
+        None
+        if efp is None
+        else Rarity(p_value=0.5, expected_fp_per_day=efp, beyond_benign_range=False)
+    )
     return DetectionEvent(
         timestamp=_utc(timestamp),
         rule=rule,
         model=model,
         score=score,
         threshold=0.5,
-        is_alert=True,
+        is_alert=is_alert,
         top_features=[],
         entity=entity,
         window=window,
         uids=[uid or f"C{timestamp}"],
         snapshot_id=snapshot_id
         or f"fs-{rule_id}-{timestamp}-{dst or domain or ''}",
+        rarity=rarity,
     )
 
 
@@ -130,6 +140,42 @@ def test_new_detector_metadata_and_stage_order() -> None:
         assert list(meta.technique) == technique
 
 
+@pytest.mark.parametrize(
+    ("efp", "base"),
+    [
+        (10.0, 55.0),
+        (1.0, 70.0),
+        (0.1, 85.0),
+        (0.01, 100.0),
+        (0.0001, 100.0),
+        (1e6, 0.0),
+    ],
+)
+def test_rarity_base(efp: float, base: float) -> None:
+    assert rarity_base(efp) == pytest.approx(base)
+
+
+def test_anomaly_only_adds_bonus() -> None:
+    seed = _beacon(0, 0.5, efp=1.0)
+    d1 = _anomaly(0, 0.9, efp=0.001, is_alert=True)
+    (alert,) = build_alerts([seed, d1])
+    assert alert.risk == 80
+    assert "anomaly_corroboration" in alert.reasons
+
+
+def test_non_alert_anomaly_adds_no_bonus() -> None:
+    seed = _beacon(0, 0.5, efp=1.0)
+    d1 = _anomaly(0, 0.9, efp=0.001, is_alert=False)
+    (alert,) = build_alerts([seed, d1])
+    assert alert.risk == 70
+    assert "anomaly_corroboration" not in alert.reasons
+
+
+def test_seed_without_rarity_is_rejected() -> None:
+    with pytest.raises(ValueError, match="snap-x"):
+        build_alerts([_dns(0, 0.8, efp=None, snapshot_id="snap-x")])
+
+
 def test_alert_confidence_is_max_seed_or_anomaly_score() -> None:
     alert = build_alerts(
         [_beacon(0, 0.5), _anomaly(0, 0.9, snapshot_id="fs-anom")]
@@ -143,15 +189,15 @@ def test_alert_confidence_is_max_seed_or_anomaly_score() -> None:
 def test_group_merges_chain_and_keeps_evidence() -> None:
     alerts = build_alerts(
         [
-            _dns(0, 0.7, uid="C1", snapshot_id="fs1"),
-            _dns(300, 0.8, uid="C2", snapshot_id="fs2"),
-            _dns(600, 0.9, uid="C3", snapshot_id="fs3"),
+            _dns(0, 0.7, uid="C1", snapshot_id="fs1", efp=1.0),
+            _dns(300, 0.8, uid="C2", snapshot_id="fs2", efp=10.0),
+            _dns(600, 0.9, uid="C3", snapshot_id="fs3", efp=0.1),
         ]
     )
 
     assert len(alerts) == 1
     alert = alerts[0]
-    assert alert.risk == 90
+    assert alert.risk == 85
     assert alert.level == "critical"
     assert alert.count == 3
     assert alert.first_seen == _utc(0)
@@ -184,12 +230,14 @@ def test_different_entity_not_merged() -> None:
 
 
 def test_detector_agreement_and_kill_chain() -> None:
-    alerts = build_alerts([_beacon(0, 0.8), _dns(0, 0.9)])
+    alerts = build_alerts(
+        [_beacon(0, 0.8, efp=0.1), _dns(0, 0.9, efp=0.01)]
+    )
     assert len(alerts) == 2
     by_scenario = {alert.scenario: alert for alert in alerts}
 
     beacon = by_scenario["c2_beaconing"]
-    assert beacon.risk == 90
+    assert beacon.risk == 95
     assert beacon.level == "critical"
     assert "detectors_agree" in beacon.reasons
     assert "kill_chain_advance" not in beacon.reasons
@@ -209,9 +257,12 @@ def test_anomaly_corroboration_does_not_seed_alert() -> None:
     assert build_alerts([_anomaly(0, 0.9)]) == []
 
     alert = build_alerts(
-        [_beacon(0, 0.5), _anomaly(0, 0.9, snapshot_id="fs-anom")]
+        [
+            _beacon(0, 0.5, efp=1.0),
+            _anomaly(0, 0.9, efp=0.001, snapshot_id="fs-anom"),
+        ]
     )[0]
-    assert alert.risk == 100
+    assert alert.risk == 80
     assert "anomaly_corroboration" in alert.reasons
     assert alert.evidence["anomaly_detections"] == ["fs-anom"]
 
@@ -226,15 +277,15 @@ def test_enrichment_bonus_and_penalty() -> None:
     risk, level, reasons = score(
         EntityEnrichment(intel_match=True, asset_critical=True)
     )
-    assert (risk, level) == (70, "high")
+    assert (risk, level) == (90, "critical")
     assert "intel_match" in reasons
     assert "asset_critical" in reasons
 
     risk, level, _ = score(EntityEnrichment(allowlisted=True))
-    assert (risk, level) == (40, "medium")
+    assert (risk, level) == (60, "medium")
 
     risk, level, reasons = score(EntityEnrichment(historical_fp_rate=0.8))
-    assert (risk, level) == (40, "medium")
+    assert (risk, level) == (60, "medium")
     assert "historical_fp" in reasons
 
     risk, level, reasons = score(
@@ -245,7 +296,7 @@ def test_enrichment_bonus_and_penalty() -> None:
             historical_fp_rate=0.8,
         )
     )
-    assert (risk, level) == (50, "medium")
+    assert (risk, level) == (70, "high")
     assert reasons == [
         "ml_c2_beaconing",
         "intel_match",

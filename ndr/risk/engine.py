@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -23,10 +24,12 @@ RISK_WINDOW_SECONDS = 1800
 INTEL_BONUS = 10
 ASSET_BONUS = 10
 AGREEMENT_BONUS = 10
+ANOMALY_BONUS = 10
 KILL_CHAIN_BONUS = 5
 ALLOWLIST_PENALTY = 10
 FP_PENALTY = 10
 FP_RATE_THRESHOLD = 0.5
+RARITY_FLOOR = 0.01
 
 ANOMALY_RULE_ID = "NDR-ML-ANOM-001"
 
@@ -208,6 +211,11 @@ def _interval_overlaps(
     return first_start <= second_end + slack and second_start <= first_end + slack
 
 
+def rarity_base(expected_fp_per_day: float) -> float:
+    base = 70.0 - 15.0 * math.log10(max(expected_fp_per_day, RARITY_FLOOR))
+    return max(0.0, min(100.0, base))
+
+
 def risk_level(risk: int) -> str:
     if risk >= 85:
         return "critical"
@@ -310,7 +318,9 @@ def _agreement_models(
     return {
         event.model.name
         for event in valid
-        if event.entity.src_ip == source_ip and start <= event.timestamp <= end
+        if event.rule.id != ANOMALY_RULE_ID
+        and event.entity.src_ip == source_ip
+        and start <= event.timestamp <= end
     }
 
 
@@ -335,6 +345,17 @@ def _kill_chain_advances(group: _Group, groups: Sequence[_Group]) -> bool:
     return False
 
 
+def _group_base(group: _Group) -> float:
+    lowest = math.inf
+    for event in group.seed_events:
+        if event.rarity is None:
+            raise ValueError(
+                f"seed detection {event.snapshot_id} is missing rarity"
+            )
+        lowest = min(lowest, event.rarity.expected_fp_per_day)
+    return rarity_base(lowest)
+
+
 def _risk_for_group(
     group: _Group,
     anomalies: Sequence[DetectionEvent],
@@ -342,11 +363,9 @@ def _risk_for_group(
     detectors_agree: bool,
     kill_chain_advance: bool,
 ) -> int:
-    base = max(
-        [100.0 * event.score for event in group.seed_events]
-        + [100.0 * event.score for event in anomalies]
-    )
-    risk = base
+    risk = _group_base(group)
+    if anomalies:
+        risk += ANOMALY_BONUS
     if enrich.intel_match:
         risk += INTEL_BONUS
     if enrich.asset_critical:
