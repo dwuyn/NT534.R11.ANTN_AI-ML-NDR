@@ -201,6 +201,36 @@ def combine_p_values(*p: np.ndarray) -> np.ndarray:
     return np.minimum(1.0, len(arrays) * np.stack(arrays).min(axis=0))
 
 
+def combined_component_p_values(
+    calibrators: Sequence[BenignCalibrator],
+    raws: Sequence[np.ndarray],
+    ids: Sequence[str],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Combine component p-values and flag beyond-range components.
+
+    The components are calibrated on the same benign windows, so Bonferroni's
+    ``m`` is their count. Returns ``(p_combined, beyond_benign_range)`` where
+    the flag is true when at least one component p equals ``1/(n+1)`` (it
+    exceeds every benign window), even though Bonferroni multiplies the
+    combined p.
+    """
+
+    if len(calibrators) != len(raws):
+        raise ValueError(
+            f"combined_component_p_values: {len(calibrators)} calibrators "
+            f"but {len(raws)} raw score arrays"
+        )
+    if not calibrators:
+        raise ValueError("combined_component_p_values needs components")
+    p_values = [
+        calibrator.p_values(raw, ids)
+        for calibrator, raw in zip(calibrators, raws)
+    ]
+    floor = 1.0 / (calibrators[0].benign.size + 1.0)
+    beyond = np.min(np.stack(p_values), axis=0) <= floor
+    return combine_p_values(*p_values), beyond
+
+
 @dataclass(frozen=True)
 class Scored:
     """A detector score derived from a benign-percentile p-value."""

@@ -15,6 +15,7 @@ from ndr.risk.engine import (
     write_alerts,
 )
 from ndr.risk.report import build_risk_report
+from ndr.prelab import BEACON_BENIGN_RUNS, BEACON_FP_BUDGET_PER_DAY
 from ndr.splits import ordered_split
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.dns import generate_dns_corpus
@@ -47,11 +48,16 @@ def test_risk_pipeline_end_to_end(tmp_path: Path) -> None:
         out_path=detections_dir / "anomaly.jsonl",
     )
 
-    generate_beacon_corpus(out_dir=tmp_path / "d5" / "synthetic", seed=42)
+    generate_beacon_corpus(
+        out_dir=tmp_path / "d5" / "synthetic",
+        seed=42,
+        benign_runs=BEACON_BENIGN_RUNS,
+    )
     train_beacon(
-        input_dir=tmp_path / "d5" / "synthetic",
+        ordered_split(tmp_path / "d5" / "synthetic"),
         out_dir=tmp_path / "d5" / "model",
         seed=42,
+        fp_budget_per_day=BEACON_FP_BUDGET_PER_DAY,
     )
     score_beacon(
         input_dir=tmp_path / "d5" / "synthetic",

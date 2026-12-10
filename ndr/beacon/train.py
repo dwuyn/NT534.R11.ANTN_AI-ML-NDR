@@ -1,4 +1,13 @@
-"""Train the D5 LightGBM + Isolation Forest beaconing ensemble."""
+"""Train D5 beaconing: RITA heuristic + Isolation Forest + novelty, two levels.
+
+The three components are calibrated per window level against the held-out
+benign windows of ``split.calibration`` (spec §4.2/§4.3); the Isolation Forest
+is fit once on the benign windows of ``split.train`` and its raw
+``-decision_function`` is conformally scored at either level. R17 adds a
+monotone destination-novelty component because jittered C2 is *less* regular
+than benign services and an Isolation Forest cannot rank destinations rarer
+than every benign rehearsal at the top.
+"""
 
 from __future__ import annotations
 
@@ -7,16 +16,12 @@ from pathlib import Path
 
 import joblib
 import numpy as np
-from lightgbm import LGBMClassifier
 from sklearn.ensemble import IsolationForest
-from sklearn.isotonic import IsotonicRegression
-from sklearn.metrics import average_precision_score, precision_score, recall_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import RobustScaler
 
-from ndr.anomaly.train import discover_runs
-from ndr.beacon.model import anomaly_raw, normalize_anomaly
-from ndr.contracts import GroundTruthRun, ModelMetadata
+from ndr.beacon.model import anomaly_raw
+from ndr.contracts import ModelMetadata
 from ndr.features.baseline import (
     build_raw_profile,
     finalize_profile,
@@ -25,121 +30,145 @@ from ndr.features.baseline import (
 from ndr.features.beacon import (
     BEACON_FEATURE_NAMES,
     BEACON_FEATURE_SET_VERSION,
+    BEACON_IFOREST_FEATURES,
+    BEACON_LEVELS,
+    BEACON_LEVEL_HOP_SECONDS,
     build_beacon_snapshots,
 )
-from ndr.features.windows import (
-    BEACON_MIN_EVENTS,
-    BEACON_WINDOW_SECONDS,
+from ndr.features.calibration import (
+    BenignCalibrator,
+    calibrate_benign,
+    combined_component_p_values,
+    score_rows,
 )
+from ndr.features.heuristics import (
+    beacon_contributions,
+    beacon_guard,
+    beacon_novelty,
+    raw_score,
+)
+from ndr.features.windows import BEACON_MIN_EVENTS
+from ndr.splits import RunSplit, benign_runs, load_runs
 from ndr.zeek import iter_conn_jsonl
 
-BEACON_MODEL_VERSION = "0.1.0"
-TARGET_FP_PER_DAY = 10.0
-ENSEMBLE_WEIGHTS = {"supervised": 0.7, "anomaly": 0.3}
+BEACON_MODEL_VERSION = "0.2.0"
+BEACON_MODEL_NAME = "beaconing_heuristic_iforest"
+CALIBRATOR_NAME = "D5"
+DEFAULT_FP_BUDGET_PER_DAY = 1.0
+LEVEL_ORDER = tuple(BEACON_LEVELS)
+# The Isolation Forest is fit on the primary (shortest, most data-rich)
+# level and reused at both levels; p-values are always conformal per level.
+IFOREST_LEVEL = "suspicion"
+IFOREST_TREES = 500
 
 
-def _matrix(snapshots: list) -> np.ndarray:
+def iforest_matrix(snapshots: list) -> np.ndarray:
     return np.asarray(
         [
-            [snapshot.features[name] for name in BEACON_FEATURE_NAMES]
+            [snapshot.features[name] for name in BEACON_IFOREST_FEATURES]
             for snapshot in snapshots
         ],
         dtype=float,
     )
 
 
-def _labels(snapshots: list) -> np.ndarray:
-    return np.asarray([snapshot.label for snapshot in snapshots], dtype=int)
-
-
 def _snapshots_for_run(
-    run: GroundTruthRun, conn_path: Path, baseline
+    conn_path: Path,
+    baseline,
+    window_sec: int,
+    hop_sec: int,
+    level: str,
+    min_events: int = BEACON_MIN_EVENTS,
 ) -> list:
-    snapshots = build_beacon_snapshots(
-        list(iter_conn_jsonl(conn_path)), baseline
+    return build_beacon_snapshots(
+        list(iter_conn_jsonl(conn_path)),
+        baseline,
+        min_events=min_events,
+        window_sec=window_sec,
+        hop_sec=hop_sec,
+        level=level,
     )
-    for snapshot in snapshots:
-        snapshot.label = (
-            1
-            if run.kind == "attack"
-            and snapshot.entity.src_ip == run.attacker_ip
-            else 0
-        )
-    return snapshots
+
+
+def heuristic_raw_scores(snapshots: list) -> np.ndarray:
+    """D5 raw heuristic score (spec §5.3) per window."""
+
+    return np.asarray(
+        [
+            raw_score(beacon_contributions(snapshot.features))
+            for snapshot in snapshots
+        ],
+        dtype=float,
+    )
+
+
+def novelty_raw_scores(snapshots: list) -> np.ndarray:
+    """D5 destination-novelty raw score per window (R17)."""
+
+    return np.asarray(
+        [beacon_novelty(snapshot.features) for snapshot in snapshots],
+        dtype=float,
+    )
+
+
+def _level_windows() -> dict[str, tuple[int, int]]:
+    return {
+        level: (window_sec, BEACON_LEVEL_HOP_SECONDS)
+        for level, window_sec in BEACON_LEVELS.items()
+    }
 
 
 def train_beacon(
-    input_dir: Path,
+    split: RunSplit,
     out_dir: Path,
     seed: int = 42,
-    target_fp_per_day: float = TARGET_FP_PER_DAY,
+    fp_budget_per_day: float = DEFAULT_FP_BUDGET_PER_DAY,
+    min_events: int = BEACON_MIN_EVENTS,
 ) -> ModelMetadata:
-    runs = discover_runs(input_dir)
-    benign = [(run, path) for run, path in runs if run.kind == "benign"]
-    attacks = [(run, path) for run, path in runs if run.kind == "attack"]
-    if len(benign) < 6 or len(attacks) < 5:
-        raise ValueError(
-            "beacon corpus needs >=6 benign and >=5 attack runs, got "
-            f"{len(benign)} benign and {len(attacks)} attack"
-        )
+    """Fit D5 on ``split.train`` benign runs and calibrate it per level.
 
-    benign_train = benign[:4]
-    benign_val = benign[4:5]
-    benign_test = benign[5:]
-    attack_train = attacks[:3]
-    attack_val = attacks[3:4]
-    attack_test = attacks[4:]
+    The Isolation Forest learns benign host-pair windows from ``split.train``;
+    the heuristic, the forest and the destination-novelty score are then
+    calibrated separately at the ``suspicion`` (900 s) and ``confirmed``
+    (3600 s) window levels on the held-out benign windows of
+    ``split.calibration``. Their p-values combine with a Bonferroni correction
+    and each level alerts at ``alpha = min(F / W_day, alpha_max)`` (spec §4.2).
+    A calibration slice too short to resolve ``F`` raises
+    :class:`~ndr.features.calibration.InsufficientBenignWindows`.
+    """
 
-    train_runs = benign_train + attack_train
-    val_runs = benign_val + attack_val
-    test_runs = benign_test + attack_test
+    train_runs = load_runs(split.train)
+    benign_train = benign_runs(train_runs, "train", attacks_allowed=True)
 
-    benign_records = []
+    records = []
     for _, conn_path in benign_train:
-        benign_records.extend(iter_conn_jsonl(conn_path))
-    profile = build_raw_profile(benign_records)
+        records.extend(iter_conn_jsonl(conn_path))
+    if not records:
+        raise ValueError("benign train runs contain no connection records")
+
+    profile = build_raw_profile(records)
     profile.feature_set_version = BEACON_FEATURE_SET_VERSION
 
-    train_snapshots = []
-    for run, conn_path in train_runs:
-        train_snapshots.extend(_snapshots_for_run(run, conn_path, profile))
-    profile = finalize_profile(profile, train_snapshots)
-
-    val_snapshots = []
-    for run, conn_path in val_runs:
-        val_snapshots.extend(_snapshots_for_run(run, conn_path, profile))
-    test_snapshots = []
-    for run, conn_path in test_runs:
-        test_snapshots.extend(_snapshots_for_run(run, conn_path, profile))
-
-    x_train, y_train = _matrix(train_snapshots), _labels(train_snapshots)
-    x_val, y_val = _matrix(val_snapshots), _labels(val_snapshots)
-    x_test, y_test = _matrix(test_snapshots), _labels(test_snapshots)
-
-    if set(y_train) != {0, 1}:
-        raise ValueError("training data must contain both classes")
-    if set(y_val) != {0, 1}:
-        raise ValueError("validation must contain both classes")
-    if set(y_test) != {0, 1}:
-        raise ValueError("test must contain both classes")
-
-    lgbm_params = {
-        "n_estimators": 300,
-        "learning_rate": 0.05,
-        "num_leaves": 31,
-        "min_child_samples": 10,
-        "subsample": 0.9,
-        "colsample_bytree": 0.9,
-        "class_weight": "balanced",
-        "random_state": seed,
-        "n_jobs": -1,
-        "verbose": -1,
-    }
-    lgbm = LGBMClassifier(**lgbm_params)
-    lgbm.fit(x_train, y_train)
-
-    val_proba = lgbm.predict_proba(x_val)[:, 1]
-    calibrator = IsotonicRegression(out_of_bounds="clip").fit(val_proba, y_val)
+    train_snapshots: dict[str, list] = {}
+    for level, (window_sec, hop_sec) in _level_windows().items():
+        snapshots: list = []
+        for _, conn_path in benign_train:
+            snapshots.extend(
+                _snapshots_for_run(
+                    conn_path,
+                    profile,
+                    window_sec,
+                    hop_sec,
+                    level,
+                    min_events=min_events,
+                )
+            )
+        if not snapshots:
+            raise ValueError(
+                f"benign train runs produced no {level} beacon windows"
+            )
+        train_snapshots[level] = snapshots
+    profile = finalize_profile(profile, train_snapshots[IFOREST_LEVEL])
 
     iforest = Pipeline(
         steps=[
@@ -147,7 +176,7 @@ def train_beacon(
             (
                 "iforest",
                 IsolationForest(
-                    n_estimators=200,
+                    n_estimators=IFOREST_TREES,
                     max_samples="auto",
                     contamination=0.01,
                     random_state=seed,
@@ -156,118 +185,157 @@ def train_beacon(
             ),
         ]
     )
-    benign_train = x_train[y_train == 0]
-    iforest.fit(benign_train)
+    iforest.fit(iforest_matrix(train_snapshots[IFOREST_LEVEL]))
 
-    raw_train = anomaly_raw(iforest, benign_train)
-    low = float(np.percentile(raw_train, 1))
-    high = float(np.percentile(raw_train, 99.9))
-    if high <= low:
-        high = low + 1.0
-
-    def scores(matrix: np.ndarray) -> np.ndarray:
-        calibrated = np.clip(
-            calibrator.predict(lgbm.predict_proba(matrix)[:, 1]), 0.0, 1.0
+    calibration_runs = benign_runs(load_runs(split.calibration), "calibration")
+    run_records = [run for run, _ in calibration_runs]
+    levels: dict[str, dict] = {}
+    calibrators: dict[
+        str, tuple[BenignCalibrator, BenignCalibrator, BenignCalibrator]
+    ] = {}
+    calibration: dict[str, float] = {}
+    train_alert_rate: dict[str, float] = {}
+    for level, (window_sec, hop_sec) in _level_windows().items():
+        snapshots: list = []
+        for _, conn_path in calibration_runs:
+            snapshots.extend(
+                _snapshots_for_run(
+                    conn_path,
+                    profile,
+                    window_sec,
+                    hop_sec,
+                    level,
+                    min_events=min_events,
+                )
+            )
+        if not snapshots:
+            raise ValueError(
+                f"calibration runs produced no benign {level} beacon windows"
+            )
+        matrix = iforest_matrix(snapshots)
+        calibrator_heuristic, threshold = calibrate_benign(
+            heuristic_raw_scores(snapshots),
+            run_records,
+            f"{CALIBRATOR_NAME}-{level}-heuristic",
+            fp_budget_per_day,
         )
-        anomaly = normalize_anomaly(anomaly_raw(iforest, matrix), low, high)
-        return np.clip(
-            ENSEMBLE_WEIGHTS["supervised"] * calibrated
-            + ENSEMBLE_WEIGHTS["anomaly"] * anomaly,
-            0.0,
-            1.0,
+        calibrator_iforest, _ = calibrate_benign(
+            anomaly_raw(iforest, matrix),
+            run_records,
+            f"{CALIBRATOR_NAME}-{level}-iforest",
+            fp_budget_per_day,
+        )
+        calibrator_novelty, _ = calibrate_benign(
+            novelty_raw_scores(snapshots),
+            run_records,
+            f"{CALIBRATOR_NAME}-{level}-novelty",
+            fp_budget_per_day,
         )
 
-    val_scores = scores(x_val)
-    test_scores = scores(x_test)
-
-    n_entities = len(
-        {
+        train_matrix = iforest_matrix(train_snapshots[level])
+        train_ids = [
+            snapshot.snapshot_id for snapshot in train_snapshots[level]
+        ]
+        train_p, train_beyond = combined_component_p_values(
             (
-                snapshot.entity.src_ip,
-                snapshot.entity.dst_ip,
-                snapshot.entity.dst_port,
-                snapshot.entity.proto,
-            )
-            for snapshot in train_snapshots
-        }
-    )
-    windows_per_day = (
-        86400.0 / BEACON_WINDOW_SECONDS
-    ) * max(1, n_entities)
-    quantile = 1.0 - target_fp_per_day / windows_per_day
-    if not 0.0 < quantile < 1.0:
-        raise ValueError(
-            f"invalid threshold quantile {quantile}; check target_fp_per_day"
+                calibrator_heuristic,
+                calibrator_iforest,
+                calibrator_novelty,
+            ),
+            (
+                heuristic_raw_scores(train_snapshots[level]),
+                anomaly_raw(iforest, train_matrix),
+                novelty_raw_scores(train_snapshots[level]),
+            ),
+            train_ids,
         )
-    val_benign_scores = val_scores[y_val == 0]
-    if len(val_benign_scores) == 0:
-        raise ValueError("validation has no benign windows")
-    threshold = float(np.quantile(val_benign_scores, quantile))
+        rows = score_rows(
+            calibrator_heuristic,
+            train_p,
+            threshold,
+            [
+                beacon_guard(snapshot.features)
+                for snapshot in train_snapshots[level]
+            ],
+            train_beyond,
+        )
+        train_alert_rate[level] = sum(
+            1 for row in rows if row.is_alert
+        ) / len(rows)
 
-    test_fp = int(np.sum((test_scores >= threshold) & (y_test == 0)))
-    test_negatives = int(np.sum(y_test == 0))
-    metrics = {
-        "val_pr_auc": float(average_precision_score(y_val, val_scores)),
-        "val_recall": float(
-            recall_score(
-                y_val, (val_scores >= threshold).astype(int), zero_division=0
-            )
-        ),
-        "val_precision": float(
-            precision_score(
-                y_val, (val_scores >= threshold).astype(int), zero_division=0
-            )
-        ),
-        "test_pr_auc": float(average_precision_score(y_test, test_scores)),
-        "test_recall": float(
-            recall_score(
-                y_test, (test_scores >= threshold).astype(int), zero_division=0
-            )
-        ),
-        "test_precision": float(
-            precision_score(
-                y_test, (test_scores >= threshold).astype(int), zero_division=0
-            )
-        ),
-        "test_fp_per_day": float(
-            test_fp / max(1, test_negatives) * windows_per_day
-        ),
-    }
+        levels[level] = {
+            "window_seconds": window_sec,
+            "hop_seconds": hop_sec,
+            "min_events": min_events,
+            "threshold": threshold,
+            "fp_budget_per_day": fp_budget_per_day,
+            "calibration_windows": len(snapshots),
+            "heuristic": calibrator_heuristic.summary(fp_budget_per_day),
+            "iforest": calibrator_iforest.summary(fp_budget_per_day),
+            "novelty": calibrator_novelty.summary(fp_budget_per_day),
+        }
+        calibration[f"{level}_threshold"] = threshold
+        calibration[f"{level}_window_seconds"] = float(window_sec)
+        calibration[f"{level}_hop_seconds"] = float(hop_sec)
+        for key, value in calibrator_heuristic.summary(
+            fp_budget_per_day
+        ).items():
+            calibration[f"{level}_heuristic_{key}"] = value
+        for key, value in calibrator_iforest.summary(
+            fp_budget_per_day
+        ).items():
+            calibration[f"{level}_iforest_{key}"] = value
+        for key, value in calibrator_novelty.summary(
+            fp_budget_per_day
+        ).items():
+            calibration[f"{level}_novelty_{key}"] = value
+
+        calibrators[level] = (
+            calibrator_heuristic,
+            calibrator_iforest,
+            calibrator_novelty,
+        )
 
     metadata = ModelMetadata(
-        model_name="beaconing_lgbm_iforest",
+        model_name=BEACON_MODEL_NAME,
         version=BEACON_MODEL_VERSION,
         created_at=datetime.now(timezone.utc),
         stage="staging",
         feature_set_version=BEACON_FEATURE_SET_VERSION,
         features=list(BEACON_FEATURE_NAMES),
-        threshold=threshold,
-        normalization={"lo": low, "hi": high},
+        threshold=float(levels[LEVEL_ORDER[-1]]["threshold"]),
+        normalization={},
+        scorer="heuristic+iforest+novelty",
+        calibration=calibration,
         training={
-            "train_runs": [run.run_id for run, _ in train_runs],
-            "val_runs": [run.run_id for run, _ in val_runs],
-            "test_runs": [run.run_id for run, _ in test_runs],
-            "train_windows": len(train_snapshots),
-            "positive_windows": int(np.sum(y_train)),
-            "negative_windows": int(np.sum(y_train == 0)),
-            "window_seconds": BEACON_WINDOW_SECONDS,
-            "min_events": BEACON_MIN_EVENTS,
-            "ensemble_weights": ENSEMBLE_WEIGHTS,
-            "calibration": "isotonic",
-            "target_fp_per_day": target_fp_per_day,
-            "threshold_quantile": quantile,
-            "n_entities": n_entities,
+            "runs": [run.run_id for run, _ in train_runs],
+            "windows": len(train_snapshots[IFOREST_LEVEL]),
+            "calibration_runs": [run.run_id for run, _ in calibration_runs],
+            "calibration_windows": sum(
+                int(info["calibration_windows"])
+                for info in levels.values()
+            ),
+            "min_events": min_events,
+            "fp_budget_per_day": fp_budget_per_day,
+            "levels": levels,
+            "iforest_level": IFOREST_LEVEL,
+            "iforest_features": list(BEACON_IFOREST_FEATURES),
+            "iforest_trees": IFOREST_TREES,
             "seed": seed,
-            "lgbm_params": lgbm_params,
         },
-        metrics=metrics,
+        metrics={
+            f"{level}_train_alert_rate": rate
+            for level, rate in train_alert_rate.items()
+        },
         owner="team-ndr",
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    joblib.dump(lgbm, out_dir / "lgbm.joblib")
-    joblib.dump(calibrator, out_dir / "calibrator.joblib")
     joblib.dump(iforest, out_dir / "iforest.joblib")
+    for level, trio in calibrators.items():
+        trio[0].save(out_dir / f"calibration_{level}_heuristic.npz")
+        trio[1].save(out_dir / f"calibration_{level}_iforest.npz")
+        trio[2].save(out_dir / f"calibration_{level}_novelty.npz")
     save_profile(profile, out_dir / "baseline.json")
     (out_dir / "metadata.json").write_text(
         metadata.model_dump_json(indent=2), encoding="utf-8"

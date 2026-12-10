@@ -1,18 +1,17 @@
-"""Score snapshots with the D5 beaconing ensemble."""
+"""Score beacon host-pair windows at the suspicion and confirmed levels."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import joblib
-import numpy as np
-
 from ndr.anomaly.train import discover_runs
-from ndr.beacon.model import (
-    anomaly_raw,
-    normalize_anomaly,
-    shap_matrix,
-    top_features,
+from ndr.beacon.model import anomaly_raw, top_features
+from ndr.beacon.train import (
+    LEVEL_ORDER,
+    heuristic_raw_scores,
+    iforest_matrix,
+    novelty_raw_scores,
 )
 from ndr.contracts import (
     DetectionEvent,
@@ -26,6 +25,17 @@ from ndr.features.beacon import (
     BEACON_FEATURE_SET_VERSION,
     build_beacon_snapshots,
 )
+from ndr.features.calibration import (
+    BenignCalibrator,
+    combined_component_p_values,
+    score_rows,
+)
+from ndr.features.heuristics import (
+    beacon_contributions,
+    beacon_guard,
+    contribution_vector,
+)
+from ndr.features.windows import BEACON_MIN_EVENTS
 from ndr.zeek import iter_conn_jsonl
 
 
@@ -44,60 +54,106 @@ def score_beacon(
         raise ValueError("model feature order does not match BEACON_FEATURE_NAMES")
 
     baseline = load_profile(model_dir / "baseline.json")
-    lgbm = joblib.load(model_dir / "lgbm.joblib")
-    calibrator = joblib.load(model_dir / "calibrator.joblib")
     iforest = joblib.load(model_dir / "iforest.joblib")
-    low = float(metadata.normalization["lo"])
-    high = float(metadata.normalization["hi"])
+    if "levels" not in metadata.training:
+        raise ValueError(
+            "model metadata has no per-level calibration; retrain D5"
+        )
+    levels = metadata.training["levels"]
+    if set(levels) != set(LEVEL_ORDER):
+        raise ValueError(
+            f"model levels {sorted(levels)} != {sorted(LEVEL_ORDER)}"
+        )
+    calibrators = {
+        level: (
+            BenignCalibrator.load(
+                model_dir / f"calibration_{level}_heuristic.npz"
+            ),
+            BenignCalibrator.load(
+                model_dir / f"calibration_{level}_iforest.npz"
+            ),
+            BenignCalibrator.load(
+                model_dir / f"calibration_{level}_novelty.npz"
+            ),
+        )
+        for level in LEVEL_ORDER
+    }
+    min_events = int(
+        metadata.training.get("min_events", BEACON_MIN_EVENTS)
+    )
 
     events: list[DetectionEvent] = []
     for _, conn_path in discover_runs(input_dir):
-        snapshots = build_beacon_snapshots(
-            list(iter_conn_jsonl(conn_path)), baseline
-        )
-        if not snapshots:
-            continue
-        matrix = np.asarray(
-            [
-                [snapshot.features[name] for name in BEACON_FEATURE_NAMES]
-                for snapshot in snapshots
-            ],
-            dtype=float,
-        )
-        calibrated = np.clip(
-            calibrator.predict(lgbm.predict_proba(matrix)[:, 1]), 0.0, 1.0
-        )
-        anomaly = normalize_anomaly(anomaly_raw(iforest, matrix), low, high)
-        scores = np.clip(0.7 * calibrated + 0.3 * anomaly, 0.0, 1.0)
-        contributions = shap_matrix(lgbm, matrix)
+        records = list(iter_conn_jsonl(conn_path))
+        for level in LEVEL_ORDER:
+            spec = levels[level]
+            window_sec = int(spec["window_seconds"])
+            hop_sec = int(spec["hop_seconds"])
+            threshold = float(spec["threshold"])
+            snapshots = build_beacon_snapshots(
+                records,
+                baseline,
+                min_events=min_events,
+                window_sec=window_sec,
+                hop_sec=hop_sec,
+                level=level,
+            )
+            if not snapshots:
+                continue
+            matrix = iforest_matrix(snapshots)
+            ids = [snapshot.snapshot_id for snapshot in snapshots]
+            calibrator_heuristic = calibrators[level][0]
+            p_values, beyond_benign_range = combined_component_p_values(
+                calibrators[level],
+                (
+                    heuristic_raw_scores(snapshots),
+                    anomaly_raw(iforest, matrix),
+                    novelty_raw_scores(snapshots),
+                ),
+                ids,
+            )
+            rows = score_rows(
+                calibrator_heuristic,
+                p_values,
+                threshold,
+                [beacon_guard(snapshot.features) for snapshot in snapshots],
+                beyond_benign_range,
+            )
 
-        for snapshot, score, row in zip(snapshots, scores, contributions):
-            top = top_features(
-                snapshot, baseline, row, BEACON_FEATURE_NAMES
-            )
-            events.append(
-                DetectionEvent(
-                    timestamp=snapshot.window.end,
-                    rule=RuleInfo(
-                        id="NDR-ML-BEACON-001",
-                        name="ML C2 Beaconing",
-                        version=metadata.version,
-                    ),
-                    model=ModelInfo(
-                        name="beaconing_lgbm_iforest",
-                        version=metadata.version,
-                        type="classification",
-                    ),
-                    score=float(score),
-                    threshold=metadata.threshold,
-                    is_alert=bool(score >= metadata.threshold),
-                    top_features=top,
-                    entity=snapshot.entity,
-                    window=snapshot.window,
-                    uids=list(snapshot.context.get("uids", [])),
-                    snapshot_id=snapshot.snapshot_id,
+            for snapshot, row in zip(snapshots, rows):
+                contribution = contribution_vector(
+                    beacon_contributions(snapshot.features),
+                    BEACON_FEATURE_NAMES,
                 )
-            )
+                events.append(
+                    DetectionEvent(
+                        timestamp=snapshot.window.end,
+                        rule=RuleInfo(
+                            id="NDR-ML-BEACON-001",
+                            name="ML C2 Beaconing",
+                            version=metadata.version,
+                        ),
+                        model=ModelInfo(
+                            name=metadata.model_name,
+                            version=metadata.version,
+                            type="scorecard",
+                        ),
+                        score=row.score,
+                        threshold=threshold,
+                        is_alert=row.is_alert,
+                        top_features=top_features(
+                            snapshot,
+                            baseline,
+                            contribution,
+                            BEACON_FEATURE_NAMES,
+                        ),
+                        entity=snapshot.entity,
+                        window=snapshot.window,
+                        uids=list(snapshot.context.get("uids", [])),
+                        snapshot_id=snapshot.snapshot_id,
+                        rarity=row.rarity,
+                    )
+                )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as handle:

@@ -25,6 +25,28 @@ BEACON_FEATURE_SET_VERSION = "v0.3.0"
 BEACON_BIN_SECONDS = 5
 BEACON_SIZE_MAD_SCALE = 32.0
 
+# D5 scores two window levels of the same host pair (spec §5.1): a short
+# ``suspicion`` window and a long ``confirmed`` window, both sliding.
+BEACON_LEVELS: dict[str, int] = {"suspicion": 900, "confirmed": 3600}
+BEACON_LEVEL_HOP_SECONDS = 300
+
+# D5's Isolation Forest scores the beacon shape (timing and payload
+# regularity) plus environment rarity. Raw volume/level features (conn_count,
+# byte means, interval means) encode host activity scale instead of beacon
+# shape, and let sparse benign windows dominate the anomaly ranking, so they
+# are left to the heuristic terms and the guard.
+BEACON_IFOREST_FEATURES: tuple[str, ...] = (
+    "interval_cv",
+    "fft_peak_ratio",
+    "fft_entropy",
+    "same_size_ratio",
+    "bytes_cv",
+    "dst_rarity",
+    "host_pair_novelty_ratio",
+    "ts_madm",
+    "ds_madm",
+)
+
 BEACON_FEATURE_NAMES: tuple[str, ...] = (
     "conn_count",
     "conn_rate",
@@ -248,6 +270,7 @@ def build_beacon_snapshots(
     min_events: int = BEACON_MIN_EVENTS,
     window_sec: int = BEACON_WINDOW_SECONDS,
     hop_sec: int = BEACON_WINDOW_HOP_SECONDS,
+    level: str | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
     for key, window_records in group_host_pair_windows(
@@ -255,6 +278,20 @@ def build_beacon_snapshots(
     ):
         if len(window_records) < min_events:
             continue
+        context: dict = {
+            "conn_count": len(window_records),
+            "uids": sorted({record.uid for record in window_records})[:100],
+            "service": next(
+                (
+                    record.service
+                    for record in window_records
+                    if record.service
+                ),
+                None,
+            ),
+        }
+        if level is not None:
+            context["level"] = level
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
@@ -278,18 +315,7 @@ def build_beacon_snapshots(
                 features=compute_beacon_features(
                     window_records, baseline, key.start_ts, window_sec
                 ),
-                context={
-                    "conn_count": len(window_records),
-                    "uids": sorted({record.uid for record in window_records})[:100],
-                    "service": next(
-                        (
-                            record.service
-                            for record in window_records
-                            if record.service
-                        ),
-                        None,
-                    ),
-                },
+                context=context,
             )
         )
     return snapshots

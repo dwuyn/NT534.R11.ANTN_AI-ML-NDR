@@ -52,6 +52,20 @@ def beacon_contributions(f: Mapping[str, float]) -> dict[str, float]:
     }
 
 
+def beacon_novelty(f: Mapping[str, float]) -> float:
+    """D5 destination-novelty raw score, monotone in environment rarity.
+
+    The beacon's *shape* cannot separate a jittered implant from perfectly
+    regular benign services (NTP, updates, monitoring), and an Isolation
+    Forest cannot rank a destination rarer than every benign rehearsal at the
+    top. This component scores how novel the destination is instead: the
+    baseline rarity of the destination host plus the share of window
+    connections whose host pair is unseen in the baseline.
+    """
+
+    return float(f["dst_rarity"]) + float(f["host_pair_novelty_ratio"])
+
+
 def dns_contributions(f: Mapping[str, float]) -> dict[str, float]:
     """D7 heuristic ``log1p(unique_subdomains) × entropy_mean``, split in two."""
     heuristic = math.log1p(f["unique_subdomains"]) * f["entropy_mean"]

@@ -12,7 +12,7 @@ from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.features.calibration import (
     BenignCalibrator,
     calibrate_benign,
-    combine_p_values,
+    combined_component_p_values,
     score_rows,
 )
 from ndr.features.dns import (
@@ -79,27 +79,6 @@ def heuristic_raw_scores(snapshots: list) -> np.ndarray:
         ],
         dtype=float,
     )
-
-
-def combined_component_p_values(
-    calibrator_lgbm: BenignCalibrator,
-    calibrator_heuristic: BenignCalibrator,
-    raw_lgbm: np.ndarray,
-    raw_heuristic: np.ndarray,
-    ids: list[str],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Combine both component p-values and flag beyond-range components.
-
-    Returns ``(p_combined, beyond_benign_range)`` where the flag is true when
-    at least one component p equals ``1/(n+1)`` (it exceeds every benign
-    window), even though Bonferroni doubles the combined p.
-    """
-
-    p_lgbm = calibrator_lgbm.p_values(raw_lgbm, ids)
-    p_heuristic = calibrator_heuristic.p_values(raw_heuristic, ids)
-    floor = 1.0 / (calibrator_lgbm.benign.size + 1.0)
-    beyond = np.minimum(p_lgbm, p_heuristic) <= floor
-    return combine_p_values(p_lgbm, p_heuristic), beyond
 
 
 def train_dns(
@@ -179,10 +158,8 @@ def train_dns(
 
     train_ids = [snapshot.snapshot_id for snapshot in train_snapshots]
     train_p, train_beyond = combined_component_p_values(
-        calibrator_lgbm,
-        calibrator_heuristic,
-        raw_scores(lgbm, x_train),
-        heuristic_raw_scores(train_snapshots),
+        (calibrator_lgbm, calibrator_heuristic),
+        (raw_scores(lgbm, x_train), heuristic_raw_scores(train_snapshots)),
         train_ids,
     )
     train_rows = score_rows(

@@ -61,6 +61,11 @@ SYNTH_FP_BUDGET_PER_DAY = 50.0
 # so its 60-run synthetic corpus uses F = 8 to stay under the 10 FP/day gate.
 DNS_SYNTH_BENIGN_RUNS = 60
 DNS_SYNTH_FP_BUDGET_PER_DAY = 8.0
+# D5 combines three components with Bonferroni, so its demo corpus needs
+# |B| >= 3/alpha benign calibration windows at both levels and enough benign
+# days to keep measured FP/day under the 10/day gate.
+BEACON_SYNTH_BENIGN_RUNS = 150
+BEACON_SYNTH_FP_BUDGET_PER_DAY = 10.0
 
 
 def _cmd_synth(args: argparse.Namespace) -> int:
@@ -122,13 +127,18 @@ def _cmd_beacon_synth(args: argparse.Namespace) -> int:
 
 def _cmd_beacon_train(args: argparse.Namespace) -> int:
     metadata = train_beacon(
-        input_dir=Path(args.input),
+        ordered_split(Path(args.input)),
         out_dir=Path(args.out),
         seed=args.seed,
-        target_fp_per_day=args.target_fp_per_day,
+        fp_budget_per_day=args.target_fp_per_day,
     )
     print(f"trained {metadata.model_name} {metadata.version} in {args.out}")
-    print(f"threshold={metadata.threshold:.6f} windows={metadata.training['train_windows']}")
+    for level, spec in metadata.training["levels"].items():
+        print(
+            f"{level}: threshold={spec['threshold']:.6f} "
+            f"window={spec['window_seconds']}s "
+            f"windows={spec['calibration_windows']}"
+        )
     print(json.dumps(metadata.metrics, indent=2))
     return 0
 
@@ -163,8 +173,15 @@ def _cmd_beacon_demo(args: argparse.Namespace) -> int:
     detections = workdir / "detections.jsonl"
     report = workdir / "report.md"
 
-    generate_beacon_corpus(out_dir=synthetic, seed=args.seed)
-    train_beacon(input_dir=synthetic, out_dir=model, seed=args.seed)
+    generate_beacon_corpus(
+        out_dir=synthetic, seed=args.seed, benign_runs=BEACON_SYNTH_BENIGN_RUNS
+    )
+    train_beacon(
+        ordered_split(synthetic),
+        out_dir=model,
+        seed=args.seed,
+        fp_budget_per_day=BEACON_SYNTH_FP_BUDGET_PER_DAY,
+    )
     score_beacon(input_dir=synthetic, model_dir=model, out_path=detections)
     summary = build_report(
         detections_path=detections,
@@ -301,12 +318,15 @@ def _cmd_risk_demo(args: argparse.Namespace) -> int:
     )
 
     generate_beacon_corpus(
-        out_dir=workdir / "d5" / "synthetic", seed=args.seed
+        out_dir=workdir / "d5" / "synthetic",
+        seed=args.seed,
+        benign_runs=BEACON_SYNTH_BENIGN_RUNS,
     )
     train_beacon(
-        input_dir=workdir / "d5" / "synthetic",
+        ordered_split(workdir / "d5" / "synthetic"),
         out_dir=workdir / "d5" / "model",
         seed=args.seed,
+        fp_budget_per_day=BEACON_SYNTH_FP_BUDGET_PER_DAY,
     )
     score_beacon(
         input_dir=workdir / "d5" / "synthetic",
@@ -812,7 +832,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     beacon_synth.add_argument("--out", default="data/beacon-synth")
     beacon_synth.add_argument("--seed", type=int, default=42)
-    beacon_synth.add_argument("--benign-runs", type=int, default=6)
+    beacon_synth.add_argument(
+        "--benign-runs", type=int, default=BEACON_SYNTH_BENIGN_RUNS
+    )
     beacon_synth.add_argument("--attack-runs", type=int, default=6)
     beacon_synth.set_defaults(func=_cmd_beacon_synth)
 
@@ -822,7 +844,7 @@ def _build_parser() -> argparse.ArgumentParser:
     beacon_train.add_argument("--input", default="data/beacon-synth")
     beacon_train.add_argument("--out", default="data/model/beacon")
     beacon_train.add_argument("--seed", type=int, default=42)
-    beacon_train.add_argument("--target-fp-per-day", type=float, default=10.0)
+    beacon_train.add_argument("--target-fp-per-day", type=float, default=1.0)
     beacon_train.set_defaults(func=_cmd_beacon_train)
 
     beacon_score = subparsers.add_parser(

@@ -9,7 +9,75 @@ from ndr.beacon.score import score_beacon
 from ndr.beacon.train import train_beacon
 from ndr.contracts import DetectionEvent
 from ndr.features.beacon import BEACON_FEATURE_NAMES
+from ndr.splits import ordered_split
 from ndr.synth.beacon import generate_beacon_corpus
+
+# The synthetic beacon runs are 30 minutes long with four benign families, so
+# the stratified split needs two runs per family to put every family in train
+# and calibration. F = 50 keeps at least twice the window floor at both
+# levels; production training keeps F = 1 on a corpus spanning >= 2 days.
+SYNTH_BENIGN_RUNS = 8
+SYNTH_FP_BUDGET_PER_DAY = 50.0
+
+
+def test_beacon_two_levels(tmp_path: Path) -> None:
+    corpus = tmp_path / "s"
+    generation = generate_beacon_corpus(
+        corpus, seed=7, benign_runs=SYNTH_BENIGN_RUNS, attack_runs=6
+    )
+    assert len(generation) == SYNTH_BENIGN_RUNS + 6
+    meta = train_beacon(
+        ordered_split(corpus),
+        tmp_path / "m",
+        seed=7,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+    )
+
+    assert meta.scorer == "heuristic+iforest+novelty"
+    assert set(meta.training["levels"]) == {"suspicion", "confirmed"}
+    assert meta.threshold == meta.training["levels"]["confirmed"]["threshold"]
+    assert meta.training["levels"]["suspicion"]["threshold"] < meta.threshold
+    assert (
+        meta.calibration["suspicion_heuristic_fp_budget_per_day"]
+        == SYNTH_FP_BUDGET_PER_DAY
+    )
+    assert meta.calibration["confirmed_iforest_fp_budget_per_day"] == (
+        SYNTH_FP_BUDGET_PER_DAY
+    )
+    assert meta.calibration["suspicion_novelty_fp_budget_per_day"] == (
+        SYNTH_FP_BUDGET_PER_DAY
+    )
+
+    model_dir = tmp_path / "m"
+    for artifact in (
+        "iforest.joblib",
+        "baseline.json",
+        "calibration_suspicion_heuristic.npz",
+        "calibration_suspicion_iforest.npz",
+        "calibration_confirmed_heuristic.npz",
+        "calibration_confirmed_iforest.npz",
+        "calibration_suspicion_novelty.npz",
+        "calibration_confirmed_novelty.npz",
+        "metadata.json",
+    ):
+        assert (model_dir / artifact).is_file()
+    assert not (model_dir / "lgbm.joblib").exists()
+    assert not (model_dir / "calibrator.joblib").exists()
+    assert not (model_dir / "calibration.npz").exists()
+
+    events = score_beacon(corpus, model_dir, tmp_path / "d5.jsonl")
+    assert {e.window.size_sec for e in events} == {900, 3600}
+    assert all(e.window.type == "sliding" for e in events)
+    assert any(e.is_alert for e in events)
+    assert all(e.rarity is not None for e in events)
+    assert any(
+        feature.shap is not None
+        for event in events
+        for feature in event.top_features
+    )
+    for line in (tmp_path / "d5.jsonl").read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            DetectionEvent.model_validate_json(line)
 
 
 def test_beacon_pipeline_end_to_end(tmp_path: Path) -> None:
@@ -18,27 +86,30 @@ def test_beacon_pipeline_end_to_end(tmp_path: Path) -> None:
     detections_path = tmp_path / "detections.jsonl"
     report_path = tmp_path / "report.md"
 
-    generate_beacon_corpus(synthetic, seed=7)
-    metadata = train_beacon(synthetic, model, seed=7)
+    generate_beacon_corpus(
+        synthetic,
+        seed=7,
+        benign_runs=SYNTH_BENIGN_RUNS,
+        attack_runs=6,
+    )
+    split = ordered_split(synthetic)
+    metadata = train_beacon(
+        split,
+        model,
+        seed=7,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+    )
 
     assert metadata.features == list(BEACON_FEATURE_NAMES)
-    assert len(metadata.training["train_runs"]) == 7
-    assert len(metadata.training["val_runs"]) == 2
-    assert len(metadata.training["test_runs"]) == 3
-    assert metadata.metrics["test_recall"] >= 0.85
-    assert metadata.metrics["test_fp_per_day"] <= 10.0
+    assert sorted(metadata.training["calibration_runs"]) == sorted(
+        path.name for path in split.calibration
+    )
+    assert metadata.training["calibration_windows"] > 0
 
     events = score_beacon(synthetic, model, detections_path)
     assert events
-    for line in detections_path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            DetectionEvent.model_validate_json(line)
-
-    assert any(
-        feature.shap is not None
-        for event in events
-        for feature in event.top_features
-    )
+    alerts = [event for event in events if event.is_alert]
+    assert alerts
 
     summary = build_report(
         detections_path,
@@ -47,7 +118,7 @@ def test_beacon_pipeline_end_to_end(tmp_path: Path) -> None:
         title="D5 beaconing report (synthetic)",
         target_fp_per_day=10.0,
     )
-    assert summary["runs"]["beacon-10-attack_beacon_60s_jitter35-jitter35"]["detected"]
+    assert summary["runs"]["beacon-12-attack_beacon_60s_jitter35-jitter35"]["detected"]
     assert summary["attack_recall"] == pytest.approx(1.0)
 
     report_text = report_path.read_text(encoding="utf-8")

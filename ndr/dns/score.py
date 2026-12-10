@@ -10,11 +10,12 @@ import numpy as np
 from ndr.anomaly.train import discover_runs
 from ndr.beacon.model import shap_matrix, top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
-from ndr.dns.train import (
+from ndr.dns.train import heuristic_raw_scores
+from ndr.features.calibration import (
+    BenignCalibrator,
     combined_component_p_values,
-    heuristic_raw_scores,
+    score_rows,
 )
-from ndr.features.calibration import BenignCalibrator, score_rows
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
     DNS_FEATURE_SET_VERSION,
@@ -69,10 +70,8 @@ def score_dns(
         )
         ids = [snapshot.snapshot_id for snapshot in snapshots]
         p_values, beyond_benign_range = combined_component_p_values(
-            calibrator_lgbm,
-            calibrator_heuristic,
-            raw_scores(lgbm, matrix),
-            heuristic_raw_scores(snapshots),
+            (calibrator_lgbm, calibrator_heuristic),
+            (raw_scores(lgbm, matrix), heuristic_raw_scores(snapshots)),
             ids,
         )
         rows = score_rows(

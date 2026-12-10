@@ -1,4 +1,4 @@
-"""Shared D5 model helpers: anomaly normalization and SHAP extraction."""
+"""Shared D5 model helpers: raw anomaly score, SHAP and explanations."""
 
 from __future__ import annotations
 
@@ -12,14 +12,6 @@ from ndr.features.baseline import BaselineProfile
 
 def anomaly_raw(iforest, matrix: np.ndarray) -> np.ndarray:
     return -iforest.decision_function(matrix)
-
-
-def normalize_anomaly(
-    raw: np.ndarray, low: float, high: float
-) -> np.ndarray:
-    if high <= low:
-        high = low + 1.0
-    return np.clip((raw - low) / (high - low), 0.0, 1.0)
 
 
 def shap_matrix(lgbm, matrix: np.ndarray) -> np.ndarray:

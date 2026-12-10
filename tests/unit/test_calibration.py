@@ -9,6 +9,7 @@ import pytest
 from ndr.features.calibration import (
     BenignCalibrator,
     combine_p_values,
+    combined_component_p_values,
     ensure_above_benign,
     score_rows,
 )
@@ -76,6 +77,17 @@ def test_rarity_expected_fp_and_beyond_range() -> None:
 def test_combine_p_values_bonferroni() -> None:
     out = combine_p_values(np.array([0.01, 0.6]), np.array([0.5, 0.4]))
     assert out.tolist() == pytest.approx([0.02, 0.8])
+
+
+def test_combined_component_p_values_uses_component_count() -> None:
+    c = cal(np.array([0.0, 1.0, 2.0, 3.0]), days=1.0)
+    p, beyond = combined_component_p_values(
+        (c, c, c),
+        (np.array([100.0, 0.0]), np.array([0.0, 0.0]), np.array([-1.0, -1.0])),
+        ["a", "b"],
+    )
+    assert p.tolist() == pytest.approx([0.6, 1.0])
+    assert beyond.tolist() == [True, False]
 
 
 def test_score_rows_marks_combined_beyond_benign_range() -> None:

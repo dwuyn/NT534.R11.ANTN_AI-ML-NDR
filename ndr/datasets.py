@@ -1205,9 +1205,10 @@ def train_datasets(
     #   (0.028 day), but CIC Tuesday has only 9 benign auth buckets outside
     #   the patator windows and ~116 distinct benign auth snapshots for the
     #   whole day, so the public corpus cannot reach the window floor.
-    # - D4/D6/D7 keep their public budgets: D4/D7 use production defaults
-    #   and skip when the quarter cannot resolve them; D6's corpus is
-    #   synthetic by design and uses F = 50 (140 benign runs, ~216 windows).
+    # - D4/D5/D7 keep their production budgets and skip when the quarter
+    #   cannot resolve them (D5 also needs |B| >= 3/alpha for its three
+    #   components); D6's corpus is synthetic by design and uses F = 50
+    #   (140 benign runs, ~216 windows).
     d2_fp_budget_per_day = 5.0
     d6_fp_budget_per_day = 50.0
 
@@ -1222,11 +1223,6 @@ def train_datasets(
             out_dir=models_dir / "scan",
             fp_budget_per_day=d2_fp_budget_per_day,
         ),
-        "D5": train_beacon(
-            input_dir=runs_dir / "d5",
-            out_dir=models_dir / "beacon",
-            seed=seed,
-        ),
     }
     summaries: dict[str, dict] = {}
     for key, runs_name, model_name, train_fn, train_kwargs in (
@@ -1237,6 +1233,7 @@ def train_datasets(
             train_brute,
             {"min_events": 3},
         ),
+        ("D5", "d5", "beacon", train_beacon, {"seed": seed}),
         ("D4", "d4", "malware", train_malware, {"seed": seed}),
         (
             "D6",

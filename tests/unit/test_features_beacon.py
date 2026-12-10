@@ -168,6 +168,20 @@ def test_snapshot_ids_distinguish_proto_for_same_host_pair_port() -> None:
     assert len(ids) == len(set(ids))
 
 
+def test_snapshot_context_records_level() -> None:
+    snapshots = build_beacon_snapshots(
+        _records(),
+        _baseline(),
+        window_sec=3600,
+        hop_sec=300,
+        level="confirmed",
+    )
+    assert {snapshot.context["level"] for snapshot in snapshots} == {
+        "confirmed"
+    }
+    assert {snapshot.window.size_sec for snapshot in snapshots} == {3600}
+
+
 def test_perfect_beacon_scores_one(baseline: BaselineProfile) -> None:
     f = compute_beacon_features(
         records_every(60.0, n=60, size=512), baseline, start_ts=0.0, window_sec=3600

@@ -65,6 +65,13 @@ MALWARE_BENIGN_RUNS = 20
 LATERAL_BENIGN_RUNS = 140
 LATERAL_ATTACK_RUNS = 18
 DNS_BENIGN_RUNS = 60
+# D5's three components are Bonferroni-combined, so a synthetic demo needs
+# |B| >= 3 / alpha windows per level: 150 benign runs put 20 h in calibration
+# (F = 10 resolves both levels) and keep measured benign FP/day near the
+# 3 / days-calibration expectation. Production keeps F = 1 on a corpus
+# spanning >= 2 days.
+BEACON_BENIGN_RUNS = 150
+BEACON_FP_BUDGET_PER_DAY = 10.0
 
 
 def _metadata(out_dir: Path) -> ModelMetadata:
@@ -193,8 +200,15 @@ def run_prelab(
     d5_synth = workdir / "d5" / "synthetic"
     d5_model = workdir / "d5" / "model"
     d5_det = detection_dir / "beacon.jsonl"
-    generate_beacon_corpus(out_dir=d5_synth, seed=seed)
-    train_beacon(input_dir=d5_synth, out_dir=d5_model, seed=seed)
+    generate_beacon_corpus(
+        out_dir=d5_synth, seed=seed, benign_runs=BEACON_BENIGN_RUNS
+    )
+    train_beacon(
+        ordered_split(d5_synth),
+        out_dir=d5_model,
+        seed=seed,
+        fp_budget_per_day=BEACON_FP_BUDGET_PER_DAY,
+    )
     d5_events = score_beacon(
         input_dir=d5_synth, model_dir=d5_model, out_path=d5_det
     )
