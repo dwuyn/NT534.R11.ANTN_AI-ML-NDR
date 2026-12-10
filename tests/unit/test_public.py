@@ -63,7 +63,15 @@ def _run(
     return item
 
 
-def _write_raw(root: Path, scenario: str, start: float, end: float, step: float = 10.0) -> Path:
+def _write_raw(
+    root: Path,
+    scenario: str,
+    start: float,
+    end: float,
+    step: float = 10.0,
+    *,
+    collapse: bool = False,
+) -> Path:
     raw = root / "raw" / scenario
     raw.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -72,7 +80,7 @@ def _write_raw(root: Path, scenario: str, start: float, end: float, step: float 
     while timestamp < end:
         rows.append(
             {
-                "ts": timestamp,
+                "ts": start if collapse else timestamp,
                 "uid": f"C{scenario}-{index}",
                 "id": {
                     "orig_h": "10.0.0.1",
@@ -99,13 +107,17 @@ def _write_raw(root: Path, scenario: str, start: float, end: float, step: float 
     return raw
 
 
-def _source(tmp_path: Path, **extra: object) -> Path:
+def _source(
+    tmp_path: Path, *, collapse: bool = False, **extra: object
+) -> Path:
     root = tmp_path / "source"
     root.mkdir()
     (root / "labels.json").write_text(
         json.dumps(_labels(_run("tiny-run-a"), **extra)), encoding="utf-8"
     )
-    _write_raw(root, "a", BASE_TS, BASE_TS + 600)
+    _write_raw(
+        root, "a", BASE_TS, BASE_TS + 600, collapse=collapse
+    )
     return root
 
 
@@ -166,7 +178,7 @@ def test_load_public_labels_rejects_missing_raw_directory(tmp_path: Path) -> Non
 
 
 def test_prepare_public_source_materializes_runs_and_qc(tmp_path: Path) -> None:
-    root = _source(tmp_path)
+    root = _source(tmp_path, collapse=True)
     out = tmp_path / "runs"
 
     summary = prepare_public_source(root, out)
@@ -181,7 +193,7 @@ def test_prepare_public_source_materializes_runs_and_qc(tmp_path: Path) -> None:
     ) == 60
     qc = json.loads((out / "qc.json").read_text(encoding="utf-8"))
     assert qc["runs"]["tiny-run-a"]["run_id"] == "tiny-run-a"
-    # A 10-minute run cannot cover its own 300 s windows; QC must say so.
+    # Collapsed timestamps are a real QC failure in the merged dataqc.
     assert "tiny-run-a" in qc["flagged_runs"]
     assert summary["runs"] == 1
     assert summary["source"] == "tiny"
@@ -233,3 +245,20 @@ def test_public_prep_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     printed = json.loads(capsys.readouterr().out)
     assert printed["runs"] == 1
     assert (out / "qc.json").is_file()
+
+
+def test_prepare_public_source_cleans_partial_output(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    root.mkdir()
+    first = _run("tiny-run-a", raw_dir="raw/a")
+    second = _run("tiny-run-b", raw_dir="raw/b", variant="tiny-other")
+    (root / "labels.json").write_text(
+        json.dumps(_labels(first, second)), encoding="utf-8"
+    )
+    _write_raw(root, "a", BASE_TS, BASE_TS + 600)
+    (root / "raw" / "b").mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="no supported Zeek log files"):
+        prepare_public_source(root, tmp_path / "runs")
+
+    assert not (tmp_path / "runs").exists()

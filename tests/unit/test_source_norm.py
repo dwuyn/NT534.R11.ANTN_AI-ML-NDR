@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
+
 import pytest
 
 from ndr.features.source_norm import SourceNormalizer
@@ -60,14 +62,16 @@ def test_ties_are_broken_by_a_seeded_draw_inside_the_tied_block() -> None:
     assert 0.0 <= first <= 1.0
 
 
-def test_identical_tables_transform_identically_across_environments() -> None:
-    normalizer = _fit(("a", [5.0] * 50), ("b", [5.0] * 50))
+def test_leaf_ties_spread_across_the_block() -> None:
+    normalizer = _fit(("a", [5.0] * 50))
+    matrix = [[5.0] for _ in range(100)]
 
-    left = normalizer.transform("a", {"f": 5.0})["f"]
-    right = normalizer.transform("b", {"f": 5.0})["f"]
+    transformed = normalizer.transform_matrix("a", matrix)[:, 0]
 
-    assert left == right
-    assert left != 0.5
+    assert len(set(np.round(transformed, 6))) > 10
+    assert transformed.min() >= 0.0
+    assert transformed.max() <= 1.0
+    assert 0.0 < transformed.mean() < 0.05
 
 
 def test_transform_refuses_unknown_environment() -> None:
@@ -104,7 +108,19 @@ def test_transform_matrix_matches_scalar_transform() -> None:
     normalizer = _fit(("a", [0.0, 1.0, 2.0, 2.0, 5.0]))
     matrix = [[0.0], [2.0], [2.0], [9.0], [-1.0]]
 
-    transformed = normalizer.transform_matrix("a", matrix)
-
-    for row, expected in zip(matrix, transformed):
-        assert expected[0] == normalizer.transform("a", {"f": row[0]})["f"]
+    ordered = normalizer.transform_matrix("a", [[value] for value in sorted({r[0] for r in matrix})])[:, 0]
+    scalar = [
+        normalizer.transform("a", {"f": value})["f"]
+        for value in sorted({r[0] for r in matrix})
+    ]
+    # Unique values use mid-rank; tied values draw uniformly inside their
+    # block, so scalar and matrix agree on the block but not on the exact draw.
+    for value, matrix_value, scalar_value in zip(sorted({r[0] for r in matrix}), ordered, scalar):
+        low = np.searchsorted(
+            np.sort(np.array([0.0, 1.0, 2.0, 2.0, 5.0])), value, side="left"
+        )
+        high = np.searchsorted(
+            np.sort(np.array([0.0, 1.0, 2.0, 2.0, 5.0])), value, side="right"
+        )
+        assert low / 5 <= matrix_value <= high / 5
+        assert low / 5 <= scalar_value <= high / 5

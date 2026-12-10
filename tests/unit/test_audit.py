@@ -280,6 +280,10 @@ def test_audit_reports_every_experiment(tmp_path: Path) -> None:
     assert sources["beta"]["benign_role"] is False
     assert any("qc" in reason for reason in sources["beta"]["exclusions"])
     assert sources["gamma"]["attack_only"] is True
+    assert sources["gamma"]["single_class"] is True
+    assert report["runs"]["gamma-scan-0"]["baseline_note"] == (
+        "other_environments_pooled"
+    )
     assert "gamma" not in [
         direction["source"]
         for direction in report["leave_one_source_out"]["directions"]
@@ -427,3 +431,177 @@ def test_audit_compares_a_learned_scorer(
     assert "-novol-" in json.dumps(
         report["no_volume_ablation"]["families"][family]
     ) or report["no_volume_ablation"]["families"][family]["learned"] is not None
+
+
+def test_sampled_windows_scale_calibration_days() -> None:
+    from types import SimpleNamespace
+
+    from ndr.audit import _scaled_days
+
+    end = BASE_TS + 3600
+    sampled = SimpleNamespace(
+        entry=SimpleNamespace(
+            run=SimpleNamespace(
+                start_ts=_utc(BASE_TS), end_ts=_utc(end)
+            )
+        ),
+        x=__import__("numpy").zeros((100, 1)),
+        total_windows=1000,
+        sample_fraction=0.1,
+    )
+
+    # 1 h declared, 10% of windows sampled -> 0.1 h of effective observation.
+    assert _scaled_days([sampled]) == pytest.approx(360.0 / 86400.0)
+    from ndr.features.calibration import BenignCalibrator
+
+    calibrator = BenignCalibrator.fit(
+        __import__("numpy").zeros(100), _scaled_days([sampled]), "test"
+    )
+    assert calibrator.windows_per_day == pytest.approx(24000.0)
+
+
+def test_attack_runs_without_the_detector_in_expected_detection_are_excluded() -> None:
+    from ndr.audit import RunEntry, _assign_roles
+    from ndr.contracts import GroundTruthRun
+
+    run = GroundTruthRun(
+        run_id="scan-run",
+        scenario="port_scan",
+        kind="attack",
+        variant="scan",
+        start_ts=_utc(BASE_TS),
+        end_ts=_utc(BASE_TS + 600),
+        attacker_ip="10.0.0.9",
+        tool="nmap",
+        expected_detection=["D2"],
+        source="alpha",
+    )
+    entry = RunEntry(
+        run=run,
+        run_dir=Path("/tmp/scan-run"),
+        source="alpha",
+        dataset="alpha",
+        family="scan",
+        tool="nmap",
+        flags=(),
+        hard_negative=False,
+        role="",
+    )
+
+    _assign_roles([entry], "D7")
+
+    assert entry.role == "excluded"
+
+
+def test_nested_attack_runs_are_removed_from_training() -> None:
+    from types import SimpleNamespace
+
+    from ndr.audit import _nested_training_attacks
+
+    def frame(run_id: str, cv_group: str, start: float, end: float):
+        run = SimpleNamespace(
+            run_id=run_id,
+            cv_group=cv_group,
+            entry=SimpleNamespace(
+                run=SimpleNamespace(
+                    start_ts=_utc(start),
+                    end_ts=_utc(end),
+                    attacker_ip="10.0.0.9",
+                )
+            ),
+        )
+        return run
+
+    test_run = frame("outer-filedownload", "capture-1", BASE_TS, BASE_TS + 3600)
+    nested = frame("outer-attack", "capture-1", BASE_TS + 60, BASE_TS + 600)
+    independent = frame(
+        "other", "capture-2", BASE_TS + 7200, BASE_TS + 7800
+    )
+
+    kept = _nested_training_attacks([test_run], [nested, independent])
+
+    assert [run.run_id for run in kept] == ["other"]
+
+
+def test_decision_rejects_a_volume_dependent_learned_win() -> None:
+    from ndr.audit import _decision
+
+    arm = {
+        "status": "ok",
+        "recall": 0.9,
+        "fpr": 0.01,
+        "pr_auc": 0.95,
+        "run_recall": 1.0,
+    }
+    lofo = {
+        "families": {
+            "fam": {
+                "heuristic": dict(arm, pr_auc=0.80),
+                "learned": dict(arm, pr_auc=0.95),
+                "heuristic_no_volume": dict(arm, pr_auc=0.80),
+                "learned_no_volume": dict(arm, pr_auc=0.81),
+            }
+        }
+    }
+    loso = {
+        "directions": [
+            {
+                "rotations": [
+                    {
+                        "heuristic": dict(arm, pr_auc=0.80),
+                        "learned": dict(arm, pr_auc=0.95),
+                    }
+                ]
+            }
+        ]
+    }
+    probe = {"available": True, "sets": {"raw": {"pass": True}}}
+
+    decision = _decision(
+        DETECTORS["D2"],
+        probe,
+        lofo,
+        loso,
+        {"verdict": "volume_dependent"},
+    )
+
+    assert decision["recommendation"] == "heuristic"
+
+
+def test_qc_flags_are_found_in_a_parent_qc_json(tmp_path: Path) -> None:
+    from ndr.audit import _qc_flag_map
+    from ndr.contracts import GroundTruthRun
+
+    root = tmp_path / "runs-v3"
+    child = root / "d7"
+    run_dir = child / "run-a"
+    run_dir.mkdir(parents=True)
+    run = GroundTruthRun(
+        run_id="run-a",
+        scenario="s",
+        kind="benign",
+        variant="v",
+        start_ts=_utc(BASE_TS),
+        end_ts=_utc(BASE_TS + 3600),
+        tool="benign",
+        source="env",
+    )
+    (run_dir / "run.json").write_text(run.model_dump_json(), encoding="utf-8")
+    (root / "qc.json").write_text(
+        json.dumps(
+            {
+                "runs": {
+                    "run-a": {
+                        "run_id": "run-a",
+                        "run_dir": "d7/run-a",
+                        "flags": ["duplicate_capture"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    flags = _qc_flag_map([child], [run_dir])
+
+    assert flags[str(run_dir.resolve())] == ("duplicate_capture",)

@@ -124,7 +124,6 @@ from ndr.features.windows import (
     WINDOW_SECONDS,
 )
 from ndr.public import discover_run_dirs
-from ndr.splits import observed_days
 from ndr.zeek import iter_conn_jsonl, iter_dns_jsonl
 
 AUDIT_VERSION = "1.0"
@@ -597,6 +596,7 @@ class RunEntry:
     flags: tuple[str, ...]
     hard_negative: bool
     role: str
+    environment_inferred: bool = False
 
 
 @dataclass
@@ -607,6 +607,13 @@ class RunFeatures:
     guard: np.ndarray
     total_windows: int
     sampled: bool
+    baseline_note: str = "source_benign_leave_one_run_out"
+
+    @property
+    def sample_fraction(self) -> float:
+        if self.total_windows <= 0:
+            return 1.0
+        return self.x.shape[0] / self.total_windows
 
     @property
     def run_id(self) -> str:
@@ -667,22 +674,36 @@ def _collect_run_dirs(roots: Sequence[Path]) -> list[Path]:
 
 
 def _qc_flag_map(roots: Sequence[Path], run_dirs: Sequence[Path]) -> dict[str, tuple[str, ...]]:
+    """Map prepared run directories to QC flags.
+
+    Task 1 writes one ``data/runs-v3/qc.json`` above the per-detector
+    directories, so the nearest ``qc.json`` in the root or its parents is the
+    authority; its flags already include cross-run checks such as
+    ``duplicate_capture`` and ``attack_peer_contact``.
+    """
+
     flags: dict[str, tuple[str, ...]] = {}
+    seen_reports: set[Path] = set()
     for root in roots:
         root = Path(root)
         if (root / "run.json").is_file():
             continue
-        report = None
-        qc_path = root / "qc.json"
-        if qc_path.is_file():
-            try:
-                report = json.loads(qc_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                report = None
-        if report is None:
+        qc_root = None
+        candidate = root if root.is_dir() else root.parent
+        for parent in (candidate, *candidate.parents):
+            if (parent / "qc.json").is_file():
+                qc_root = parent
+                break
+        if qc_root is None or qc_root in seen_reports:
+            continue
+        seen_reports.add(qc_root)
+        qc_path = qc_root / "qc.json"
+        try:
+            report = json.loads(qc_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
             continue
         for item in report.get("runs", {}).values():
-            resolved = (root / str(item.get("run_dir", ""))).resolve()
+            resolved = (qc_root / str(item.get("run_dir", ""))).resolve()
             value = tuple(str(flag) for flag in item.get("flags", []))
             flags[str(resolved)] = value
             run_id = str(item.get("run_id", ""))
@@ -711,6 +732,7 @@ def _load_entries(roots: Sequence[Path]) -> list[RunEntry]:
         run = GroundTruthRun.model_validate_json(
             (run_dir / "run.json").read_text(encoding="utf-8")
         )
+        environment_inferred = run.environment is None
         source = run.environment or run.source or run.variant
         dataset = run.source or run.variant
         family = run.variant
@@ -729,12 +751,15 @@ def _load_entries(roots: Sequence[Path]) -> list[RunEntry]:
                 flags=flags.get(str(run_dir.resolve()), ()),
                 hard_negative=hard_negative,
                 role="",
+                environment_inferred=environment_inferred,
             )
         )
     return entries
 
 
-def _assign_roles(entries: Sequence[RunEntry]) -> dict[str, dict]:
+def _assign_roles(
+    entries: Sequence[RunEntry], detector: str
+) -> dict[str, dict]:
     by_source: dict[str, list[RunEntry]] = defaultdict(list)
     for entry in entries:
         by_source[entry.source].append(entry)
@@ -770,11 +795,20 @@ def _assign_roles(entries: Sequence[RunEntry]) -> dict[str, dict]:
             "qc_failed_benign": qc_failed_benign,
             "qc_failed_attack": qc_failed_attack,
             "benign_role": benign_role,
+            "single_class": not benign or not attack,
+            "environment_inferred": any(
+                entry.environment_inferred for entry in source_entries
+            ),
             "exclusions": exclusions,
         }
         for entry in source_entries:
             if entry.run.kind == "attack":
-                entry.role = "attack"
+                expected = entry.run.expected_detection
+                entry.role = (
+                    "attack"
+                    if not expected or detector in expected
+                    else "excluded"
+                )
             elif entry.hard_negative:
                 entry.role = "hard_negative"
             elif benign_role and not entry.flags:
@@ -803,6 +837,7 @@ def _build_features(
     baseline: object,
     seed: int,
     cap: int | None,
+    baseline_note: str = "source_benign_leave_one_run_out",
 ) -> RunFeatures:
     snapshots = spec.build(entry.run_dir, baseline)
     total = len(snapshots)
@@ -845,18 +880,8 @@ def _build_features(
         guard=guard,
         total_windows=total,
         sampled=sampled,
+        baseline_note=baseline_note,
     )
-
-
-def _explicit_baseline(
-    contributions: Sequence[object], empty: Callable[[], object]
-) -> object:
-    return combine_baselines(contributions, empty)
-
-
-# ---------------------------------------------------------------------------
-# Scorers and metrics
-# ---------------------------------------------------------------------------
 
 
 def _heuristic_raw(
@@ -915,6 +940,23 @@ def _p_values(calibrator: BenignCalibrator, raw: np.ndarray) -> np.ndarray:
     count = calibrator.benign.size
     k = count - np.searchsorted(calibrator.benign, raw, side="left")
     return (k + 1.0) / (count + 1.0)
+
+
+def _scaled_days(runs: Sequence[RunFeatures]) -> float:
+    """Observed days scaled by each run's sampled-window fraction.
+
+    The conformal calibrator derives ``W_day = |B| / days``; with sampled
+    windows both ``|B|`` and the effective calendar span shrink by the same
+    fraction, so the true windows/day rate (and alpha) is preserved.
+    """
+
+    seconds = 0.0
+    for run in runs:
+        declared = (
+            run.entry.run.end_ts - run.entry.run.start_ts
+        ).total_seconds()
+        seconds += declared * run.sample_fraction
+    return seconds / 86400.0
 
 
 def _stack(runs: Sequence[RunFeatures]) -> np.ndarray:
@@ -991,7 +1033,7 @@ def _evaluate_arm(
     try:
         calibrator = BenignCalibrator.fit(
             raw_calibration,
-            observed_days([run.entry.run for run in calibration_runs]),
+            _scaled_days(calibration_runs),
             name,
         )
         threshold = calibrator.threshold(budget)
@@ -1009,7 +1051,7 @@ def _evaluate_arm(
     ) if benign_raw.size else 0
     benign_count = int(benign_raw.size)
     result["fpr"] = benign_alerts / benign_count if benign_count else None
-    days = observed_days([run.entry.run for run in test_benign])
+    days = _scaled_days(test_benign)
     result["fp_per_day"] = float(benign_alerts / days) if days > 0 else None
 
     if pos_raw.size:
@@ -1075,18 +1117,6 @@ def _make_folds(
     for _, test_index in splits:
         folds.append([runs[int(index)] for index in test_index])
     return folds, method
-
-
-def _fold_index(folds: Sequence[Sequence[RunFeatures]], run: RunFeatures) -> int | None:
-    for index, fold in enumerate(folds):
-        if any(candidate.run_id == run.run_id for candidate in fold):
-            return index
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Environment probe
-# ---------------------------------------------------------------------------
 
 
 def _probe_sets(spec: DetectorSpec) -> dict[str, tuple[tuple[str, ...], bool]]:
@@ -1374,6 +1404,39 @@ def _hash_choice(value: str, modulo: int) -> int:
     return zlib.crc32(value.encode("utf-8")) % modulo
 
 
+def _runs_overlap(left: RunFeatures, right: RunFeatures) -> bool:
+    a, b = left.entry.run, right.entry.run
+    return a.start_ts < b.end_ts and b.start_ts < a.end_ts
+
+
+def _nested_training_attacks(
+    test_attack: Sequence[RunFeatures],
+    train_attack: Sequence[RunFeatures],
+) -> list[RunFeatures]:
+    """Drop training runs nested in a held-out test capture.
+
+    Serial captures such as IoT-23's ``mirai-c_c`` include the later
+    ``mirai-c_c-filedownload`` (and ``okiru-attack`` sits inside ``okiru``).
+    Training on them leaks the test attack's cv_group/peers into the model.
+    """
+
+    groups = {run.cv_group for run in test_attack}
+    kept: list[RunFeatures] = []
+    for run in train_attack:
+        if run.cv_group in groups:
+            continue
+        nested = any(
+            run.entry.run.attacker_ip is not None
+            and run.entry.run.attacker_ip == test.entry.run.attacker_ip
+            and _runs_overlap(run, test)
+            for test in test_attack
+        )
+        if nested:
+            continue
+        kept.append(run)
+    return kept
+
+
 def _held_out_arm(
     spec: DetectorSpec,
     held_value: str,
@@ -1390,9 +1453,10 @@ def _held_out_arm(
     test_attack = [
         run for run in attack_runs if getattr(run, attribute) == held_value
     ]
-    train_attack = [
+    candidate_attack = [
         run for run in attack_runs if getattr(run, attribute) != held_value
     ]
+    train_attack = _nested_training_attacks(test_attack, candidate_attack)
     if not test_attack:
         return None
     threshold_fold = _hash_choice(held_value, len(benign_folds))
@@ -1410,6 +1474,11 @@ def _held_out_arm(
         "threshold_fold": threshold_fold,
         "test_fold": test_fold,
         "train_folds": train_folds,
+        "excluded_nested_runs": sorted(
+            run.run_id
+            for run in candidate_attack
+            if run.run_id not in {kept.run_id for kept in train_attack}
+        ),
     }
     if spec.heuristic is not None:
         result["heuristic"] = _evaluate_arm(
@@ -1505,13 +1574,18 @@ def _mean_present(values: Sequence[Any]) -> float | None:
     return float(np.mean(present)) if present else None
 
 
-def _aggregate_arms(arms: Sequence[dict], key: str) -> dict | None:
+def _aggregate_arms(
+    arms: Sequence[dict], key: str, required: Sequence[str] = ()
+) -> dict | None:
     values = [
         arm[key]
         for arm in arms
-        if isinstance(arm.get(key), dict)
-        and arm[key].get("status") == "ok"
-        and arm[key].get("recall") is not None
+        if all(
+            isinstance(arm.get(name), dict)
+            and arm[name].get("status") == "ok"
+            and arm[name].get("recall") is not None
+            for name in (key, *required)
+        )
     ]
     if not values:
         return None
@@ -1589,24 +1663,57 @@ def _loso(
             test_base = list(halves[test_half])
             if not calibration_base or not test_base:
                 continue
-            baseline = combine_baselines(
-                [
-                    contributions[run.run_id]
-                    for run in calibration_base
-                    if run.run_id in contributions
-                ],
+            half_contributions = [
+                (run.run_id, contributions[run.run_id])
+                for run in calibration_base
+                if run.run_id in contributions
+            ]
+            half_baseline = combine_baselines(
+                [contribution for _, contribution in half_contributions],
                 spec.empty_baseline,
             )
             rebuilt: dict[str, RunFeatures] = {}
-            for run in list(target_benign) + list(by_source_attack.get(source, [])):
-                rebuilt[run.run_id] = _build_features(
-                    spec,
-                    run.entry,
-                    baseline,
-                    seed,
-                    cap,
+
+            def _rebuild(
+                run: RunFeatures,
+                baseline,
+                note: str,
+                _rebuilt: dict[str, RunFeatures] = rebuilt,
+            ) -> RunFeatures:
+                cached = _rebuilt.get(run.run_id)
+                if cached is None or cached.baseline_note != note:
+                    cached = _build_features(
+                        spec, run.entry, baseline, seed, cap, note
+                    )
+                    _rebuilt[run.run_id] = cached
+                return cached
+
+            for run in list(test_base) + list(
+                by_source_attack.get(source, [])
+            ):
+                _rebuild(run, half_baseline, "target_calibration_half")
+            # Each calibration run is scored with a baseline that excludes its
+            # own contribution: fitting the target table on itself would leak
+            # that run's rarity into its own p-value.
+            calibration = []
+            for run in calibration_base:
+                others = [
+                    contribution
+                    for run_id, contribution in half_contributions
+                    if run_id != run.run_id
+                ]
+                baseline = combine_baselines(others, spec.empty_baseline)
+                calibration.append(
+                    _build_features(
+                        spec,
+                        run.entry,
+                        baseline,
+                        seed,
+                        cap,
+                        "target_calibration_half_leave_one_run_out",
+                    )
                 )
-            calibration = [rebuilt[run.run_id] for run in calibration_base]
+            rebuilt.update({run.run_id: run for run in calibration})
             test_benign = [rebuilt[run.run_id] for run in test_base]
             target_attack = [
                 rebuilt[run.run_id]
@@ -1696,15 +1803,20 @@ def _decision(
     probe: Mapping,
     lofo: Mapping,
     loso: Mapping,
+    no_volume: Mapping,
 ) -> dict:
     raw_pass = None
     if probe.get("available"):
         raw_pass = probe.get("sets", {}).get("raw", {}).get("pass")
     lofo_heuristic = _aggregate_arms(
-        list((lofo.get("families") or {}).values()), "heuristic"
+        list((lofo.get("families") or {}).values()),
+        "heuristic",
+        ("learned",),
     )
     lofo_learned = _aggregate_arms(
-        list((lofo.get("families") or {}).values()), "learned"
+        list((lofo.get("families") or {}).values()),
+        "learned",
+        ("heuristic",),
     )
     loso_heuristic = _aggregate_arms(
         [rotation for direction in loso.get("directions", []) for rotation in direction["rotations"]],
@@ -1737,6 +1849,12 @@ def _decision(
     elif spec.heuristic is None:
         recommendation = "insufficient-evidence"
         reason = "detector has no heuristic baseline to compare against"
+    elif no_volume.get("verdict") == "volume_dependent":
+        recommendation = "heuristic"
+        reason = (
+            "learned advantage disappears without volume features "
+            "(review focus 2)"
+        )
     elif raw_pass is True and lofo_wins and loso_wins:
         recommendation = "learned"
         reason = "probe, leave-one-family-out and leave-one-source-out all pass"
@@ -1760,6 +1878,7 @@ def _decision(
         "lofo_learned": lofo_learned,
         "loso_heuristic": loso_heuristic,
         "loso_learned": loso_learned,
+        "no_volume_verdict": no_volume.get("verdict"),
     }
 
 
@@ -1798,7 +1917,7 @@ def run_audit(
 
     warnings: list[str] = []
     entries = _load_entries(runs)
-    sources = _assign_roles(entries)
+    sources = _assign_roles(entries, detector)
 
     contributions: dict[str, object] = {}
     contributions_by_source: dict[str, list[tuple[str, object]]] = defaultdict(list)
@@ -1811,6 +1930,11 @@ def run_audit(
             (entry.run.run_id, contribution)
         )
 
+    pooled_benign = [
+        contribution
+        for per_source in contributions_by_source.values()
+        for _, contribution in per_source
+    ]
     run_features: dict[str, RunFeatures] = {}
     for entry in entries:
         if entry.role not in {"benign", "hard_negative", "attack"}:
@@ -1820,9 +1944,26 @@ def run_audit(
             for run_id, contribution in contributions_by_source[entry.source]
             if run_id != entry.run.run_id
         ]
-        baseline = combine_baselines(others, spec.empty_baseline)
+        if others:
+            baseline = combine_baselines(others, spec.empty_baseline)
+            note = "source_benign_leave_one_run_out"
+        elif pooled_benign:
+            # An attack-only environment has no benign history of its own.
+            # Pool the benign history of the other environments instead of
+            # leaving rarity features constant (which would be label-as-source)
+            # and record the substitution in every run report.
+            baseline = combine_baselines(pooled_benign, spec.empty_baseline)
+            note = "other_environments_pooled"
+        else:
+            baseline = spec.empty_baseline()
+            note = "empty"
+        if entry.run.kind == "attack" and note == "other_environments_pooled":
+            warnings.append(
+                f"{entry.run.run_id}: attack-only environment; rarity "
+                "baseline pooled from other environments"
+            )
         run_features[entry.run.run_id] = _build_features(
-            spec, entry, baseline, seed, max_windows_per_run
+            spec, entry, baseline, seed, max_windows_per_run, note
         )
 
     benign_runs = [
@@ -1996,7 +2137,12 @@ def run_audit(
             try:
                 scorer = lambda x: _heuristic_raw(spec, x)
                 learned_scorer = None
+                learned_calibration: list[RunFeatures] = []
                 if spec.learned is not None:
+                    # The learned scorer must not be thresholded on the same
+                    # benign windows it was trained on.
+                    learned_train = list(calibration[::2])
+                    learned_calibration = list(calibration[1::2])
                     hard_negative_ids = {
                         run.run_id for run in hard_negative_runs
                     }
@@ -2005,16 +2151,24 @@ def run_audit(
                         if run.entry.role == "attack"
                         and run.run_id not in hard_negative_ids
                     ]
-                    if spec.learned == "iforest":
+                    if not learned_calibration:
+                        warnings.append(
+                            "hard-negative: need >= 2 benign runs to train "
+                            "and calibrate the learned scorer on disjoint sets"
+                        )
+                    elif spec.learned == "iforest":
                         learned_scorer = _fit_learned(
-                            spec, _stack(calibration), None, seed
+                            spec, _stack(learned_train), None, seed
                         )
                     else:
-                        x_train = _stack(list(calibration) + other_attack)
+                        x_train = _stack(learned_train + other_attack)
                         y_train = np.concatenate(
                             [
                                 np.zeros(
-                                    sum(run.x.shape[0] for run in calibration),
+                                    sum(
+                                        run.x.shape[0]
+                                        for run in learned_train
+                                    ),
                                     dtype=int,
                                 ),
                                 *[run.labels for run in other_attack],
@@ -2029,7 +2183,7 @@ def run_audit(
                 if calibration_raw is not None:
                     calibrator = BenignCalibrator.fit(
                         calibration_raw,
-                        observed_days([run.entry.run for run in calibration]),
+                        _scaled_days(calibration),
                         f"{spec.detector}-hard-negative",
                     )
                     threshold = calibrator.threshold(budget)
@@ -2063,10 +2217,12 @@ def run_audit(
                             else None
                         )
                 if spec.learned is not None and learned_scorer is not None:
-                    learned_cal_raw = learned_scorer(_stack(calibration))
+                    learned_cal_raw = learned_scorer(
+                        _stack(learned_calibration)
+                    )
                     learned_cal = BenignCalibrator.fit(
                         learned_cal_raw,
-                        observed_days([run.entry.run for run in calibration]),
+                        _scaled_days(learned_calibration),
                         f"{spec.detector}-hard-negative-learned",
                     )
                     learned_alpha = 1.0 - learned_cal.threshold(budget)
@@ -2141,12 +2297,33 @@ def run_audit(
         },
     }
     if spec.learned is not None and lofo.get("families"):
-        full = _aggregate_arms(list(lofo["families"].values()), "learned")
-        novol = _aggregate_arms(list(lofo["families"].values()), "learned_no_volume")
-        heuristic = _aggregate_arms(list(lofo["families"].values()), "heuristic")
-        heuristic_novol = _aggregate_arms(
-            list(lofo["families"].values()), "heuristic_no_volume"
-        )
+        paired = [
+            arm
+            for arm in lofo["families"].values()
+            if all(
+                isinstance(arm.get(name), dict)
+                and arm[name].get("status") == "ok"
+                and arm[name].get("recall") is not None
+                for name in (
+                    "learned",
+                    "learned_no_volume",
+                    "heuristic",
+                    "heuristic_no_volume",
+                )
+            )
+        ]
+        full = _aggregate_arms(paired, "learned")
+        novol = _aggregate_arms(paired, "learned_no_volume")
+        heuristic = _aggregate_arms(paired, "heuristic")
+        heuristic_novol = _aggregate_arms(paired, "heuristic_no_volume")
+        if not paired:
+            no_volume["paired_families"] = []
+        else:
+            no_volume["paired_families"] = sorted(
+                family
+                for family, arm in lofo["families"].items()
+                if arm in paired
+            )
         no_volume["summary"] = {
             "learned_full": full,
             "learned_no_volume": novol,
@@ -2170,7 +2347,7 @@ def run_audit(
     else:
         no_volume["verdict"] = "insufficient"
 
-    decision = _decision(spec, probe, lofo, loso)
+    decision = _decision(spec, probe, lofo, loso, no_volume)
     warnings = list(dict.fromkeys(warnings))
 
     report = {
@@ -2204,6 +2381,8 @@ def run_audit(
                 "tool": entry.tool,
                 "kind": entry.run.kind,
                 "role": entry.role,
+                "environment_inferred": entry.environment_inferred,
+                "expected_detection": list(entry.run.expected_detection),
                 "qc_flags": list(entry.flags),
                 "windows": (
                     run_features[entry.run.run_id].x.shape[0]
@@ -2219,6 +2398,11 @@ def run_audit(
                     run_features[entry.run.run_id].sampled
                     if entry.run.run_id in run_features
                     else False
+                ),
+                "baseline_note": (
+                    run_features[entry.run.run_id].baseline_note
+                    if entry.run.run_id in run_features
+                    else None
                 ),
             }
             for entry in entries

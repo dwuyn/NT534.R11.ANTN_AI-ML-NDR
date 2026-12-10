@@ -1249,8 +1249,6 @@ def _build_parser() -> argparse.ArgumentParser:
     dataset_train.set_defaults(func=_cmd_dataset_train)
 
     # --- public-source commands (Task 3) ---------------------------------
-    from ndr.audit import DETECTORS as AUDIT_DETECTORS
-
     public_prep = subparsers.add_parser(
         "public-prep",
         help="materialize a labeled public source into run directories",
@@ -1273,7 +1271,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "audit",
         help="run the §6.4 environment, held-out and robustness audit",
     )
-    audit.add_argument("--detector", required=True, choices=sorted(AUDIT_DETECTORS))
+    audit.add_argument(
+        "--detector",
+        required=True,
+        choices=["D1", "D2", "D3", "D4", "D5", "D6", "D7"],
+    )
     audit.add_argument("--runs", nargs="+", required=True)
     audit.add_argument("--out", required=True)
     audit.add_argument("--folds", type=int, default=5)

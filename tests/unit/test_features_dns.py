@@ -5,6 +5,7 @@ import pytest
 from ndr.features.dns import (
     build_dns_snapshots,
     char_entropy,
+    clear_dns_feature_cache,
     compute_dns_features,
     lexical_text,
     parent_domain,
@@ -95,3 +96,17 @@ def test_build_dns_snapshots_drops_small_windows() -> None:
     assert snapshot.entity.src_ip == "10.0.0.1"
     assert snapshot.context["query_count"] == 10
     assert snapshot.snapshot_id == "fs-dns--180-300-10.0.0.1-example.com"
+
+
+def test_cached_query_metrics_preserve_features() -> None:
+    records = _records()
+    baseline = _baseline()
+    first = compute_dns_features(records, baseline, 0.0)
+    clear_dns_feature_cache()
+    second = compute_dns_features(records, baseline, 0.0)
+
+    assert first == second
+    # A second window over the same queries must hit the cache, not change
+    # values.
+    again = compute_dns_features(records, baseline, 0.0)
+    assert again == first

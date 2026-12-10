@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from datetime import datetime, timezone
+from functools import lru_cache
 from statistics import fmean
 from typing import TYPE_CHECKING, Iterable, Sequence
 
@@ -135,6 +136,39 @@ def _lexical_stats(query: str) -> dict[str, float]:
     }
 
 
+@lru_cache(maxsize=100_000)
+def _query_metrics(query: str) -> tuple[float, ...]:
+    """Per-query metrics shared by every overlapping window.
+
+    ``compute_dns_features`` runs once per 300 s window but a DNS row belongs
+    to five sliding windows; recomputing the lexical statistics for each
+    occurrence dominated D7 training/audit time. The values are identical to
+    the inline computations this replaces.
+    """
+
+    normalized = _normalize(query)
+    labels = query_labels(query)
+    lexical = _lexical_stats(query)
+    return (
+        float(len(normalized)),
+        float(len(labels)),
+        float(len(labels[0])) if labels else 0.0,
+        float(lexical["entropy"]),
+        float(lexical["unique_char_ratio"]),
+        float(lexical["digit_ratio"]),
+        float(lexical["vowel_ratio"]),
+        float(lexical["consonant_ratio"]),
+        float(lexical["dga_like"]),
+        subdomain_or_first_label(query),
+    )
+
+
+def clear_dns_feature_cache() -> None:
+    """Drop the per-query cache (tests and long-lived processes)."""
+
+    _query_metrics.cache_clear()
+
+
 def compute_dns_features(
     records: Sequence[DnsRecord],
     baseline: DnsBaselineProfile,
@@ -145,20 +179,17 @@ def compute_dns_features(
         raise ValueError("cannot compute dns features for an empty window")
 
     count = float(len(records))
-    lexical = [_lexical_stats(record.query) for record in records]
-    query_lengths = [len(_normalize(record.query)) for record in records]
-    label_counts = [len(query_labels(record.query)) for record in records]
-    first_label_lengths = [
-        len(query_labels(record.query)[0]) if query_labels(record.query) else 0
-        for record in records
-    ]
+    metrics = [_query_metrics(record.query) for record in records]
+    query_lengths = [row[0] for row in metrics]
+    label_counts = [row[1] for row in metrics]
+    first_label_lengths = [row[2] for row in metrics]
     answer_counts = [len(record.answers) for record in records]
     ttls = [fmean(record.ttls) if record.ttls else 0.0 for record in records]
-    subdomain_names = [subdomain_or_first_label(record.query) for record in records]
+    subdomain_names = [row[9] for row in metrics]
     unique_subdomains = float(len(set(subdomain_names)))
 
     query_len_mean = float(fmean(query_lengths))
-    entropy_mean = float(fmean(item["entropy"] for item in lexical))
+    entropy_mean = float(fmean(row[3] for row in metrics))
     query_rate = count / window_sec
     unique_subdomain_ratio = unique_subdomains / count
     parent = parent_domain(records[0].query)
@@ -175,15 +206,11 @@ def compute_dns_features(
         "first_label_len_mean": float(fmean(first_label_lengths)),
         "first_label_len_max": float(max(first_label_lengths)),
         "entropy_mean": entropy_mean,
-        "entropy_max": float(max(item["entropy"] for item in lexical)),
-        "unique_char_ratio_mean": float(
-            fmean(item["unique_char_ratio"] for item in lexical)
-        ),
-        "digit_ratio_mean": float(fmean(item["digit_ratio"] for item in lexical)),
-        "vowel_ratio_mean": float(fmean(item["vowel_ratio"] for item in lexical)),
-        "consonant_ratio_mean": float(
-            fmean(item["consonant_ratio"] for item in lexical)
-        ),
+        "entropy_max": float(max(row[3] for row in metrics)),
+        "unique_char_ratio_mean": float(fmean(row[4] for row in metrics)),
+        "digit_ratio_mean": float(fmean(row[5] for row in metrics)),
+        "vowel_ratio_mean": float(fmean(row[6] for row in metrics)),
+        "consonant_ratio_mean": float(fmean(row[7] for row in metrics)),
         "txt_ratio": sum(
             1 for record in records if record.qtype_name == "TXT"
         )
@@ -206,7 +233,7 @@ def compute_dns_features(
                 for name in subdomain_names
             )
         ),
-        "dga_like_score_mean": float(fmean(item["dga_like"] for item in lexical)),
+        "dga_like_score_mean": float(fmean(row[8] for row in metrics)),
         "tunnel_score": _clamp01(
             0.4 * min(query_len_mean / 60.0, 1.0)
             + 0.3 * min(entropy_mean / 5.0, 1.0)

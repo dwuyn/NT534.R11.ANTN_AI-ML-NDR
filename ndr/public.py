@@ -240,6 +240,7 @@ def prepare_public_source(source_dir: Path, out_dir: Path) -> dict:
     staging = Path(
         tempfile.mkdtemp(prefix=f".{out.name}-", dir=out.parent)
     )
+    moved: list[Path] = []
     try:
         for index, (raw_root, runs) in enumerate(grouped.items()):
             group_out = staging / f"group-{index}"
@@ -254,11 +255,15 @@ def prepare_public_source(source_dir: Path, out_dir: Path) -> dict:
                         f"{destination}: duplicate prepared run {run.run_id}"
                     )
                 shutil.move(str(source_dir_run), str(destination))
+                moved.append(destination)
         qc = qc_runs(out)
         write_qc(qc, out / "qc.json")
     except Exception:
         if not existed and out.exists():
             shutil.rmtree(out, ignore_errors=True)
+        else:
+            for destination in moved:
+                shutil.rmtree(destination, ignore_errors=True)
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)

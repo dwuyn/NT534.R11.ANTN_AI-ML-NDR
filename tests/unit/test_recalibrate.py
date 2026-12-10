@@ -199,3 +199,69 @@ def test_recalibrate_cli(tmp_path: Path) -> None:
             (out / "metadata.json").read_text(encoding="utf-8")
         ).threshold
     )
+
+
+def _target_dirs(corpus: Path) -> list[Path]:
+    return sorted(
+        path.parent
+        for path in corpus.glob("*/run.json")
+        if json.loads(path.read_text(encoding="utf-8"))["kind"] == "benign"
+    )
+
+
+def test_recalibrate_d7_round_trip_uses_flat_calibration_keys(
+    tmp_path: Path,
+) -> None:
+    from ndr.dns.train import train_dns
+    from ndr.splits import ordered_split
+    from ndr.synth.dns import generate_dns_corpus
+
+    corpus = tmp_path / "dns"
+    model = tmp_path / "model-d7"
+    generate_dns_corpus(corpus, seed=7, benign_runs=8, attack_runs=5)
+    train_dns(ordered_split(corpus), model, fp_budget_per_day=500.0)
+    target = _target_dirs(corpus)
+
+    metadata = recalibrate_model(
+        model, target, tmp_path / "d7-out", fp_budget_per_day=500.0
+    )
+
+    loaded = ModelMetadata.model_validate_json(
+        (tmp_path / "d7-out" / "metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata == loaded
+    assert loaded.calibration
+    assert all(isinstance(value, float) for value in loaded.calibration.values())
+    assert "lgbm_n_benign" in loaded.calibration
+    assert "heuristic_n_benign" in loaded.calibration
+    BenignCalibrator.load(tmp_path / "d7-out" / "calibration_lgbm.npz")
+    BenignCalibrator.load(tmp_path / "d7-out" / "calibration_heuristic.npz")
+
+
+def test_recalibrate_d5_round_trip_loads_every_level_calibrator(
+    tmp_path: Path,
+) -> None:
+    from ndr.beacon.train import train_beacon
+    from ndr.splits import ordered_split
+    from ndr.synth.beacon import generate_beacon_corpus
+
+    corpus = tmp_path / "beacon"
+    model = tmp_path / "model-d5"
+    generate_beacon_corpus(corpus, seed=7, benign_runs=10, attack_runs=6)
+    train_beacon(ordered_split(corpus), model, fp_budget_per_day=1000.0)
+    target = _target_dirs(corpus)
+
+    metadata = recalibrate_model(
+        model, target, tmp_path / "d5-out", fp_budget_per_day=1000.0
+    )
+
+    loaded = ModelMetadata.model_validate_json(
+        (tmp_path / "d5-out" / "metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata == loaded
+    assert all(isinstance(value, float) for value in loaded.calibration.values())
+    for level in ("suspicion", "confirmed"):
+        for component in ("heuristic", "iforest", "novelty"):
+            BenignCalibrator.load(
+                tmp_path / "d5-out" / f"calibration_{level}_{component}.npz"
+            )

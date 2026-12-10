@@ -204,24 +204,15 @@ def _write_metadata(
     training["fp_budget_per_day"] = float(budget)
     training["recalibrated_from"] = str(old_model)
     training["recalibrated_at"] = datetime.now(UTC).isoformat()
-    updated = metadata.model_copy(
-        update={"training": training, "created_at": datetime.now(UTC)}
+    updated = ModelMetadata.model_validate(
+        metadata.model_copy(
+            update={"training": training, "created_at": datetime.now(UTC)}
+        ).model_dump()
     )
     (out_dir / "metadata.json").write_text(
         updated.model_dump_json(indent=2), encoding="utf-8"
     )
     return updated
-
-
-def _calibrator_summary(
-    calibrator: BenignCalibrator, budget: float, components: int = 1
-) -> dict[str, float]:
-    summary = calibrator.summary(budget)
-    alpha = summary["alpha"]
-    summary["resolution_floor"] = float(
-        np.ceil(max(2, components) / alpha) if alpha > 0 else 0
-    )
-    return summary
 
 
 def _recalibrate_d1(
@@ -544,9 +535,16 @@ def _recalibrate_d7(
     )
     calibrator_lgbm.save(out_dir / "calibration_lgbm.npz")
     calibrator_heuristic.save(out_dir / "calibration_heuristic.npz")
-    calibration = dict(metadata.calibration)
-    calibration["lgbm"] = calibrator_lgbm.summary(budget)
-    calibration["heuristic"] = calibrator_heuristic.summary(budget)
+    calibration = {
+        f"lgbm_{key}": float(value)
+        for key, value in calibrator_lgbm.summary(budget).items()
+    }
+    calibration.update(
+        {
+            f"heuristic_{key}": float(value)
+            for key, value in calibrator_heuristic.summary(budget).items()
+        }
+    )
     calibration["threshold"] = float(threshold)
     metadata = metadata.model_copy(
         update={

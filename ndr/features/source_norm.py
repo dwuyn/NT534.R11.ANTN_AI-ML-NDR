@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -167,16 +168,17 @@ class SourceNormalizer:
             transformed[single, position] = (low[single] + 0.5) / total
             if not tied.any():
                 continue
-            unique, inverse = np.unique(data[tied], return_inverse=True)
-            draws = np.asarray(
-                [
-                    _tie_fraction(self.seed, name, float(value))
-                    for value in unique
-                ]
+            # Draw once per observation, uniformly inside its tied block.
+            # A value-keyed draw would map every duplicate to the same
+            # percentile, which the environment probe then reads as source
+            # leakage.
+            rng = np.random.default_rng(
+                self.seed ^ zlib.crc32(name.encode("utf-8"))
             )
-            transformed[tied, position] = (
-                low[tied]
-                + draws[inverse] * (high[tied] - low[tied])
+            positions = np.flatnonzero(tied)
+            draws = rng.random(positions.size)
+            transformed[positions, position] = (
+                low[positions] + draws
             ) / total
         return transformed
 
