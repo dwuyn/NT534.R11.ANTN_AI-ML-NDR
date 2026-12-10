@@ -72,14 +72,24 @@ def test_golden_window_features() -> None:
     assert features["parent_rarity"] == pytest.approx(0.0)
     assert features["subdomain_rarity_mean"] == pytest.approx(0.0)
     assert features["dga_like_score_mean"] == pytest.approx(0.472193, abs=1e-5)
+    assert features["non_ip_type_ratio"] == pytest.approx(1.0)
+    assert features["resolved_ratio"] == pytest.approx(0.0)
+    assert features["empty_answer_ratio"] == pytest.approx(0.0)
+    assert features["answer_ip_entropy"] == pytest.approx(0.0)
     assert features["tunnel_score"] == pytest.approx(0.36265, abs=1e-5)
 
 
 def test_query_normalization_helpers() -> None:
     assert parent_domain("a.b.Example.COM.") == "example.com"
-    assert subdomain("a.b.example.com") == "a.b"
-    assert lexical_text("www.google.com") == "www"
+    assert parent_domain("x.evil.co.uk") == "evil.co.uk"
+    assert parent_domain("a.b.example.com.au") == "example.com.au"
+    assert parent_domain("foo.bar.s3.amazonaws.com") == "bar.s3.amazonaws.com"
+    assert parent_domain("t.music.163.com") == "163.com"
     assert parent_domain("localhost") == "localhost"
+    assert subdomain("a.b.example.com") == "a.b"
+    assert subdomain("a.b.example.co.uk") == "a.b"
+    assert subdomain("example.com") == ""
+    assert lexical_text("www.google.com") == "www"
     assert char_entropy("") == 0.0
 
 
@@ -90,7 +100,7 @@ def test_build_dns_snapshots_drops_small_windows() -> None:
     assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
-    assert snapshot.feature_set_version == "v0.4.0"
+    assert snapshot.feature_set_version == "v0.5.0"
     assert snapshot.entity.type == "host_domain"
     assert snapshot.entity.domain == "example.com"
     assert snapshot.entity.src_ip == "10.0.0.1"
@@ -110,3 +120,72 @@ def test_cached_query_metrics_preserve_features() -> None:
     # values.
     again = compute_dns_features(records, baseline, 0.0)
     assert again == first
+
+
+def _record(**overrides) -> DnsRecord:
+    values = dict(
+        ts=0.0,
+        uid="C0",
+        orig_h="10.0.0.1",
+        orig_p=1234,
+        resp_h="10.0.0.2",
+        resp_p=53,
+        proto="udp",
+        query="abcdefghij.example.com",
+        qtype_name="A",
+        rcode_name="NOERROR",
+        answers=("192.0.2.1",),
+        ttls=(300.0,),
+    )
+    values.update(overrides)
+    return DnsRecord(**values)
+
+
+def test_registered_domain_groups_multi_label_suffixes() -> None:
+    a = [_record(uid=f"a{index}", query=f"x{index}.a.example.co.uk") for index in range(5)]
+    b = [_record(uid=f"b{index}", query=f"y{index}.example.co.uk") for index in range(5)]
+    other = [_record(uid=f"o{index}", query=f"z{index}.other.co.uk") for index in range(5)]
+
+    snapshots = build_dns_snapshots(a + b + other, _baseline(), min_events=5)
+    domains = {snapshot.entity.domain for snapshot in snapshots}
+    assert domains == {"example.co.uk", "other.co.uk"}
+    example = max(
+        (item for item in snapshots if item.entity.domain == "example.co.uk"),
+        key=lambda item: item.context["query_count"],
+    )
+    assert example.context["query_count"] >= 5
+
+
+def test_local_and_reverse_dns_are_not_tunnel_candidates() -> None:
+    records = [
+        _record(uid="m0", resp_p=5355, query="mitacs-pc6"),
+        _record(uid="m1", query="host.local"),
+        _record(uid="m2", query="1.0.0.10.in-addr.arpa"),
+        _record(uid="m3", query="localhost"),
+    ]
+    assert build_dns_snapshots(records, _baseline(), min_events=1) == []
+
+
+def test_answer_ip_entropy_and_resolution_features() -> None:
+    records = [
+        _record(uid="a0", answers=("192.0.2.1",)),
+        _record(uid="a1", answers=("192.0.2.2",)),
+        _record(uid="a2", answers=("192.0.2.3",)),
+        _record(uid="a3", answers=(), rcode_name="NXDOMAIN", qtype_name="TXT"),
+    ]
+
+    features = compute_dns_features(records, _baseline(), 0.0)
+    assert features["resolved_ratio"] == pytest.approx(0.75)
+    assert features["empty_answer_ratio"] == pytest.approx(0.0)
+    assert features["non_ip_type_ratio"] == pytest.approx(0.25)
+    assert features["answer_ip_entropy"] == pytest.approx(1.0)
+
+
+def test_empty_answer_ratio_counts_noerror_without_answers() -> None:
+    records = [
+        _record(uid="e0", answers=(), qtype_name="TXT"),
+        _record(uid="e1", answers=("192.0.2.1",)),
+    ]
+    features = compute_dns_features(records, _baseline(), 0.0)
+    assert features["empty_answer_ratio"] == pytest.approx(0.5)
+    assert features["resolved_ratio"] == pytest.approx(0.5)

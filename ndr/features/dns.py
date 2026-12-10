@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
 from statistics import fmean
 from typing import TYPE_CHECKING, Iterable, Sequence
+
+from publicsuffix2 import PublicSuffixList
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
@@ -24,7 +27,7 @@ from ndr.zeek import DnsRecord
 if TYPE_CHECKING:
     from ndr.features.dns_baseline import DnsBaselineProfile
 
-DNS_FEATURE_SET_VERSION = "v0.4.0"
+DNS_FEATURE_SET_VERSION = "v0.5.0"
 
 DNS_FEATURE_NAMES: tuple[str, ...] = (
     "query_count",
@@ -46,6 +49,10 @@ DNS_FEATURE_NAMES: tuple[str, ...] = (
     "txt_ratio",
     "null_ratio",
     "nxdomain_ratio",
+    "non_ip_type_ratio",
+    "resolved_ratio",
+    "empty_answer_ratio",
+    "answer_ip_entropy",
     "answer_count_mean",
     "ttl_mean",
     "interval_cv",
@@ -56,6 +63,8 @@ DNS_FEATURE_NAMES: tuple[str, ...] = (
 )
 
 VOWELS = frozenset("aeiou")
+NON_TUNNEL_SUFFIXES = frozenset({"arpa", "local"})
+_PSL = PublicSuffixList()
 
 
 def _normalize(query: str) -> str:
@@ -69,18 +78,55 @@ def query_labels(query: str) -> list[str]:
     return [label for label in _normalize(query).split(".") if label]
 
 
+@lru_cache(maxsize=200_000)
 def parent_domain(query: str) -> str:
+    """Registered domain (eTLD+1) of ``query``.
+
+    The public-suffix list keeps multi-label suffixes such as ``co.uk`` and
+    private suffixes such as ``s3.amazonaws.com`` from merging unrelated
+    domains into one window; the old last-two-labels rule did exactly that.
+    """
+
     labels = query_labels(query)
     if len(labels) < 2:
         return _normalize(query)
+    registered = _PSL.get_sld(_normalize(query), strict=False)
+    if registered:
+        return registered.lower()
     return ".".join(labels[-2:])
 
 
 def subdomain(query: str) -> str:
     labels = query_labels(query)
-    if len(labels) <= 2:
+    parent = parent_domain(query).split(".")
+    if len(labels) <= len(parent):
         return ""
-    return ".".join(labels[:-2])
+    return ".".join(labels[: -len(parent)])
+
+
+def is_tunnel_candidate(query: str) -> bool:
+    """Whether a query can belong to a DNS tunnel at all.
+
+    Single-label names (LLMNR/mDNS/NetBIOS), reverse lookups (``.arpa``) and
+    link-local names (``.local``) cannot be attacker-controlled tunnel domains;
+    keeping them only inflates benign windows with local noise.
+    """
+
+    if len(query_labels(query)) < 2:
+        return False
+    parent = parent_domain(query).split(".")
+    return parent[-1] not in NON_TUNNEL_SUFFIXES
+
+
+def dns_candidates(records: Iterable[DnsRecord]) -> Iterable[DnsRecord]:
+    """DNS records that can carry a tunnel: port 53, routable query name."""
+
+    for record in records:
+        if record.resp_p != 53:
+            continue
+        if not is_tunnel_candidate(record.query):
+            continue
+        yield record
 
 
 def lexical_text(query: str) -> str:
@@ -168,6 +214,16 @@ def clear_dns_feature_cache() -> None:
     """Drop the per-query cache (tests and long-lived processes)."""
 
     _query_metrics.cache_clear()
+    parent_domain.cache_clear()
+
+
+@lru_cache(maxsize=100_000)
+def _is_ip(answer: str) -> bool:
+    try:
+        ipaddress.ip_address(answer)
+    except ValueError:
+        return False
+    return True
 
 
 def compute_dns_features(
@@ -188,6 +244,37 @@ def compute_dns_features(
     ttls = [fmean(record.ttls) if record.ttls else 0.0 for record in records]
     subdomain_names = [row[9] for row in metrics]
     unique_subdomains = float(len(set(subdomain_names)))
+    non_ip_types = sum(
+        1 for record in records if record.qtype_name not in {"A", "AAAA"}
+    )
+    resolved = sum(
+        1
+        for record in records
+        if record.rcode_name == "NOERROR" and record.answers
+    )
+    empty_answers = sum(
+        1
+        for record in records
+        if record.rcode_name == "NOERROR" and not record.answers
+    )
+    answer_ips = [
+        answer
+        for record in records
+        if record.qtype_name in {"A", "AAAA"}
+        for answer in record.answers
+        if _is_ip(answer)
+    ]
+    distinct_ips = set(answer_ips)
+    if distinct_ips:
+        counts = Counter(answer_ips)
+        total_ips = float(len(answer_ips))
+        entropy = -sum(
+            (count / total_ips) * math.log2(count / total_ips)
+            for count in counts.values()
+        )
+        answer_ip_entropy = entropy / math.log2(max(2, len(distinct_ips)))
+    else:
+        answer_ip_entropy = 0.0
 
     query_len_mean = float(fmean(query_lengths))
     entropy_mean = float(fmean(row[3] for row in metrics))
@@ -224,6 +311,10 @@ def compute_dns_features(
             1 for record in records if record.rcode_name == "NXDOMAIN"
         )
         / count,
+        "non_ip_type_ratio": non_ip_types / count,
+        "resolved_ratio": resolved / count,
+        "empty_answer_ratio": empty_answers / count,
+        "answer_ip_entropy": _clamp01(answer_ip_entropy),
         "answer_count_mean": float(fmean(answer_counts)),
         "ttl_mean": float(fmean(ttls)),
         "interval_cv": interval_cv([record.ts for record in records]),
@@ -263,7 +354,7 @@ def build_dns_snapshots(
         (
             pair
             for pair in group_dns_windows(
-                records, window_sec=window_sec, hop_sec=hop_sec
+                dns_candidates(records), window_sec=window_sec, hop_sec=hop_sec
             )
             if len(pair[1]) >= min_events
         ),

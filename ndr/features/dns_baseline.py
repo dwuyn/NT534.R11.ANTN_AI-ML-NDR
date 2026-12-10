@@ -70,6 +70,7 @@ class DnsBaselineProfile:
 def build_raw_dns_profile(records: Iterable[DnsRecord]) -> DnsBaselineProfile:
     from ndr.features.dns import (
         DNS_FEATURE_SET_VERSION,
+        dns_candidates,
         parent_domain,
         subdomain_or_first_label,
     )
@@ -77,7 +78,7 @@ def build_raw_dns_profile(records: Iterable[DnsRecord]) -> DnsBaselineProfile:
     parent_counts: dict[str, int] = {}
     subdomain_counts: dict[str, int] = {}
     total = 0
-    for record in records:
+    for record in dns_candidates(records):
         parent = parent_domain(record.query)
         subdomain = subdomain_or_first_label(record.query)
         parent_counts[parent] = parent_counts.get(parent, 0) + 1
