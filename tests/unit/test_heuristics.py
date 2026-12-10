@@ -25,9 +25,14 @@ def test_scan_contributions_values() -> None:
         "scan_unique_hosts": 0,
         "scan_failed_ratio": 0.5,
         "scan_syn_ratio": 1.0,
-        "scan_new_host_ratio": 0.0,
+        "scan_fanout_shape": 2.0,
+        "scan_novel_dst_ratio": 0.25,
+        "scan_trw_alert": 0.5,
     }
-    assert raw_score(scan_contributions(f)) == pytest.approx(math.log(100) + 1.0 + 1.0)
+    contributions = scan_contributions(f)
+    assert contributions["scan_fanout_shape"] == pytest.approx(2.0)
+    assert contributions["scan_trw_alert"] == pytest.approx(1.5)
+    assert raw_score(contributions) == pytest.approx(1.0 + 1.0 + 2.0 + 0.25 + 1.5)
 
 
 def test_brute_guard() -> None:

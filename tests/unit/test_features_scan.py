@@ -42,7 +42,7 @@ def _records() -> list[ConnRecord]:
 
 def _baseline() -> BaselineProfile:
     return BaselineProfile(
-        feature_set_version="v0.4.0",
+        feature_set_version="v0.6.0",
         port_counts={80: 100, 443: 100},
         total_conns=200,
         num_ports=2,
@@ -61,10 +61,105 @@ def test_golden_scan_window_features() -> None:
     assert features["scan_port_entropy"] == pytest.approx(
         0.5 * math.log2(6) + 0.5 * math.log2(12)
     )
+    assert features["scan_host_entropy"] == pytest.approx(1.0)
+    assert features["scan_port_entropy_norm"] == pytest.approx(
+        (0.5 * math.log2(6) + 0.5 * math.log2(12)) / math.log2(12)
+    )
+    assert features["scan_host_entropy_norm"] == pytest.approx(1.0 / math.log2(12))
+    assert features["scan_ports_per_host"] == pytest.approx(9 / 2)
+    assert features["scan_hosts_per_port"] == pytest.approx(2 / 9)
+    assert features["scan_fanout_shape"] == pytest.approx(
+        (0.5 * math.log2(6) + 0.5 * math.log2(12)) / math.log2(12)
+        + 1.0 / math.log2(12)
+        + math.log1p(9 / 2)
+    )
     assert features["scan_rate"] == pytest.approx(12 / 300)
     assert features["scan_interval_cv"] == pytest.approx(0)
-    assert features["scan_new_host_ratio"] == pytest.approx(0.5)
-    assert features["scan_service_null_ratio"] == pytest.approx(0.75)
+    assert features["scan_novel_dst_ratio"] == pytest.approx(0.5)
+    assert features["scan_no_payload_ratio"] == pytest.approx(0.75)
+    # First contact with 10.0.0.3 is a REJ failure; 10.0.0.2 is known from
+    # the benign baseline and does not update the walk.
+    assert features["scan_trw_llr"] == pytest.approx(math.log(4))
+    assert features["scan_trw_alert"] == pytest.approx(math.log(4) / math.log(99))
+
+
+def test_rst_after_data_is_not_a_failure() -> None:
+    records = [
+        ConnRecord(
+            ts=float(index),
+            uid=f"R{index}",
+            orig_h="10.0.0.1",
+            orig_p=50000 + index,
+            resp_h="10.0.0.2",
+            resp_p=443,
+            proto="tcp",
+            service="ssl",
+            duration=2.0,
+            orig_bytes=500,
+            resp_bytes=900,
+            orig_pkts=3,
+            resp_pkts=4,
+            conn_state="RSTO" if index % 2 else "RSTR",
+        )
+        for index in range(12)
+    ]
+    features = compute_scan_features(records, _baseline())
+    assert features["scan_failed_ratio"] == 0.0
+
+
+def test_trw_counts_first_contact_only() -> None:
+    records = [
+        ConnRecord(
+            ts=index * 6.0,
+            uid=f"T{index}",
+            orig_h="10.0.0.9",
+            orig_p=50000 + index,
+            resp_h="10.0.0.50",
+            resp_p=443,
+            proto="tcp",
+            service=None,
+            duration=None,
+            orig_bytes=0,
+            resp_bytes=0,
+            orig_pkts=0,
+            resp_pkts=0,
+            conn_state="S0",
+        )
+        for index in range(60)
+    ]
+    snapshots = build_scan_snapshots(records, _baseline(), min_events=10)
+    assert snapshots
+    # Repeated probes of the same dead destination are ignored by the walk.
+    assert all(
+        snapshot.features["scan_trw_llr"] == pytest.approx(math.log(4))
+        for snapshot in snapshots
+    )
+
+
+def test_trw_accumulates_horizontal_scan() -> None:
+    records = [
+        ConnRecord(
+            ts=index * 2.0,
+            uid=f"H{index}",
+            orig_h="10.0.0.9",
+            orig_p=50000 + index,
+            resp_h=f"10.0.1.{index}",
+            resp_p=445,
+            proto="tcp",
+            service=None,
+            duration=None,
+            orig_bytes=0,
+            resp_bytes=0,
+            orig_pkts=0,
+            resp_pkts=0,
+            conn_state="S0",
+        )
+        for index in range(60)
+    ]
+    snapshots = build_scan_snapshots(records, _baseline(), min_events=10)
+    assert snapshots
+    assert snapshots[-1].features["scan_trw_llr"] > snapshots[0].features["scan_trw_llr"]
+    assert snapshots[-1].features["scan_trw_alert"] == pytest.approx(1.0)
 
 
 def test_build_scan_snapshots_entity_and_min_events() -> None:
@@ -77,7 +172,7 @@ def test_build_scan_snapshots_entity_and_min_events() -> None:
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
     assert snapshot.snapshot_id == "fs-scan-720-300-10.0.0.1"
-    assert snapshot.feature_set_version == "v0.5.0"
+    assert snapshot.feature_set_version == "v0.6.0"
     assert snapshot.window.size_sec == 300
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"

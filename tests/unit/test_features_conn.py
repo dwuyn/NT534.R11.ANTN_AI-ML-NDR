@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from ndr.contracts import FeatureSnapshot
@@ -41,7 +43,7 @@ def _records() -> list[ConnRecord]:
 
 def _baseline() -> BaselineProfile:
     return BaselineProfile(
-        feature_set_version="v0.1.0",
+        feature_set_version="v0.3.0",
         port_counts={80: 10, 443: 10},
         total_conns=20,
         num_ports=2,
@@ -51,24 +53,45 @@ def _baseline() -> BaselineProfile:
 
 def test_golden_window_features() -> None:
     features = compute_conn_features(_records(), _baseline())
-    assert features["conn_count"] == pytest.approx(20)
-    assert features["unique_dst_hosts"] == pytest.approx(1)
-    assert features["unique_dst_ports"] == pytest.approx(2)
+    assert features["dst_host_diversity"] == pytest.approx(0)
+    assert features["dst_port_diversity"] == pytest.approx(1 / math.log2(20))
     assert features["failed_ratio"] == pytest.approx(0)
     assert features["syn_only_ratio"] == pytest.approx(0)
-    assert features["bytes_out"] == pytest.approx(2000)
-    assert features["bytes_in"] == pytest.approx(4000)
+    assert features["bytes_out_per_conn"] == pytest.approx(100)
+    assert features["bytes_in_per_conn"] == pytest.approx(200)
     assert features["bytes_ratio"] == pytest.approx(2000 / 4001)
     assert features["bytes_per_pkt"] == pytest.approx(75)
-    assert features["duration_mean"] == pytest.approx(1)
-    assert features["duration_std"] == pytest.approx(0)
-    assert features["port_entropy"] == pytest.approx(1)
-    assert features["dst_port_rarity"] == pytest.approx(1)
-    assert features["host_pair_novelty_ratio"] == pytest.approx(0)
-    assert features["scan_rate"] == pytest.approx(20 / 300)
-    assert features["scan_interval_cv"] == pytest.approx(0)
-    assert features["unique_dst_ports_per_host"] == pytest.approx(2)
+    assert features["duration_cv"] == pytest.approx(0)
     assert features["service_null_ratio"] == pytest.approx(0)
+    assert features["scan_interval_cv"] == pytest.approx(0)
+
+
+def test_sparse_window_is_not_a_ratio_outlier() -> None:
+    single = compute_conn_features(_records()[:1], _baseline())
+    assert single["dst_host_diversity"] == 0.0
+    assert single["dst_port_diversity"] == 0.0
+    repeated = compute_conn_features(_records()[:10], _baseline())
+    assert repeated["dst_host_diversity"] == 0.0
+
+
+def test_feature_names_are_scale_free() -> None:
+    from ndr.features.conn import FEATURE_NAMES
+
+    # No absolute volume/rate feature may appear in a public-trained model.
+    forbidden = {
+        "conn_count",
+        "unique_dst_hosts",
+        "unique_dst_ports",
+        "bytes_out",
+        "bytes_in",
+        "duration_mean",
+        "duration_std",
+        "scan_rate",
+        "dst_port_rarity",
+        "host_pair_novelty_ratio",
+        "port_entropy",
+    }
+    assert not forbidden & set(FEATURE_NAMES)
 
 
 def test_port_entropy_edges() -> None:
@@ -102,8 +125,31 @@ def test_missing_durations_are_zero() -> None:
         for index in range(20)
     ]
     features = compute_conn_features(records, _baseline())
-    assert features["duration_mean"] == 0.0
-    assert features["duration_std"] == 0.0
+    assert features["duration_cv"] == 0.0
+
+
+def test_rst_after_data_is_not_a_failure() -> None:
+    records = [
+        ConnRecord(
+            ts=float(index),
+            uid=f"R{index}",
+            orig_h="10.0.0.1",
+            orig_p=50000 + index,
+            resp_h="10.0.0.2",
+            resp_p=443,
+            proto="tcp",
+            service="ssl",
+            duration=2.0,
+            orig_bytes=500,
+            resp_bytes=900,
+            orig_pkts=3,
+            resp_pkts=4,
+            conn_state="RSTO",
+        )
+        for index in range(20)
+    ]
+    features = compute_conn_features(records, _baseline())
+    assert features["failed_ratio"] == 0.0
 
 
 def test_build_snapshots_min_events_and_sliding_windows() -> None:
@@ -115,7 +161,7 @@ def test_build_snapshots_min_events_and_sliding_windows() -> None:
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 5
     for snapshot in snapshots:
         assert isinstance(snapshot, FeatureSnapshot)
-        assert snapshot.feature_set_version == "v0.2.0"
+        assert snapshot.feature_set_version == "v0.3.0"
         assert snapshot.entity.src_ip == "10.0.0.1"
         assert snapshot.window.size_sec == 300
         assert snapshot.context["conn_count"] == 20

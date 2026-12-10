@@ -351,27 +351,27 @@ DETECTORS: dict[str, DetectorSpec] = {
         feature_names=CONN_FEATURE_NAMES,
         feature_set_version=CONN_FEATURE_SET_VERSION,
         env_features=(
-            "conn_count",
-            "unique_dst_hosts",
-            "unique_dst_ports",
-            "bytes_out",
-            "bytes_in",
+            "dst_host_diversity",
+            "dst_port_diversity",
+            "bytes_out_per_conn",
+            "bytes_in_per_conn",
             "bytes_ratio",
             "bytes_per_pkt",
-            "duration_mean",
-            "duration_std",
-            "dst_port_rarity",
-            "host_pair_novelty_ratio",
-            "scan_rate",
         ),
-        volume_features=("conn_count", "bytes_out", "bytes_in", "scan_rate"),
+        # Scale-free by construction: the public feature set carries no
+        # absolute volume/rate term, so a volume-only win is impossible.
+        volume_features=(),
         heuristic=None,
         guard=lambda f: True,
         build=_build_conn,
         baseline=_conn_baseline,
         empty_baseline=lambda: build_raw_profile([]),
         learned="iforest",
-        notes="iforest is the production scorer; no heuristic baseline exists",
+        notes=(
+            "iforest is the production scorer; no heuristic baseline exists. "
+            "Features are per-connection ratios (v0.3.0) so the environment "
+            "probe can pass without per-source rank tables."
+        ),
     ),
     "D2": DetectorSpec(
         detector="D2",
@@ -385,16 +385,21 @@ DETECTORS: dict[str, DetectorSpec] = {
         env_features=(
             "scan_unique_ports",
             "scan_unique_hosts",
+            "scan_port_entropy",
+            "scan_host_entropy",
             "scan_rate",
-            "scan_new_host_ratio",
         ),
-        volume_features=("scan_unique_ports", "scan_unique_hosts", "scan_rate"),
+        volume_features=("scan_rate",),
         heuristic=lambda f: raw_score(scan_contributions(f)),
         guard=scan_guard,
         build=_build_scan,
         baseline=_conn_baseline,
         empty_baseline=lambda: build_raw_profile([]),
-        default_fp_budget_per_day=1.0,
+        learned="iforest",
+        notes=(
+            "TRW first-contact walk + corrected RSTO/RSTR failure + scale-free "
+            "fan-out (v0.6.0); iforest is audited only as the learned arm."
+        ),
     ),
     "D3": DetectorSpec(
         detector="D3",

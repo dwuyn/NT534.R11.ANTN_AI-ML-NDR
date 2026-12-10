@@ -21,13 +21,18 @@ DNS_GUARD_THRESHOLD = 10
 
 
 def scan_contributions(f: Mapping[str, float]) -> dict[str, float]:
-    """D2 terms: ``log1p(ports) + log1p(hosts) + 2·failed + syn + new_host``."""
+    """D2 terms: fan-out shape + 2·failed + syn + novelty + 3·TRW alert.
+
+    Scale-free fan-out replaces the old ``log1p(unique_ports/hosts)`` counts,
+    which ranked a busy benign host above a vertical scanner. The TRW term is
+    the sequential-test evidence bounded at the paper's alert threshold.
+    """
     return {
-        "scan_unique_ports": math.log1p(f["scan_unique_ports"]),
-        "scan_unique_hosts": math.log1p(f["scan_unique_hosts"]),
+        "scan_fanout_shape": 1.0 * f["scan_fanout_shape"],
         "scan_failed_ratio": 2.0 * f["scan_failed_ratio"],
         "scan_syn_ratio": 1.0 * f["scan_syn_ratio"],
-        "scan_new_host_ratio": 1.0 * f["scan_new_host_ratio"],
+        "scan_novel_dst_ratio": 1.0 * f["scan_novel_dst_ratio"],
+        "scan_trw_alert": 3.0 * f["scan_trw_alert"],
     }
 
 

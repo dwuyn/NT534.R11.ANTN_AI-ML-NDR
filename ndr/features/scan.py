@@ -1,20 +1,50 @@
-"""D2 port-scan features for connection windows."""
+"""D2 port-scan features for connection windows.
+
+The window counts answer *what happened in five minutes*; they are
+environment-scale proxies on their own (a /16 makes every destination look
+seen, a busy proxy looks like a scanner). Two additions make the score
+transferable:
+
+* **TRW sequential test** (Jung, Paxson, Berger, Balakrishnan, IEEE S&P 2004)
+  over first contacts only — repeats of the same destination, even on other
+  ports, carry no evidence, and a failure is a handshake failure or a reset
+  with no payload (Zeek's scan policy), not an ordinary reset teardown.
+* **Scale-free fan-out shape** — normalized port/host entropy plus the
+  TAPS-style ``max(ports/host, hosts/port)`` ratio, instead of raw unique
+  counts, so a vertical and a horizontal scan look alike regardless of the
+  address space.
+
+The benign first-contact success probability ``theta0`` comes from the
+leave-one-run-out benign baseline, the only environment-dependent parameter
+of the walk.
+"""
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
-from ndr.features.baseline import BaselineProfile
-from ndr.features.conn import interval_cv, port_entropy
+from ndr.features.baseline import (
+    FIRST_CONTACT_HORIZON_SECONDS,
+    BaselineProfile,
+)
+from ndr.features.conn import interval_cv, is_failed_conn, port_entropy
 from ndr.features.windows import group_windows, select_window_pairs, window_type
 from ndr.zeek import ConnRecord
 
 SCAN_WINDOW_SECONDS = 300
 SCAN_WINDOW_HOP_SECONDS = 60
 SCAN_MIN_EVENTS = 10
-SCAN_FEATURE_SET_VERSION = "v0.5.0"
+SCAN_FEATURE_SET_VERSION = "v0.6.0"
+
+#: TRW steps: a failure multiplies the likelihood ratio by
+#: (1-theta1)/(1-theta0), a success by theta1/theta0.  The alert bound is the
+#: paper's ``(1-beta)/alpha`` for ``alpha = beta = 0.01``.
+TRW_SCANNER_SUCCESS = 0.2
+TRW_ALERT_LLR = math.log((1.0 - 0.01) / 0.01)
 
 SCAN_FEATURE_NAMES: tuple[str, ...] = (
     "scan_unique_ports",
@@ -22,43 +52,195 @@ SCAN_FEATURE_NAMES: tuple[str, ...] = (
     "scan_failed_ratio",
     "scan_syn_ratio",
     "scan_port_entropy",
+    "scan_host_entropy",
+    "scan_port_entropy_norm",
+    "scan_host_entropy_norm",
+    "scan_ports_per_host",
+    "scan_hosts_per_port",
+    "scan_fanout_shape",
     "scan_rate",
     "scan_interval_cv",
-    "scan_new_host_ratio",
-    "scan_service_null_ratio",
+    "scan_novel_dst_ratio",
+    "scan_no_payload_ratio",
+    "scan_trw_llr",
+    "scan_trw_alert",
 )
 
-FAILED_STATES = frozenset({"S0", "REJ", "RSTO", "RSTR"})
+
+@dataclass
+class ScanTracker:
+    """Per-source streaming state: first-contact walk and destination novelty."""
+
+    theta0: float = 0.8
+    horizon_seconds: float = FIRST_CONTACT_HORIZON_SECONDS
+    llr: float = 0.0
+    last_seen: dict[str, float] = field(default_factory=dict)
+    first_seen: dict[str, float] = field(default_factory=dict)
+    seeded: set[str] = field(default_factory=set)
+    frontier: float | None = None
+
+    @classmethod
+    def from_baseline(cls, baseline: BaselineProfile) -> "ScanTracker":
+        return cls(
+            theta0=baseline.first_contact_success(),
+            seeded=set(baseline.dst_host_counts),
+        )
+
+    def observe(self, records: Sequence[ConnRecord], end_ts: float) -> None:
+        """Consume the newly observed slice and update the walk.
+
+        ``group_windows`` emits a source's windows in increasing end order, so
+        everything at or after the previous end is exactly the new 60 s slice.
+        """
+
+        frontier = self.frontier
+        fail_step = math.log(
+            (1.0 - TRW_SCANNER_SUCCESS) / (1.0 - self.theta0)
+        )
+        success_step = math.log(TRW_SCANNER_SUCCESS / self.theta0)
+        last_seen = self.last_seen
+        for record in records:
+            if frontier is not None and record.ts < frontier:
+                continue
+            destination = record.resp_h
+            previous = last_seen.get(destination)
+            if previous is None or record.ts - previous > self.horizon_seconds:
+                self.first_seen.setdefault(destination, record.ts)
+                if destination not in self.seeded:
+                    if is_failed_conn(record):
+                        self.llr += fail_step
+                    else:
+                        self.llr += success_step
+            last_seen[destination] = record.ts
+        self.frontier = end_ts
+
+    def novel_dst_ratio(
+        self, records: Sequence[ConnRecord], window_start: float
+    ) -> float:
+        """Fraction of the window's destinations first contacted in the window."""
+
+        destinations = {record.resp_h for record in records}
+        if not destinations:
+            return 0.0
+        novel = sum(
+            1
+            for destination in destinations
+            if destination not in self.seeded
+            and self.first_seen.get(destination, -math.inf) >= window_start
+        )
+        return novel / len(destinations)
+
+
+def _normalized_entropy(count: int, entropy: float) -> float:
+    if count <= 1:
+        return 0.0
+    return entropy / math.log2(count)
 
 
 def compute_scan_features(
     records: Sequence[ConnRecord],
     baseline: BaselineProfile,
     window_sec: int = SCAN_WINDOW_SECONDS,
+    trw_llr: float | None = None,
+    novel_dst_ratio: float | None = None,
 ) -> dict[str, float]:
+    """Feature dict for one source window.
+
+    ``trw_llr``/``novel_dst_ratio`` come from the streaming
+    :class:`ScanTracker` in :func:`build_scan_snapshots`; a direct call without
+    history falls back to a fresh walk over the window and the benign baseline.
+    """
+
     if not records:
         raise ValueError("cannot compute scan features for an empty window")
 
+    if trw_llr is None or novel_dst_ratio is None:
+        tracker = ScanTracker.from_baseline(baseline)
+        end = max(record.ts for record in records)
+        tracker.observe(records, end)
+        if trw_llr is None:
+            trw_llr = tracker.llr
+        if novel_dst_ratio is None:
+            novel_dst_ratio = tracker.novel_dst_ratio(
+                records, min(record.ts for record in records)
+            )
+
     count = float(len(records))
-    unique_hosts = {record.resp_h for record in records}
-    new_hosts = sum(1 for record in records if record.resp_h not in baseline.dst_host_counts)
-    failed = sum(1 for record in records if record.conn_state in FAILED_STATES)
+    hosts = {record.resp_h for record in records}
+    ports = {record.resp_p for record in records}
+    failed = sum(1 for record in records if is_failed_conn(record))
     syn_only = sum(1 for record in records if record.conn_state == "S0")
+    port_bits = port_entropy([record.resp_p for record in records])
+    host_bits = port_entropy([record.resp_h for record in records])
+    port_norm = _normalized_entropy(len(records), port_bits)
+    host_norm = _normalized_entropy(len(records), host_bits)
+    ports_per_host = len(ports) / max(1, len(hosts))
+    hosts_per_port = len(hosts) / max(1, len(ports))
+    fanout_shape = (
+        port_norm
+        + host_norm
+        + math.log1p(max(ports_per_host, hosts_per_port))
+    )
+    alert = min(1.0, max(0.0, float(trw_llr)) / TRW_ALERT_LLR)
 
     return {
-        "scan_unique_ports": float(len({record.resp_p for record in records})),
-        "scan_unique_hosts": float(len(unique_hosts)),
+        "scan_unique_ports": float(len(ports)),
+        "scan_unique_hosts": float(len(hosts)),
         "scan_failed_ratio": failed / count,
         "scan_syn_ratio": syn_only / count,
-        "scan_port_entropy": port_entropy([record.resp_p for record in records]),
+        "scan_port_entropy": port_bits,
+        "scan_host_entropy": host_bits,
+        "scan_port_entropy_norm": port_norm,
+        "scan_host_entropy_norm": host_norm,
+        "scan_ports_per_host": ports_per_host,
+        "scan_hosts_per_port": hosts_per_port,
+        "scan_fanout_shape": fanout_shape,
         "scan_rate": count / window_sec,
         "scan_interval_cv": interval_cv([record.ts for record in records]),
-        "scan_new_host_ratio": new_hosts / count,
-        "scan_service_null_ratio": sum(
-            1 for record in records if record.service in (None, "")
+        "scan_novel_dst_ratio": float(novel_dst_ratio),
+        "scan_no_payload_ratio": sum(
+            1
+            for record in records
+            if record.orig_bytes == 0 and record.resp_bytes == 0
         )
         / count,
+        "scan_trw_llr": float(trw_llr),
+        "scan_trw_alert": alert,
     }
+
+
+def _tracked_pairs(
+    records: Iterable[ConnRecord],
+    baseline: BaselineProfile,
+    min_events: int,
+    window_sec: int,
+    hop_sec: int,
+):
+    """Yield ``(key, records, llr, novel_ratio)`` for every eligible window.
+
+    The walk is advanced for *every* window group, including groups below
+    ``min_events``, so a quiet minute cannot create a hole in the source's
+    first-contact history.
+    """
+
+    trackers: dict[str, ScanTracker] = {}
+    for key, window_records in group_windows(
+        records, window_sec=window_sec, hop_sec=hop_sec
+    ):
+        tracker = trackers.get(key.src_ip)
+        if tracker is None:
+            tracker = ScanTracker.from_baseline(baseline)
+            trackers[key.src_ip] = tracker
+        end = key.start_ts + window_sec
+        tracker.observe(window_records, end)
+        if len(window_records) < min_events:
+            continue
+        yield (
+            key,
+            window_records,
+            tracker.llr,
+            tracker.novel_dst_ratio(window_records, key.start_ts),
+        )
 
 
 def _utc(timestamp: float) -> datetime:
@@ -77,19 +259,19 @@ def build_scan_snapshots(
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
     pairs, total = select_window_pairs(
-        (
-            pair
-            for pair in group_windows(
-                records, window_sec=window_sec, hop_sec=hop_sec
-            )
-            if len(pair[1]) >= min_events
+        _tracked_pairs(
+            records,
+            baseline,
+            min_events,
+            window_sec,
+            hop_sec,
         ),
         limit,
         seed,
     )
     if stats is not None:
         stats["total_windows"] = total
-    for key, window_records in pairs:
+    for key, window_records, llr, novel in pairs:
         start = key.start_ts
         snapshots.append(
             FeatureSnapshot(
@@ -102,7 +284,13 @@ def build_scan_snapshots(
                     type=window_type(window_sec, hop_sec),
                 ),
                 entity=Entity(src_ip=key.src_ip),
-                features=compute_scan_features(window_records, baseline, window_sec),
+                features=compute_scan_features(
+                    window_records,
+                    baseline,
+                    window_sec,
+                    trw_llr=llr,
+                    novel_dst_ratio=novel,
+                ),
                 context={
                     "conn_count": len(window_records),
                     "uids": sorted({record.uid for record in window_records})[:100],

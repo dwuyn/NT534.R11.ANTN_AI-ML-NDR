@@ -12,6 +12,9 @@ import numpy as np
 from ndr.contracts import FeatureSnapshot
 from ndr.zeek import ConnRecord
 
+#: A destination is a *first contact* again after this quiet period.
+FIRST_CONTACT_HORIZON_SECONDS = 86400.0
+
 
 @dataclass
 class BaselineProfile:
@@ -23,12 +26,27 @@ class BaselineProfile:
     dst_host_counts: dict[str, int] = field(default_factory=dict)
     feature_mean: dict[str, float] = field(default_factory=dict)
     feature_std: dict[str, float] = field(default_factory=dict)
+    # First-contact outcomes on the benign corpus, the only environment
+    # variable TRW needs (Jung et al., S&P 2004): a filtered network has a
+    # different benign first-contact success rate.
+    first_contact_failures: int = 0
+    first_contact_observations: int = 0
 
     def port_freq(self, port: int) -> float:
         denominator = self.total_conns + self.num_ports
         if denominator <= 0:
             return 1.0
         return (self.port_counts.get(port, 0) + 1) / denominator
+
+    def first_contact_success(self, default: float = 0.8) -> float:
+        """Benign first-contact success probability, clamped to ``0.5..0.95``."""
+
+        if self.first_contact_observations <= 0:
+            return default
+        success = 1.0 - (
+            self.first_contact_failures / self.first_contact_observations
+        )
+        return min(0.95, max(0.5, success))
 
     def dst_host_freq(self, host: str) -> float:
         denominator = self.total_conns + len(self.dst_host_counts)
@@ -46,6 +64,8 @@ class BaselineProfile:
             "dst_host_counts": dict(sorted(self.dst_host_counts.items())),
             "feature_mean": dict(self.feature_mean),
             "feature_std": dict(self.feature_std),
+            "first_contact_failures": self.first_contact_failures,
+            "first_contact_observations": self.first_contact_observations,
         }
 
     @classmethod
@@ -62,20 +82,38 @@ class BaselineProfile:
             },
             feature_mean={key: float(value) for key, value in data.get("feature_mean", {}).items()},
             feature_std={key: float(value) for key, value in data.get("feature_std", {}).items()},
+            first_contact_failures=int(data.get("first_contact_failures", 0)),
+            first_contact_observations=int(data.get("first_contact_observations", 0)),
         )
 
 
 def build_raw_profile(records: Iterable[ConnRecord]) -> BaselineProfile:
-    from ndr.features.conn import FEATURE_SET_VERSION
+    from ndr.features.conn import FEATURE_SET_VERSION, is_failed_conn
 
     port_counts: dict[int, int] = {}
     dst_host_counts: dict[str, int] = {}
     host_pairs: set[str] = set()
+    last_seen: dict[str, dict[str, float]] = {}
+    first_contact_failures = 0
+    first_contact_observations = 0
     total = 0
     for record in records:
         port_counts[record.resp_p] = port_counts.get(record.resp_p, 0) + 1
         dst_host_counts[record.resp_h] = dst_host_counts.get(record.resp_h, 0) + 1
         host_pairs.add(f"{record.orig_h}|{record.resp_h}")
+        per_source = last_seen.get(record.orig_h)
+        if per_source is None:
+            per_source = {}
+            last_seen[record.orig_h] = per_source
+        previous = per_source.get(record.resp_h)
+        if (
+            previous is None
+            or record.ts - previous > FIRST_CONTACT_HORIZON_SECONDS
+        ):
+            first_contact_observations += 1
+            if is_failed_conn(record):
+                first_contact_failures += 1
+        per_source[record.resp_h] = record.ts
         total += 1
     return BaselineProfile(
         feature_set_version=FEATURE_SET_VERSION,
@@ -84,6 +122,8 @@ def build_raw_profile(records: Iterable[ConnRecord]) -> BaselineProfile:
         num_ports=len(port_counts),
         host_pairs=host_pairs,
         dst_host_counts=dst_host_counts,
+        first_contact_failures=first_contact_failures,
+        first_contact_observations=first_contact_observations,
     )
 
 

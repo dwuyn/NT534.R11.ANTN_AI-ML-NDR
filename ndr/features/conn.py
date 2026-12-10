@@ -20,36 +20,49 @@ from ndr.features.windows import (
 )
 from ndr.zeek import ConnRecord
 
-FEATURE_SET_VERSION = "v0.2.0"
+FEATURE_SET_VERSION = "v0.3.0"
 
 FEATURE_NAMES: tuple[str, ...] = (
-    "conn_count",
-    "unique_dst_hosts",
-    "unique_dst_ports",
+    "dst_host_diversity",
+    "dst_port_diversity",
     "failed_ratio",
     "syn_only_ratio",
-    "bytes_out",
-    "bytes_in",
+    "bytes_out_per_conn",
+    "bytes_in_per_conn",
     "bytes_ratio",
     "bytes_per_pkt",
-    "duration_mean",
-    "duration_std",
-    "port_entropy",
-    "dst_port_rarity",
-    "host_pair_novelty_ratio",
-    "scan_rate",
-    "scan_interval_cv",
-    "unique_dst_ports_per_host",
+    "duration_cv",
     "service_null_ratio",
+    "scan_interval_cv",
 )
 
+#: ``RSTO``/``RSTR`` after application data is a normal teardown, not a
+#: failure (Zeek's own scan policy only counts reset connections that carried
+#: no bytes); the scan walk and the ratio share this definition.
+RST_STATES = frozenset({"RSTO", "RSTR"})
+SYN_FAILURE_STATES = frozenset({"S0", "REJ"})
 
-def port_entropy(ports: Sequence[int]) -> float:
+
+def is_failed_conn(record: ConnRecord) -> bool:
+    """Port-scan failure: no handshake, refused, or reset with no payload."""
+
+    if record.conn_state in SYN_FAILURE_STATES:
+        return True
+    return (
+        record.conn_state in RST_STATES
+        and record.orig_bytes + record.resp_bytes == 0
+    )
+
+
+def port_entropy(ports: Sequence[int | str]) -> float:
     total = len(ports)
     if total == 0:
         return 0.0
     counts = Counter(ports)
-    return float(-sum((count / total) * math.log2(count / total) for count in counts.values()))
+    value = -sum(
+        (count / total) * math.log2(count / total) for count in counts.values()
+    )
+    return float(value) if value else 0.0
 
 
 def interval_cv(timestamps: Sequence[float]) -> float:
@@ -63,20 +76,47 @@ def interval_cv(timestamps: Sequence[float]) -> float:
     return float(pstdev(intervals) / mean)
 
 
+def _diversity(values: Sequence[int | str]) -> float:
+    """Normalized entropy ``H(values) / log2(n)`` in ``0..1``.
+
+    A single-connection window scores 0 like a window that repeats one
+    destination, so sparse windows are not anomalies by construction.
+    """
+
+    if len(values) <= 1:
+        return 0.0
+    return port_entropy(values) / math.log2(len(values))
+
+
+def record_hosts(records: Sequence[ConnRecord]) -> list[str]:
+    return [record.resp_h for record in records]
+
+
+def record_ports(records: Sequence[ConnRecord]) -> list[int]:
+    return [record.resp_p for record in records]
+
+
 def compute_conn_features(
     records: Sequence[ConnRecord],
     baseline: BaselineProfile,
     window_sec: int = WINDOW_SECONDS,
 ) -> dict[str, float]:
+    """Scale-free behaviour features for one host window.
+
+    Absolute volume and rate are deliberately absent: they encode the capture
+    environment (network size, host role) and fail the §6.4 environment probe.
+    Fan-out is expressed as per-connection ratios, and byte volume as bytes
+    per connection, so a server's normal load and a laptop's first burst share
+    one distribution shape.
+    """
+
     if not records:
         raise ValueError("cannot compute features for an empty window")
 
     count = float(len(records))
     unique_dst_hosts = float(len({record.resp_h for record in records}))
     unique_dst_ports = float(len({record.resp_p for record in records}))
-    failed = sum(
-        1 for record in records if record.conn_state in {"S0", "REJ", "RSTO", "RSTR"}
-    )
+    failed = sum(1 for record in records if is_failed_conn(record))
     syn_only = sum(1 for record in records if record.conn_state == "S0")
     bytes_out = float(sum(record.orig_bytes for record in records))
     bytes_in = float(sum(record.resp_bytes for record in records))
@@ -84,38 +124,23 @@ def compute_conn_features(
     durations = [record.duration for record in records if record.duration is not None]
     duration_mean = float(fmean(durations)) if durations else 0.0
     duration_std = float(pstdev(durations)) if durations else 0.0
-    entropy = port_entropy([record.resp_p for record in records])
-    rarity = float(
-        fmean(-math.log2(baseline.port_freq(record.resp_p)) for record in records)
-    )
-    novel_pairs = sum(
-        1
-        for record in records
-        if f"{record.orig_h}|{record.resp_h}" not in baseline.host_pairs
-    )
+    duration_cv = duration_std / duration_mean if duration_mean > 0.0 else 0.0
 
     return {
-        "conn_count": count,
-        "unique_dst_hosts": unique_dst_hosts,
-        "unique_dst_ports": unique_dst_ports,
+        "dst_host_diversity": _diversity(record_hosts(records)),
+        "dst_port_diversity": _diversity(record_ports(records)),
         "failed_ratio": failed / count,
         "syn_only_ratio": syn_only / count,
-        "bytes_out": bytes_out,
-        "bytes_in": bytes_in,
+        "bytes_out_per_conn": bytes_out / count,
+        "bytes_in_per_conn": bytes_in / count,
         "bytes_ratio": bytes_out / (bytes_in + 1.0),
         "bytes_per_pkt": (bytes_out + bytes_in) / max(1, packets),
-        "duration_mean": duration_mean,
-        "duration_std": duration_std,
-        "port_entropy": entropy,
-        "dst_port_rarity": rarity,
-        "host_pair_novelty_ratio": novel_pairs / count,
-        "scan_rate": count / window_sec,
-        "scan_interval_cv": interval_cv([record.ts for record in records]),
-        "unique_dst_ports_per_host": unique_dst_ports / max(1.0, unique_dst_hosts),
+        "duration_cv": duration_cv,
         "service_null_ratio": sum(
             1 for record in records if record.service in (None, "")
         )
         / count,
+        "scan_interval_cv": interval_cv([record.ts for record in records]),
     }
 
 
