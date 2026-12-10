@@ -1,6 +1,6 @@
 # Tiến độ triển khai NDR + AI/ML
 
-> Cập nhật lần cuối: 2026-12-05  
+> Cập nhật lần cuối: 2026-12-10  
 > Nguồn phase/detector: [`03-implementation-plan.md`](./03-implementation-plan.md) (P0–P4, D1–D9)  
 > Quy ước trạng thái: `Chưa bắt đầu` · `Đang làm` · `Hoàn thành (synthetic)` · `Hoàn thành (lab)` · `Tạm hoãn`
 
@@ -8,20 +8,20 @@
 
 | Hạng mục | Trạng thái | Bằng chứng | Ghi chú |
 |---|---|---|---|
-| ML foundation + D1 | Hoàn thành (synthetic) | `ndr/anomaly/`, 22 test D1; `uv run ndr demo --workdir /tmp/ndr-demo --seed 42` | 280 detections; attack recall 0.75; 1 FP/4 h = 6 FP/day; slow scan chưa bắt |
-| D5 beaconing | Hoàn thành (synthetic) | `ndr/beacon/`, `ndr/synth/beacon.py`; `uv run ndr beacon-demo --workdir /tmp/ndr-beacon-demo --seed 42` | 309 detections; attack recall 1.00; test_recall 1.00; test_fp_per_day 0.00 |
-| D7 DNS tunneling | Hoàn thành (synthetic) | `ndr/dns/`, `ndr/features/dns.py`, `ndr/synth/dns.py`; `uv run ndr dns-demo --workdir /tmp/ndr-dns-demo --seed 42` | 971 detections; attack recall 1.00; test_recall 1.00; test_fp_per_day 0.00 |
-| D2 port scan | Hoàn thành (synthetic) | `ndr/scan/`, `ndr/features/scan.py`, `ndr/synth/scan.py`; `uv run ndr scan-demo --workdir /tmp/ndr-scan-demo --seed 42` | 215 detections; attack recall 1.00; test_fp_per_day 0.00; 6/6 attack variants |
-| D3 brute force | Hoàn thành (synthetic) | `ndr/brute/`, `ndr/features/brute.py`, `ndr/synth/brute.py`; `uv run ndr brute-demo --workdir /tmp/ndr-brute-demo --seed 42` | 66 detections; attack recall 1.00; test_fp_per_day 0.00; 6/6 attack variants |
-| D4 malware download | Hoàn thành (synthetic) | `ndr/malware/`, `ndr/features/malware.py`, `ndr/synth/malware.py`; `uv run ndr malware-demo --workdir /tmp/ndr-malware-demo --seed 42` | 384 detections; attack recall 1.00; test_fp_per_day 0.00; 6/6 attack variants |
-| D6 lateral movement | Hoàn thành (synthetic) | `ndr/lateral/`, `ndr/features/lateral.py`, `ndr/synth/lateral.py`; `uv run ndr lateral-demo --workdir /tmp/ndr-lateral-demo --seed 42` | 54 detections; attack recall 1.00; test_fp_per_day 0.00; report 1 benign window = 8 FP/day |
-| D8 risk fusion | Hoàn thành (synthetic) | `ndr/risk/`; `uv run ndr risk-demo --workdir /tmp/ndr-risk-demo --seed 42` | 58 raw alerts → 16 alerts; reduction 72.41%; MITRE 100%; 12 critical/4 low |
+| ML foundation + D1 | Đang làm | `ndr/anomaly/`; conformal calibration v2 | Model v1 (isotonic/guard) đã thay; chờ benign PVE ≥ 7 ngày để calibrate |
+| D5 beaconing | Đang làm | `ndr/beacon/`, `ndr/synth/beacon.py` | v2: heuristic RITA + iforest + novelty đích, Bonferroni m=3, hai mức 15m/1h; v1 lgbm/isotonic đã thay |
+| D7 DNS tunneling | Đang làm | `ndr/dns/`, `ndr/features/dns.py`, `ndr/synth/dns.py` | v2: lgbm lexical pretrain public + heuristic; calibrate trên benign lab |
+| D2 port scan | Đang làm | `ndr/scan/`, `ndr/features/scan.py`, `ndr/synth/scan.py` | v2: heuristic, calibrate trên benign lab |
+| D3 brute force | Đang làm | `ndr/brute/`, `ndr/features/brute.py`, `ndr/synth/brute.py` | v2: heuristic; không có model public (R14), threshold chỉ từ benign target |
+| D4 malware download | Đang làm | `ndr/malware/`, `ndr/features/malware.py`, `ndr/synth/malware.py` | v2: lgbm; chờ lab malware để calibrate |
+| D6 lateral movement | Đang làm | `ndr/lateral/`, `ndr/features/lateral.py`, `ndr/synth/lateral.py` | v2: lgbm + rule chuỗi; chờ Windows victim để calibrate |
+| D8 risk fusion | Hoàn thành (synthetic) | `ndr/risk/`; `uv run ndr prelab-demo --workdir /tmp/ndr-prelab-v2 --seed 42` | 591 raw alerts → 56 alerts; reduction 90.52%; MITRE 100%; 21 critical/25 high/10 medium |
 | D9 mock LLM triage | Hoàn thành (synthetic) | `ndr/llm/`; `uv run ndr llm-eval --out /tmp/ndr-llm-eval.json` | 6/6 eval alerts; schema/MITRE/evidence/actionability 1.00; hallucination 0.00 |
 | LLM remote provider | Đang làm | `ndr/llm/provider.py`, `tests/unit/test_llm_provider.py`; runbook `05-kaggle-ngrok-llm.md` | OpenAI-compatible/ngrok client; chưa chạy GPU Kaggle thật |
 | Response guardrail | Hoàn thành (synthetic) | `ndr/response/`; `uv run ndr response-sim ...` | 35 allowed, 5 denied (4 risk, 1 confidence); allowlist/TTL/rate-limit/rollback covered by tests |
-| E2E prelab | Hoàn thành (synthetic) | `ndr/prelab.py`; `uv run ndr prelab-demo --workdir /tmp/ndr-prelab --seed 42` | 6 attack scenarios; risk 135 → 40 (70.37% reduction); 36 triage; 40 response decisions |
-| Dataset-first public baseline | Đang làm | `ndr/datasets.py`; `uv run ndr dataset-prep`; `uv run ndr dataset-train` | D1–D7 train từ UWF/CIC/MTA/GraphTunnel; D6 synthetic; chưa lab-validated |
-| Docker inference | Đang làm | `Dockerfile`, `ndr/runtime.py`, `deploy/`; `ndr-ml:0.2.0` smoke pass | Chưa chạy target ML VM/ELK; chưa shadow mode |
+| E2E prelab | Hoàn thành (synthetic) | `ndr/prelab.py`; `uv run ndr prelab-demo --workdir /tmp/ndr-prelab-v2 --seed 42` | 6 attack scenarios; risk 591 → 56 (90.52% reduction); 46 triage; 21 allowed/35 denied |
+| Dataset-first public baseline | Đang làm | `ndr/datasets.py`; `uv run ndr dataset-prep`; `uv run ndr dataset-train` | Public chỉ feature dev/robustness (07); `dataset-train` skip detector thiếu benign calibration floor; D6 synthetic |
+| Docker inference | Đang làm | `Dockerfile`, `ndr/runtime.py`, `deploy/`; `docker build -t ndr-ml:v2 .` pass | Image code-only, model mount lúc chạy; chưa chạy target ML VM/ELK |
 | NDR thật (Zeek/ELK) | Đang làm | Tài liệu thiết kế; chưa có log Zeek/lab thật | Cần chốt schema, mẫu log, ECS/index template |
 
 ## 2. Tiến độ theo pha
@@ -38,14 +38,14 @@
 
 | ID | Model | Trạng thái | Artifact | Metric synthetic | Ghi chú |
 |---|---|---|---|---|---|
-| D1 | `anomaly_iforest` | Hoàn thành (synthetic) | `ndr/anomaly/` | 280 detections; recall 0.75; 1 FP/4 h = 6 FP/day | Fast scan/beacon/exfil detected; slow scan missed; per-host 5-minute conn |
-| D2 | `scan_lgbm` | Hoàn thành (synthetic) | `ndr/scan/` | 215 detections; recall 1.00; test_fp_per_day 0.00 | 9 đặc trưng conn 5 phút; LightGBM + isotonic + SHAP; 6 biến thể scan |
-| D3 | `bruteforce_lgbm` | Hoàn thành (synthetic) | `ndr/brute/` | 66 detections; recall 1.00; test_fp_per_day 0.00 | `ssh.log`/`ftp.log`; 9 đặc trưng; 6 biến thể brute |
-| D4 | `malware_lgbm` | Hoàn thành (synthetic) | `ndr/malware/` | 384 detections; recall 1.00; test_fp_per_day 0.00 | Join `http/files/ssl/intel`; 22 đặc trưng; 6 biến thể malware |
-| D5 | `beaconing_lgbm_iforest` | Hoàn thành (synthetic) | `ndr/beacon/` | test_recall 1.00; test_fp_per_day 0.00; 309 detections | LightGBM + IF, isotonic calibration, native SHAP, host-pair 10-minute conn |
-| D6 | `lateral_lgbm` | Hoàn thành (synthetic) | `ndr/lateral/` | 54 detections; recall 1.00; test_fp_per_day 0.00 | SMB/DCE-RPC; 13 đặc trưng graph/rarity; 6 biến thể lateral |
-| D7 | `dns_tunnel_lgbm` | Hoàn thành (synthetic) | `ndr/dns/` | test_recall 1.00; test_fp_per_day 0.00; 971 detections | `dns.log`; lexical + window features, LightGBM + isotonic calibration, native SHAP, host-domain 5-minute windows |
-| D8 | `risk_scorecard` | Hoàn thành (synthetic) | `ndr/risk/` | 58 raw → 16 alerts; reduction 72.41%; MITRE 100%; 12 critical/4 low | D5/D7 tạo alert; D2/D3/D4/D6 thêm rule; D1 corroboration; dedup 30 phút, enrichment JSON, response chỉ khuyến nghị |
+| D1 | `anomaly_iforest` | Đang làm | `ndr/anomaly/` | Test pipeline xanh | Conformal calibration; model v1 đã thay, chờ benign PVE để calibrate |
+| D2 | `scan_heuristic` | Đang làm | `ndr/scan/` | Test pipeline xanh | Heuristic conn 5 phút; model v1 đã thay |
+| D3 | `brute_heuristic` | Đang làm | `ndr/brute/` | Test pipeline xanh | Heuristic `ssh`/`ftp`; không có model public (R14) |
+| D4 | `malware_lgbm` | Đang làm | `ndr/malware/` | Test pipeline xanh | Join `http/files/ssl/intel`; chờ lab malware |
+| D5 | `beaconing_heuristic_iforest` | Đang làm | `ndr/beacon/` | Test pipeline xanh | Heuristic RITA + iforest + novelty, m=3, hai mức 15m/1h |
+| D6 | `lateral_lgbm` | Đang làm | `ndr/lateral/` | Test pipeline xanh | SMB/DCE-RPC; chờ Windows victim |
+| D7 | `dns_tunnel_lgbm` | Đang làm | `ndr/dns/` | Test pipeline xanh | Lgbm lexical pretrain public + heuristic, calibrate benign lab |
+| D8 | `risk_scorecard` | Hoàn thành (synthetic) | `ndr/risk/` | 591 raw → 56 alerts; reduction 90.52%; MITRE 100%; 21 critical/25 high/10 medium | Base theo efp/ngày; D5/D7 tạo alert; D2/D3/D4/D6 thêm rule; D1 corroboration +10; dedup 30 phút |
 | D9 | `llm_triage` | Hoàn thành (synthetic) | `ndr/llm/` | 6 eval alerts; schema/MITRE/evidence/actionability 1.00; hallucination 0.00 | Mock provider deterministic; RAG playbook; strict JSON; redaction; audit; chưa gọi LLM thật |
 
 ## 4. Nhật ký milestone
@@ -61,6 +61,7 @@
 | 2026-11-25 | Dataset-first public training + Docker inference | 216 tests; `dataset-prep` D1 72 / D2 78 / D3 12 / D4 12 / D5 51 / D6 12 / D7 36; train 7/7 model; `ndr-ml:0.2.0` smoke D3=1, D7=6, 3 alerts; image `sha256:086af15b...`; package `dist/ndr-ml-0.2.0.tar.gz` sha256 `4170e18a...` | `uv run pytest -q`; `uv run ndr dataset-prep --root data/datasets --out data/runs`; `uv run ndr dataset-train --runs data/runs --models models`; `docker build -t ndr-ml:0.2.0 .`; `docker run --rm -v /tmp/ndr-smoke-out:/work ndr-ml:0.2.0 infer --runs /opt/ndr/smoke/runs --models /models --workdir /work` |
 | 2026-11-25 | PVE benign collection lab | PVE `100.109.237.28`; CT 200 `ndr-victim` `10.77.0.10`, CT 201 `ndr-attacker` `10.77.0.20`, CT 202 `ndr-service` `10.77.0.30`; all `/32` via host gateway `10.77.0.1`; split internal/external tcpdump on `vmbr1`; benign generator + 24h capture; 6-min smoke: D7 8 non-alert, D5 1 FP (DNS periodic) | `pct list`; `systemctl status ndr-benign`; `tcpdump -i vmbr1 -Q in` (internal), `tcpdump -i vmbr1` (external); replay via `scripts/zeek-docker`; `uv run ndr infer --runs /tmp/benign-runs --models models` |
 | 2026-12-05 | Lab attack corpus + lab models | 26h laptop benign split 6 runs; 24 attack runs (D2/D3/D5/D7); D1 lab model threshold 1.0; D5 lab threshold 0.8 (6/6 attack windows, 3/4917 benign windows); D7 public backbone + lab calibration threshold 0.95 (9/9 attack, 0/3560 benign); D2/D3 public baseline retained; `ndr-ml:lab` smoke 10 detections / 2 alerts | `build_attack_dataset.py`; `train_lab_models.py`; `score_dns`/`score_beacon`; `docker build --build-arg MODELS_DIR=models-lab -t ndr-ml:lab .`; `docker run ... infer --runs /opt/ndr/smoke/runs` |
+| 2026-12-10 | ML v2 core | Scorer/calibration v2 (conformal p-value, Bonferroni, sliding window), split manifest + `lab-train`/`lab-eval`, metric theo run; trên split v0 cả 5 detector (D1/D2/D3/D5/D7) bị skip vì thiếu benign calibration window ở ngân sách production; synthetic tests xanh | `uv run pytest -q`; `uv run ndr lab-train --runs data/lab --splits configs/lab-splits.json --out models-lab`; `uv run ndr lab-eval --runs data/lab --splits configs/lab-splits.json --models models-lab --workdir data/lab/eval` |
 
 ### Ghi chú dataset-first + Docker
 
@@ -78,9 +79,8 @@
 
 ### Ghi chú triển khai pre-lab (D2/D3/D4/D6/D9/response)
 
-- Cả 4 detector mới dùng LightGBM + isotonic calibration + native SHAP, split 6/3/3, threshold target 10 FP/day. Rule: `NDR-ML-SCAN-001`, `NDR-ML-BRUTE-001`, `NDR-ML-MALWARE-001`, `NDR-ML-LATERAL-001`.
-- **Threshold guard dùng chung** (`ndr/features/calibration.ensure_above_benign`): isotonic trên validation tách hoàn toàn thường cho benign score = 0; quantile threshold = 0 sẽ flag mọi benign window vì điều kiện `score >= threshold`. Helper đặt threshold thành `nextafter(max_benign, +inf)` (ví dụ `9.7e-18`). Đây là deviation có chủ đích so với công thức quantile thuần; nếu không, D2 seed 42 có `test_fp_per_day=2904`, D4 recall 0 do threshold nằm giữa 0 và score attack.
-- **D2 split order**: đưa `benign_mixed` vào validation (`[3:5]`) thay vì test để threshold học được phân phối mixed; seed 42 trước đó có 85 benign alerts trên test. Không đổi split 6/3/3.
+> Các ghi chú v1 dưới đây (isotonic, split 6/3/3, threshold guard) chỉ còn giá trị lịch sử; v2 dùng conformal calibration và split manifest ([09](./09-ml-redesign.md) §4.2, §7).
+
 - **D6 edge semantics**: `new_host_pair_count`/`graph_new_edges` đếm cặp `(src,dst)` unique; `smb_unique_dsts` chỉ mapping+file, `graph_out_degree` dùng toàn bộ SMB/DCE. Report vẫn có 1 benign window (software deploy) = 8 FP/day; metadata held-out `test_fp_per_day=0.00`.
 - **D9**: chỉ high/critical; MockProvider deterministic, không network; strict schema; MITRE phải khớp alert; redaction secret; audit JSONL có `prompt_sha256`.
 - **Response**: allowlist `.129`, risk >=85, confidence >=0.9, TTL 3600, rate limit 10/phút; rollback chỉ trong simulator; không gọi firewall thật.
@@ -95,18 +95,16 @@
 
 - Phạm vi lab hiện tại: D1 anomaly, D2 port scan, D3 brute force, D5 C2 beaconing, D7 DNS tunneling. **D4 malware download và D6 lateral movement tạm hoãn** vì lab chưa có kịch bản malware và chưa có Windows SMB victim.
 - `ndr lab-prep --raw <zeek-current> --raw <zeek-archive> --manifest data/lab/runs.json --out data/lab/runs`: đọc raw JSON `conn/dns/ssh/ftp.log` (kể cả `.gz`), cắt theo `run.json` manifest, dedup theo `uid`/nội dung, tạo đúng contract `<run>/run.json` + `<log>.jsonl`. Output phải là thư mục rỗng để tránh run cũ.
-- `ndr lab-eval --runs data/lab/runs --workdir data/lab/eval ...`: chạy D1/D2/D3/D5/D7 bằng model hiện có, ghi detection/report/risk/alerts/summary/lab.md. Không train lại trên lab; calibration lab là bước riêng.
+- `ndr lab-eval --runs data/lab --splits configs/lab-splits.json --models models-lab --workdir data/lab/eval`: chạy các detector đã train trên đúng tập Report của split manifest, ghi detection/report/risk/alerts/summary/lab.md. Không train lại; calibration đã nằm trong `lab-train`.
 - `ndr elk-export --alerts data/lab/eval/alerts.jsonl --index ndr-alerts`: ghi alert vào Elasticsearch qua `NDR_ES_URL` + `NDR_ES_API_KEY` hoặc user/password, CA qua `NDR_ES_CA_CERT`; thêm `@timestamp` cho Kibana data view `ndr-alerts*`.
 - Raw Zeek JSON được dùng thay vì `filebeat-*` ECS vì schema `ndr.zeek` hiện tại đọc `id.orig_h`, `resp_mime_types`, `resp_fuids`, `server_name`. Filebeat/ECS adapter vẫn là việc riêng.
 - Không có auto-block/pfSense trong adapter này; response vẫn là simulator.
 
 ## 5. Việc tiếp theo
 
-1. Real Zeek adapter: `ndr inspect`, log-schema freeze cho `conn/ssh/ftp/http/files/ssl/smb/dce_rpc/dns`.
-2. Thu mẫu log Zeek thật, replay 6 kịch bản, chuyển detector từ `(synthetic)` sang `(lab)`.
-3. Chạy LLM provider thật qua Kaggle/ngrok hoặc local; so sánh mock vs remote; giữ nguyên schema/guardrail/audit/eval; thêm RAG thật.
-4. Kibana triage/feedback + alert queue; response guardrail chỉ bật sau khi có phê duyệt.
-5. MLOps: MLflow/CI, drift, shadow/canary, báo cáo đánh giá cuối.
+1. Thu benign PVE ≥ 7 ngày liên tục + attack chồng lên benign cùng môi trường (spec [09](./09-ml-redesign.md) §6.2): train ngày 1–2, calibration ngày 3–5, report ngày 6–7.
+2. Plan 2: §6.4 source-norm + environment probe, D4 heuristic, D6 rule chuỗi.
+3. Chạy `lab-eval` trên corpus PVE và báo cáo theo §7.2 (recall theo run, FP/ngày, CI).
 
 ## 6. Cách cập nhật
 

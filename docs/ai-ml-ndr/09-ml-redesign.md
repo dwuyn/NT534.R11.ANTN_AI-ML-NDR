@@ -3,7 +3,8 @@
 > Cập nhật: 2026-12-10 · Trạng thái: **đã duyệt**  
 > Thay thế trong [`02-system-design.md`](./02-system-design.md): §2.3–2.4 (phần bus/feature store), §5.4, §6.1–6.12, §7.2 (công thức `base`), §10.2–10.6.  
 > Thay thế trong [`03-implementation-plan.md`](./03-implementation-plan.md): §5.4 (split), §10.2 (cách tính metric).  
-> Các phần còn lại của 02/03 (contract Zeek, MITRE, response guardrail, LLM, bảo mật) giữ nguyên.
+> Các phần còn lại của 02/03 (contract Zeek, MITRE, response guardrail, LLM, bảo mật) giữ nguyên.  
+> Trạng thái triển khai: core v2 đã có `ndr lab-train`/`ndr lab-eval` và split manifest `configs/lab-splits.json` v0 — split v0 chỉ để smoke pipeline (benign laptop vs attack PVE, D3 lấy từ CIC), chưa dùng để báo cáo.
 
 ---
 
@@ -104,12 +105,12 @@ is_alert  = score ≥ threshold  AND  guard_rule(snapshot)
 ```
 
 - `guard_rule` là điều kiện tối thiểu có nghĩa nghiệp vụ (ví dụ D3 `auth_fail_count ≥ 5`), tránh alert chỉ vì detector có quá ít window benign.
-- Độ phân giải: cần `|B| ≥ 2/alpha`. Ví dụ D1 với `W_day ≈ 1100`, `F = 5` → `alpha ≈ 0.0045` → cần ≥ 440 window benign, tức chưa tới nửa ngày. Train phải báo lỗi nếu `|B| < 2/alpha`.
+- Độ phân giải: cần `|B| ≥ max(2, m)/alpha`, với `m` là số thành phần Bonferroni (§4.3). Khi `F/W_day < alpha_max`, suy ra calibration benign cần ≥ `max(2, m)/F` ngày window. Ví dụ D1 (m=1) với `W_day ≈ 1100`, `F = 5` → `alpha ≈ 0.0045` → cần ≥ 440 window benign, tức chưa tới nửa ngày. D5 (m=3, F=1) cần `|B| ≥ 3/alpha` → đúng 3 ngày window benign. Train phải báo lỗi nếu `|B| < max(2, m)/alpha`.
 - `k = 0` (vượt mọi benign đã thấy) thêm reason `beyond_benign_range`.
 
 ### 4.3 Kết hợp nhiều thành phần
 
-Detector có nhiều scorer (ví dụ D5 = heuristic + iforest) calibrate **từng thành phần** rồi gộp:
+Detector có nhiều scorer (ví dụ D5 = heuristic + iforest + novelty, `m = 3`) calibrate **từng thành phần** rồi gộp:
 
 ```text
 p = min(1, m × min_i p_i)     # Bonferroni, m = số thành phần
@@ -149,7 +150,7 @@ Chuyển từ tumbling sang **sliding**: window `W`, bước `H`. Snapshot lặp
 | D2 | src | 5m / 1m | 10 conn | heuristic | `unique_dst_ports ≥ 10` hoặc `unique_dst_hosts ≥ 10` |
 | D3 | (src, service) | 5m / 1m | 5 auth | heuristic | `auth_fail_count ≥ 5` |
 | D4 | file/HTTP txn | per transaction | 1 | heuristic | file thực thi/script/archive |
-| D5 | (src, dst, port) | 15m / 5m (suspicion), 1h / 5m (confirmed) | 8 conn | heuristic + iforest | `conn_count ≥ 8` |
+| D5 | (src, dst, port) | 15m / 5m (suspicion), 1h / 5m (confirmed) | 8 conn | heuristic + iforest + novelty | `conn_count ≥ 8` |
 | D6 | src | 10m / 1m | 3 SMB/DCE | rule chuỗi + heuristic | có `ADMIN$`/`C$` write hoặc `svcctl/atsvc` |
 | D7 | (src, registered domain) | 5m / 1m | 10 query | lgbm lexical (public) + heuristic | `unique_subdomains ≥ 10` |
 
@@ -166,7 +167,7 @@ D3 raw = log1p(auth_fail_count) + 2 × auth_fail_ratio
 
 Trọng số là điểm khởi đầu, cố định trong code, ghi vào model card; không fit trên tập report. Giải thích = đóng góp từng số hạng (thay SHAP).
 
-### 5.3 D5 beacon — heuristic kiểu RITA + iforest
+### 5.3 D5 beacon — heuristic kiểu RITA + iforest + novelty đích
 
 Raw score heuristic trên chuỗi khoảng thời gian `Δt` và kích thước `bytes` của một host pair trong window:
 
@@ -179,8 +180,10 @@ ds_madm   = 1 − min(1, MAD(bytes) / 32)
 raw = (ts_skew + ts_madm + ts_conn) / 3 × 0.7 + (ds_skew + ds_madm) / 2 × 0.3
 ```
 
+- Ba thành phần: heuristic RITA ở trên; iforest train trên benign cùng môi trường với feature hiện có (`dst_rarity`, `fft_peak_ratio`, ...); và novelty đích `dst_rarity + host_pair_novelty_ratio`.
+- Calibrate riêng từng thành phần theo §4.2 rồi gộp Bonferroni `m = 3` theo §4.3, ở cả hai mức.
+- Vì sao có novelty đích (R17): C2 jitter không "đều" hơn dịch vụ benign định kỳ nên heuristic regularity không tách được; iforest cũng không xếp hạng nổi đích hiếm hơn toàn bộ dải benign (beyond-range). Novelty đích bù đúng phần đó.
 - Hai mức: window 15m → `suspicion`; window 1h → `confirmed`.
-- iforest train trên benign cùng môi trường, dùng feature hiện có (`dst_rarity`, `fft_peak_ratio`, ...), gộp p-value theo §4.3.
 - Allowlist hard negative: NTP, update, monitoring scrape (giảm risk ở D8, không xóa detection).
 - **Hạn chế:** chu kỳ > 450 s (< 8 conn/1h) không bắt; cần window 6h–24h, để giai đoạn sau.
 
@@ -231,7 +234,7 @@ Công cụ attack đề xuất:
 | D6 | impacket `psexec`, `smbexec`, `wmiexec`, `atexec` |
 | D7 | iodine, dnscat2, dns2tcp; exfil chậm 1 query/10 s |
 
-Lịch: ngày 1–4 baseline/train, ngày 5 calibration, ngày 6–7 report. Attack cho report chỉ chạy trong ngày 6–7.
+Lịch: benign chạy liên tục ≥ 7 ngày; train ngày 1–2, calibration ngày 3–5, report ngày 6–7. D5 (F = 1, m = 3) cần `|B| ≥ 3/alpha = 3·W_day/F` window benign, tức 3 ngày calibration mới đủ độ phân giải (R18). Attack train (nếu supervised) chạy trong ngày 1–2; attack cho report chỉ chạy trong ngày 6–7.
 
 ### 6.3 Nguồn phụ — public
 
@@ -245,6 +248,8 @@ Lịch: ngày 1–4 baseline/train, ngày 5 calibration, ngày 6–7 report. Att
 | D5 | [Stratosphere malware captures / CTU-13](https://www.stratosphereips.org/datasets) | PCAP → Zeek | Robustness C2 dài hạn | CIC Bot đã chứng minh không có beacon đều (recall 0.003) — bỏ |
 | D6 | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) | PCAP + Zeek | Robustness lateral SMB/WinRM | Không có nhãn; tự gán theo timeline emulation |
 | D7 | [GraphTunnel](https://github.com/ggyggy666/DNS-Tunnel-Datasets) (đã có) + CIC benign | PCAP → Zeek | Pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Không dùng `wildcard` làm benign train (FP tăng, xem 07) |
+
+D3 không có model public: CIC-IDS-2017 có quá ít window auth benign để calibrate (R14). Public chỉ dùng kiểm robustness/feature dev; threshold D3 chỉ lấy từ benign môi trường mục tiêu.
 
 ### 6.4 Học hành vi từ public, không học vẹt môi trường
 
@@ -273,11 +278,13 @@ Qua đủ 3 kiểm tra thì scorer học từ public được dùng; ngưỡng v
 
 | Tập | Nội dung | Dùng để |
 |---|---|---|
-| Train | Benign ngày 1–4 (+ attack train nếu supervised) | Fit iforest/lgbm, baseline rarity |
-| Calibration | Benign ngày 5 | Mảng `B`, `W_day`, threshold |
+| Train | Benign ngày 1–2 (+ attack train nếu supervised) | Fit iforest/lgbm, baseline rarity |
+| Calibration | Benign ngày 3–5 | Mảng `B`, `W_day`, threshold |
 | Report | Benign ngày 6–7 + attack chạy trong ngày 6–7 | **Chỉ** báo cáo; không chỉnh gì dựa trên tập này |
 
 Chỉnh tham số heuristic/guard rule chỉ dựa vào Train + Calibration. Mỗi lần sửa sau khi đã nhìn Report phải ghi lại và báo cáo lại trên một Report mới.
+
+Với corpus synthetic/public, `ordered_split` chia benign theo `variant` (R15): mỗi họ benign nhận train/calibration/report riêng để mọi họ xuất hiện ở cả train lẫn calibration; attack giữ split nửa/rest.
 
 Supervised (nếu qua gate): chọn hyperparameter bằng leave-one-run-out trên Train, nhóm theo run.
 

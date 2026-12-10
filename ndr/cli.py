@@ -91,7 +91,6 @@ def _cmd_train(args: argparse.Namespace) -> int:
         Path(args.out),
         seed=args.seed,
         fp_budget_per_day=args.target_fp_per_day,
-        contamination=args.contamination,
     )
     print(f"trained {metadata.model_name} {metadata.version} in {args.out}")
     print(f"threshold={metadata.threshold:.6f} windows={metadata.training['windows']}")
@@ -816,12 +815,6 @@ def _build_parser() -> argparse.ArgumentParser:
     train_parser = subparsers.add_parser("train", help="train the D1 Isolation Forest")
     train_parser.add_argument("--input", default="data/synthetic")
     train_parser.add_argument("--out", default="data/model/anomaly")
-    train_parser.add_argument(
-        "--contamination",
-        type=float,
-        default=0.01,
-        help="IsolationForest offset (conformal p-values are shift-invariant)",
-    )
     train_parser.add_argument("--seed", type=int, default=42)
     train_parser.add_argument("--target-fp-per-day", type=float, default=5.0)
     train_parser.set_defaults(func=_cmd_train)

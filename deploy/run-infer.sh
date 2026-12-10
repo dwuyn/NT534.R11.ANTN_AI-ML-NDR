@@ -14,8 +14,7 @@ docker run --rm --network host \
   -v /opt/ndr/http_ca.crt:/etc/ndr/http_ca.crt:ro \
   -v "$WORK":/work \
   -v /opt/ndr/models:/models:ro \
-  -v /opt/ndr/smoke:/opt/ndr/smoke:ro \
-  ndr-ml:0.2.0 infer \
+  ndr-ml:v2 infer \
   --raw /data/zeek/current \
   --models /models \
   --workdir /work \

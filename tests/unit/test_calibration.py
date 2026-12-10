@@ -11,23 +11,8 @@ from ndr.features.calibration import (
     InsufficientBenignWindows,
     combine_p_values,
     combined_component_p_values,
-    ensure_above_benign,
     score_rows,
 )
-
-
-def test_zero_threshold_moves_above_collapsed_benign_mass() -> None:
-    threshold = ensure_above_benign(0.0, [0.0, 0.0, 0.0])
-    assert threshold > 0.0
-
-
-def test_positive_quantile_is_not_forced_above_max_benign() -> None:
-    assert ensure_above_benign(0.5, [0.2, 0.8]) == 0.5
-
-
-def test_empty_benign_scores_are_rejected() -> None:
-    with pytest.raises(ValueError, match="no benign windows"):
-        ensure_above_benign(0.5, [])
 
 
 def cal(values: Sequence[float], days: float = 1.0) -> BenignCalibrator:

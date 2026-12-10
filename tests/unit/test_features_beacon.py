@@ -115,7 +115,7 @@ def test_golden_beacon_window_features() -> None:
     assert 0.3 < features["periodicity_score"] <= 1.0
 
 
-def test_beacon_features_default_to_nine_minute_windows() -> None:
+def test_beacon_features_default_to_fifteen_minute_windows() -> None:
     features = compute_beacon_features(_records(), _baseline(), 0.0)
     assert features["conn_rate"] == pytest.approx(20 / 900)
 

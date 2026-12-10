@@ -57,7 +57,9 @@ def test_beacon_novelty_sums_environment_rarity() -> None:
     assert beacon_novelty(
         {"dst_rarity": 11.5, "host_pair_novelty_ratio": 1.0}
     ) == pytest.approx(12.5)
-    assert beacon_novelty({"dst_rarity": 3.9, "host_pair_novelty_ratio": 0.0})         == pytest.approx(3.9)
+    assert beacon_novelty(
+        {"dst_rarity": 3.9, "host_pair_novelty_ratio": 0.0}
+    ) == pytest.approx(3.9)
 
 
 def test_beacon_novelty_contributions_sum_to_raw() -> None:

@@ -1,8 +1,8 @@
 # Báo cáo ngữ cảnh đồ án NDR + ML/LLM
 
 > Tài liệu handoff cho người tiếp nhận codebase.  
-> Cập nhật: 2026-11-23.  
-> Trạng thái artifact hiện tại: **synthetic demo profile**, public dataset chỉ là baseline.
+> Cập nhật: 2026-12-10.  
+> Trạng thái: code ML v2 trong repo; chưa có model v2 huấn luyện trên lab (chờ benign/attack PVE theo [09](./09-ml-redesign.md) §6.2).
 
 ---
 
@@ -20,7 +20,7 @@ Không auto-block; con người quyết định.
 
 Ba lớp chính:
 
-1. **ML detection**: D1 anomaly + D2–D7 supervised detectors.
+1. **ML detection**: D1 anomaly + D2–D7 detector (heuristic / iforest / lgbm theo §5 của 09).
 2. **Risk fusion**: D8 deterministic, gộp alert, dedup, risk scorecard, MITRE.
 3. **LLM triage**: D9 giải thích alert high/critical; response simulator chỉ đề xuất.
 
@@ -32,19 +32,18 @@ Pipeline hiện tại là **batch/offline**, chưa phải streaming real-time.
 
 ### Đã có
 
-- D1–D7 model, feature, calibration, SHAP.
-- D8 risk fusion.
+- Code D1–D7 v2: window trượt, feature, scorer, conformal calibration, split manifest, train/eval theo run.
+- D8 risk fusion (base theo expected FP/ngày).
 - D9 mock LLM + OpenAI-compatible provider.
 - Response policy simulator.
 - Synthetic corpus + public dataset adapters.
-- Docker inference image.
+- Docker image code-only; model mount lúc chạy.
 - ELK alert export.
 
 ### Chưa có
 
-- Kết nối lab thật để lấy Zeek logs.
-- Calibration trên benign lab.
-- Production model cho D2/D3/D4/D5.
+- Benign/attack PVE đúng §6.2 (≥ 7 ngày, attack chồng benign).
+- Model v2 huấn luyện/calibrate trên lab.
 - D6 real SMB dataset; D6 hiện synthetic.
 - Real-time streaming (Kafka/Redis).
 - Tích hợp pfSense thật.
@@ -223,59 +222,48 @@ Zeek log
 
 ### 6.1. Calibration
 
-D2–D7 dùng isotonic calibration trên validation.
-
-Điểm cần hiểu:
+D1–D7 dùng conformal benign-percentile calibrator (spec [09](./09-ml-redesign.md) §4.2–4.3); không còn isotonic, `ensure_above_benign` hay min-max clip.
 
 ```text
-score thô không phải xác suất
-isotonic map score → xác suất thực nghiệm
-threshold chọn theo FP/ngày
+B        = raw score benign calibration (cùng môi trường, khác thời gian train/report)
+T_cal    = số ngày quan sát của B
+p        = (#{b ∈ B : b ≥ s} + 1) / (|B| + 1)
+score    = 1 − p
+W_day    = |B| / T_cal
+efp_day  = p × W_day
+alpha    = min(F / W_day, 0.01)
+threshold = 1 − alpha
+is_alert = score ≥ threshold AND guard_rule(snapshot)
 ```
 
-Công thức threshold:
-
-```text
-W = số window benign/ngày
-F = target FP/ngày
-q = 1 - F/W
-threshold = quantile(benign_scores, q)
-```
-
-Guard không còn ép threshold lên trên `max_benign` cho mọi trường hợp:
-
-```text
-if quantile <= 0: move just above collapsed benign mass
-if validation recall at guard >= 0.5: use guard
-else: keep target-FP quantile
-```
-
-Cách cũ `if threshold >= max_benign: nextafter(max_benign, inf)` làm validation luôn 0 FP nhưng đẩy threshold lên quá cao, khiến D3/D4 recall = 0. Sau khi sửa, retrain public D3/D4 cho recall 1.0 nhưng FP/ngày rất cao (D3 1152, D4 4320 trên test nhỏ), xác nhận vấn đề chính vẫn là domain shift/threshold target, không phải model ranking. Synthetic vẫn dùng guard vì validation recall tại guard cao, nên các test synthetic tiếp tục đạt FP/ngày <= 10.
+- Độ phân giải: `|B| ≥ max(2, m)/alpha`, `m` = số thành phần Bonferroni (D5 có `m = 3`). Thiếu window → trainer raise `InsufficientBenignWindows` và `lab-train` skip detector, không tạo model giả.
+- Nhiều thành phần: calibrate từng cái rồi gộp `p = min(1, m × min_i p_i)`.
+- `p` không bao giờ 0; `beyond_benign_range` khi `p = 1/(|B|+1)`.
+- `DetectionEvent.rarity` mang `p_value`, `expected_fp_per_day`, `beyond_benign_range`.
 
 ### 6.2. SHAP
 
-D2–D7 dùng native TreeSHAP của LightGBM.
+Chỉ scorer `lgbm` (D4/D6/D7) dùng native TreeSHAP.
 
-- SHAP giải thích vì sao score cao.
-- Không phải xác suất.
-- Không phải nhân quả.
-- D1 dùng z-score top feature, không phải SHAP.
+- SHAP giải thích vì sao score cao; không phải xác suất, không phải nhân quả.
+- D1 dùng z-score top feature.
+- D2/D3/D5 heuristic giải thích bằng đóng góp từng số hạng.
 
 ---
 
 ## 7. Danh mục detector
 
-| ID | Tên | Model | Input | Entity/window | Feature | Rule | MITRE/stage |
+| ID | Tên | Scorer | Input | Entity/window | Feature | Rule | MITRE/stage |
 |---|---|---|---|---|---|---|---|
-| D1 | Anomaly | Isolation Forest + RobustScaler | conn | host/300s | 18 | `NDR-ML-ANOM-001` | corroboration |
-| D2 | Port scan | LightGBM + isotonic + SHAP | conn | src/300s | 9 | `NDR-ML-SCAN-001` | TA0007, T1046, stage 1 |
-| D3 | Brute force | LightGBM + isotonic + SHAP | ssh/ftp/conn | (src,service)/300s | 9 | `NDR-ML-BRUTE-001` | TA0006, T1110, stage 2 |
-| D4 | Malware download | LightGBM + isotonic + SHAP | http/files/ssl/intel | HTTP request/1s | 22 | `NDR-ML-MALWARE-001` | TA0011, T1105, stage 3 |
-| D5 | C2 beacon | LightGBM + IForest + isotonic | conn | host pair/600s | 22 | `NDR-ML-BEACON-001` | TA0011, T1071.001/T1573, stage 4 |
-| D6 | Lateral movement | LightGBM + isotonic + SHAP | smb_mapping/smb_files/dce_rpc | src/600s | 13 | `NDR-ML-LATERAL-001` | TA0008/TA0002, T1021.002/T1569.002, stage 5 |
-| D7 | DNS tunnel | LightGBM + isotonic + lexical blend | dns | host-domain/300s | 26 | `NDR-ML-DNS-001` | TA0010/TA0011, T1048/T1071.004, stage 6 |
+| D1 | Anomaly | iforest + conformal | conn | host/300s | 18 | `NDR-ML-ANOM-001` | corroboration |
+| D2 | Port scan | heuristic | conn | src/300s | 9 | `NDR-ML-SCAN-001` | TA0007, T1046, stage 1 |
+| D3 | Brute force | heuristic | ssh/ftp/conn | (src,service)/300s | 9 | `NDR-ML-BRUTE-001` | TA0006, T1110, stage 2 |
+| D4 | Malware download | lgbm | http/files/ssl/intel | HTTP request/1s | 22 | `NDR-ML-MALWARE-001` | TA0011, T1105, stage 3 |
+| D5 | C2 beacon | heuristic + iforest + novelty, 2 mức | conn | host pair/900s (suspicion), 3600s (confirmed) | 27 | `NDR-ML-BEACON-001` | TA0011, T1071.001/T1573, stage 4 |
+| D6 | Lateral movement | lgbm + rule chuỗi | smb_mapping/smb_files/dce_rpc | src/600s | 13 | `NDR-ML-LATERAL-001` | TA0008/TA0002, T1021.002/T1569.002, stage 5 |
+| D7 | DNS tunnel | lgbm lexical + heuristic | dns | host-domain/300s | 26 | `NDR-ML-DNS-001` | TA0010/TA0011, T1048/T1071.004, stage 6 |
 
----
+D5 gộp 3 thành phần Bonferroni `m = 3`; D7 pretrain lexical trên public rồi calibrate trên benign lab. D3 không có model public (R14).
 
 ## 8. D8 — Risk fusion
 
@@ -298,18 +286,16 @@ Input: DetectionEvent D1–D7
 Risk base:
 
 ```text
-max(seed score, anomaly score)
-```
-
-Cộng/trừ:
-
-```text
-+10 intel
-+10 asset critical
-+10 detector agreement
-+5  kill-chain advance
--10 allowlist
--10 historical FP > 0.5
+base = clamp(70 − 15 × log10(max(efp_day, 0.01)), 0, 100)
+       # efp 10/ngày → 55 · 1/ngày → 70 · 0.1/ngày → 85 · ≤ 0.01/ngày → 100
+risk = base(seed detection mạnh nhất)
+     + 10 nếu D1 cùng host vượt ngưỡng trong 30 phút    # D1 không làm base
+     + 10 intel
+     + 10 asset critical
+     + 10 detector agreement
+     + 5  kill-chain advance
+     - 10 allowlist
+     - 10 historical FP > 0.5
 ```
 
 Level:
@@ -441,37 +427,11 @@ UWF full Parquet sampled: **conn-only**, 27 cột, 50,444 rows/tuần. Không c�
 
 ## 12. Kết quả hiện tại
 
-### 12.1. Active artifact — synthetic demo
+Chưa có số liệu v2. Các bảng recall/FP/PR-AUC của v1 (isotonic + threshold guard, synthetic 1.0, public baseline) chỉ là lịch sử, không dùng để claim.
 
-`models/` và Docker image hiện tại dùng synthetic.
-
-| ID | Recall | FP/ngày | PR-AUC |
-|---|---:|---:|---:|
-| D1 | 0.75 | 6 | — |
-| D2 | 1.00 | 0.00 | 1.00 |
-| D3 | 1.00 | 0.00 | 1.00 |
-| D4 | 1.00 | 0.00 | 1.00 |
-| D5 | 1.00 | 0.00 | 1.00 |
-| D6 | 1.00 | 0.00 | 1.00 |
-| D7 | 1.00 | 0.00 | 1.00 |
-
-**Synthetic test rất nhỏ (1 benign + 2 attack cho D2–D7), không đại diện lab.**
-
-### 12.2. Public baseline
-
-| ID | Recall | FP/ngày | PR-AUC | Ghi chú |
-|---|---:|---:|---:|---|
-| D1 | — | — | — | unsupervised |
-| D2 | 0.000 | 0 | 0.016 | label NAT, scan thưa |
-| D3 | 1.000 | 1152 | 0.667 | sau khi sửa threshold guard; FP quá cao |
-| D4 | 1.000 | 4320 | 0.667 | MTA benign; sau guard fix; FP quá cao |
-| D5 | 0.003 | 69 | 0.105 | CIC Bot không beacon |
-| D6 | — | — | — | synthetic-only |
-| D7 | 0.845 | 355 | 0.892 | CIC benign + GraphTunnel |
-
-Public baseline chứng minh **domain shift**, chưa production.
-
----
+- Trên `configs/lab-splits.json` v0, `ndr lab-train` skip cả 5 detector (D1/D2/D3/D5/D7) vì thiếu benign calibration window ở ngân sách production; D4/D6 chưa có split lab.
+- Synthetic test xanh, xác nhận pipeline/hợp đồng, không phải kết quả lab.
+- Số liệu v2 chỉ báo cáo sau khi có benign PVE ≥ 7 ngày + attack chồng benign (§6.2 của 09) và chạy `lab-eval` trên Report.
 
 ## 13. Runtime và CLI
 
@@ -492,10 +452,19 @@ uv run ndr dataset-prep \
 
 ### 13.3. Training
 
+Dataset-first:
+
 ```bash
 uv run ndr dataset-train \
   --runs data/runs \
   --models models-public
+```
+
+Lab, từ split manifest:
+
+```bash
+uv run ndr lab-train --runs data/lab --splits configs/lab-splits.json --out models-lab
+uv run ndr lab-eval --runs data/lab --splits configs/lab-splits.json --models models-lab --workdir data/lab/eval
 ```
 
 ### 13.4. Inference
@@ -550,22 +519,11 @@ deploy/ndr-infer.cron
 Build:
 
 ```bash
-docker build -t ndr-ml:0.2.0 .
-docker save ndr-ml:0.2.0 | gzip > dist/ndr-ml-0.2.0.tar.gz
+docker build -t ndr-ml:v2 .
+docker save ndr-ml:v2 | gzip > dist/ndr-ml-v2.tar.gz
 ```
 
-Image hiện tại:
-
-```text
-dist/ndr-ml-0.2.0.tar.gz = 128 MB
-```
-
-Smoke test synthetic D3/D7:
-
-```text
-total_detections = 10
-total_alerts = 3
-```
+Image chỉ chứa code; model do `ndr lab-train` sinh và được mount vào `/models` lúc chạy.
 
 Deploy script chạy mỗi 10 phút:
 
@@ -588,7 +546,6 @@ Chưa chạy trên ML VM thật vì thiếu `ML_HOST`, ELK credentials/CA.
 ## 15. Test
 
 ```text
-213 tests collected
 uv run pytest -q => pass
 ```
 
@@ -598,6 +555,8 @@ Test bao gồm:
 - parser Zeek;
 - feature;
 - train/score;
+- calibration/p-value và split manifest;
+- evaluation theo run;
 - risk;
 - LLM guardrail;
 - response;
@@ -612,36 +571,22 @@ Test bao gồm:
 
 | Hạng mục | Trạng thái |
 |---|---|
-| D1–D7 model | Có |
-| Synthetic demo | Tốt |
-| Public baseline | Yếu |
-| Docker inference | Chạy |
+| D1–D7 model | Code v2; chưa có model lab |
+| Synthetic demo | Test pipeline xanh |
+| Public baseline | Chỉ feature dev/robustness |
+| Docker inference | Build được, code-only |
 | ELK export | Có code, chưa target test |
 | D9 LLM | Mock + remote client |
 | Response | Simulator |
 | Production | Chưa |
 
-Artifact:
-
-```text
-data/datasets   23 GB
-data/runs      958 MB
-models         5.4 MB
-dist           128 MB
-```
-
-Git:
-
-```text
-Working tree chưa commit.
-data/, models/, artifacts/smoke/ được ignore.
-```
+Artifact model/data không commit: `data/`, `models/`, `models-lab/`, `artifacts/smoke/` được gitignore.
 
 ---
 
 ## 17. Production còn thiếu gì?
 
-1. Benign lab 24–72h.
+1. Benign PVE ≥ 7 ngày, attack chồng benign (§6.2 của 09).
 2. Calibration threshold trên target.
 3. D2 dense scan/real scan labels.
 4. D3 benign auth thật hoặc threshold target.
@@ -661,9 +606,10 @@ Không có benign target thì không thể production.
 ```text
 [ ] uv run pytest -q
 [ ] uv run ndr prelab-demo --workdir /tmp/prelab --seed 42
-[ ] uv run ndr infer --runs data/runs/d7 --models models --workdir /tmp/infer
-[ ] docker build -t ndr-ml:0.2.0 .
-[ ] docker run --rm ndr-ml:0.2.0 --help
+[ ] uv run ndr lab-train --runs data/lab --splits configs/lab-splits.json --out models-lab
+[ ] uv run ndr lab-eval --runs data/lab --splits configs/lab-splits.json --models models-lab --workdir data/lab/eval
+[ ] docker build -t ndr-ml:v2 .
+[ ] docker run --rm ndr-ml:v2 --help
 [ ] không bật cron nếu chưa calibrate target
 [ ] không auto-block
 [ ] không commit data/models/artifacts
@@ -673,5 +619,5 @@ Không có benign target thì không thể production.
 
 ## 19. Câu chốt cho người mới
 
-> Đồ án này không thay thế NDR rule-based. Nó bổ sung ML để bắt biến thể, D8 để ưu tiên, D9 để giải thích, response simulator để đề xuất. Synthetic 1.0 là kiểm chứng pipeline; public baseline cho thấy domain shift; production cần benign target calibration.
+> Đồ án này không thay thế NDR rule-based. Nó bổ sung ML để bắt biến thể, D8 để ưu tiên, D9 để giải thích, response simulator để đề xuất. Synthetic chỉ kiểm chứng pipeline; public chỉ dùng feature/robustness; số liệu v2 chỉ có sau benign PVE ≥ 7 ngày và `lab-eval` trên Report.
 

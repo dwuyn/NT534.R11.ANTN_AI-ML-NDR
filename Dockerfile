@@ -7,7 +7,6 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY ndr ./ndr
 RUN pip install --no-cache-dir .
-ARG MODELS_DIR=models
-COPY ${MODELS_DIR} /models
-COPY artifacts/smoke /opt/ndr/smoke
+# Model artifacts are produced per split by `ndr lab-train` and mounted at
+# runtime; the image ships code only.
 ENTRYPOINT ["ndr"]

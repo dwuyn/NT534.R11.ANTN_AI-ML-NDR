@@ -73,7 +73,6 @@ def train(
     out_dir: Path,
     seed: int = 42,
     fp_budget_per_day: float = DEFAULT_FP_BUDGET_PER_DAY,
-    contamination: float = 0.01,
 ) -> ModelMetadata:
     """Fit D1 on ``split.train`` benign runs and calibrate it on ``split.calibration``.
 
@@ -108,7 +107,6 @@ def train(
                 IsolationForest(
                     n_estimators=200,
                     max_samples="auto",
-                    contamination=contamination,
                     random_state=seed,
                     n_jobs=-1,
                 ),
@@ -162,7 +160,6 @@ def train(
             "windows": len(snapshots),
             "calibration_runs": [run.run_id for run, _ in calibration_runs],
             "calibration_windows": len(calibration_snapshots),
-            "contamination": contamination,
             "seed": seed,
             "window_seconds": WINDOW_SECONDS,
             "fp_budget_per_day": fp_budget_per_day,
