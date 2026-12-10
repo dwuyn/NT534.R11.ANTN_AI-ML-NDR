@@ -456,7 +456,7 @@ QC từng run và từng nguồn (rows/log, tỷ lệ timestamp phân biệt, d�
 uv run ndr dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json
 ```
 
-Run CIC benign là pool 4 block liên tục ≥ 1 h dùng chung cho D1/D3/D4/D5/D7, lấy từ Monday (ngày toàn BENIGN), nên mỗi split có benign ở train, calibration và report; attack lấy cả khoảng tấn công ± 5 phút. Block benign loại mọi nhãn attack trong CSV của ngày (kể cả DDoS Friday). Coverage = tỷ lệ window 300 s có ≥ 1 event, kèm `max_gap_seconds`; ngưỡng QC: `distinct_ts < 0.5`, dòng trùng `> 0.01`, DNS split `> 0.2`, coverage `< 0.8`; nguồn vi phạm bị loại khỏi vai trò benign (ghi trong báo cáo), không dùng ngầm.
+Run CIC benign là pool gồm toàn bộ block sạch (tối thiểu 4) dùng chung cho D1/D3/D4/D5/D7 — 8 block Monday (toàn BENIGN) + 4 block Tuesday — run ID theo thời gian nên train/calibration/report trải đều sáng/chiều; attack lấy cả khoảng tấn công ± 5 phút. Block benign loại mọi nhãn attack trong CSV của ngày (kể cả DDoS Friday). Coverage = tỷ lệ window 300 s có ≥ 1 event, kèm `max_gap_seconds` (benign bị cờ nếu gap > 900 s); nguồn chấm theo `(source, variant)` để cờ attack không loại benign cùng dataset; ngưỡng QC: `distinct_ts < 0.5`, dòng trùng `> 0.01`, DNS split `> 0.2`, coverage `< 0.8`; nguồn vi phạm bị loại khỏi vai trò benign (ghi trong báo cáo), không dùng ngầm.
 
 ### 13.3. Training
 

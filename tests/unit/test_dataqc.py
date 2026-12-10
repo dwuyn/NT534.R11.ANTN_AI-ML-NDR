@@ -175,11 +175,14 @@ def test_qc_runs_aggregates_per_source(tmp_path: Path) -> None:
     report = qc_runs(tmp_path)
 
     assert set(report["runs"]) == {"a", "b"}
-    assert report["sources"]["clean-source"]["runs"] == 1
-    assert report["sources"]["clean-source"]["flags"] == []
-    assert "window_coverage" in report["sources"]["slice-source"]["flags"]
+    assert report["sources"]["clean-source/clean-source"]["runs"] == 1
+    assert report["sources"]["clean-source/clean-source"]["flags"] == []
+    assert (
+        "window_coverage"
+        in report["sources"]["slice-source/slice-source"]["flags"]
+    )
     assert report["flagged_runs"] == ["b"]
-    assert report["flagged_sources"] == ["slice-source"]
+    assert report["flagged_sources"] == ["slice-source/slice-source"]
 
 
 def test_dataset_qc_cli_writes_report(tmp_path: Path, capsys) -> None:
@@ -206,7 +209,7 @@ def test_qc_runs_dedupes_copied_runs(tmp_path: Path) -> None:
     report = qc_runs(tmp_path)
 
     assert set(report["runs"]) == {"shared"}
-    assert report["sources"]["test-source"]["runs"] == 1
+    assert report["sources"]["test-source/test-source"]["runs"] == 1
 
 
 def test_qc_run_flags_broadcast_victim_and_self_attack(tmp_path: Path) -> None:
@@ -250,6 +253,7 @@ def _write_attack_run(
             "attacker_ip": attacker,
             "victim_ip": victim,
             "source": "shared-source",
+            "variant": "attack-v",
             "tool": "test",
         }
     )
@@ -271,7 +275,7 @@ def test_qc_runs_flags_benign_contact_with_attack_peer(tmp_path: Path) -> None:
         ],
     )
     manifest = json.loads((benign_dir / "run.json").read_text(encoding="utf-8"))
-    manifest["source"] = "shared-source"
+    manifest.update({"source": "shared-source", "variant": "benign-v"})
     (benign_dir / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
     _write_attack_run(
         root,
@@ -286,7 +290,10 @@ def test_qc_runs_flags_benign_contact_with_attack_peer(tmp_path: Path) -> None:
 
     assert "attack_peer_contact" in report["runs"]["benign"]["flags"]
     assert report["runs"]["benign"]["contamination"]["peers"] == ["203.0.113.9"]
-    assert "attack_peer_contact" in report["sources"]["shared-source"]["flags"]
+    assert (
+        "attack_peer_contact"
+        in report["sources"]["shared-source/benign-v"]["flags"]
+    )
 
 
 def test_qc_runs_ignores_attack_peers_outside_benign_time(tmp_path: Path) -> None:
@@ -302,7 +309,7 @@ def test_qc_runs_ignores_attack_peers_outside_benign_time(tmp_path: Path) -> Non
         ],
     )
     manifest = json.loads((benign_dir / "run.json").read_text(encoding="utf-8"))
-    manifest["source"] = "shared-source"
+    manifest.update({"source": "shared-source", "variant": "benign-v"})
     (benign_dir / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
     _write_attack_run(
         root / "later",
@@ -335,3 +342,61 @@ def test_qc_run_thresholds_are_configurable(tmp_path: Path) -> None:
     assert report["flags"] == []
     report = qc_run(run_dir, thresholds={"distinct_ts_ratio": 1.1})
     assert "distinct_ts:conn" in report["flags"]
+
+
+def test_qc_run_flags_benign_internal_gap(tmp_path: Path) -> None:
+    conn = [
+        *_conn(BASE_TS, BASE_TS + 6000),
+        *_conn(BASE_TS + 7000, BASE_TS + 4 * 3600),
+    ]
+    run_dir = _write_run(tmp_path, "gap", 4 * 3600, conn)
+    report = qc_run(run_dir)
+
+    assert report["coverage"]["fraction"] >= 0.8
+    assert report["coverage"]["max_gap_seconds"] == pytest.approx(1010.0)
+    assert "internal_gap" in report["flags"]
+    assert "window_coverage" not in report["flags"]
+
+    manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    manifest["kind"] = "attack"
+    (run_dir / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert "internal_gap" not in qc_run(run_dir)["flags"]
+
+
+def test_qc_gates_benign_roles_by_source_and_variant(
+    tmp_path: Path,
+) -> None:
+    benign_dir = _write_run(
+        tmp_path, "benign", 3600, _conn(BASE_TS, BASE_TS + 3600)
+    )
+    manifest = json.loads((benign_dir / "run.json").read_text(encoding="utf-8"))
+    manifest.update({"source": "dataset-x", "variant": "benign-v"})
+    (benign_dir / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    attack_dir = _write_run(
+        tmp_path / "a",
+        "attack",
+        3600,
+        _conn(BASE_TS + 7200, BASE_TS + 7200 + 3600),
+        start=BASE_TS + 7200,
+    )
+    manifest = json.loads((attack_dir / "run.json").read_text(encoding="utf-8"))
+    manifest.update(
+        {
+            "kind": "attack",
+            "scenario": "port_scan",
+            "source": "dataset-x",
+            "variant": "attack-v",
+            "attacker_ip": "10.0.0.5",
+            "victim_ip": "147.32.84.255",
+        }
+    )
+    (attack_dir / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    report = qc_runs(tmp_path)
+
+    assert set(report["sources"]) == {
+        "dataset-x/benign-v",
+        "dataset-x/attack-v",
+    }
+    assert report["sources"]["dataset-x/benign-v"]["flags"] == []
+    assert "broadcast_victim" in report["sources"]["dataset-x/attack-v"]["flags"]
+    assert report["flagged_sources"] == ["dataset-x/attack-v"]

@@ -85,13 +85,14 @@ CIC_ATTACK_MARGIN_SECONDS = 300
 CIC_ATTACK_GUARD_SECONDS = 900
 CIC_AUTH_GROUP_SECONDS = 300
 CIC_AUTH_MIN_GROUP = 3
-# One shared benign pool for D1/D3/D4/D5/D7: four blocks give every detector
-# train >= 2, calibration >= 1 and report >= 1 benign block under
-# ordered_split's count-based split.
+# One shared benign pool for D1/D3/D4/D5/D7. All clean blocks are used (four
+# is the minimum that still leaves train, calibration and report benign runs
+# under ordered_split's count-based split). Run IDs follow time order so the
+# split spreads morning and afternoon blocks across the three sections.
 CIC_BENIGN_BLOCKS = 4
-# Monday is an all-benign day; keep at least two of its blocks in the pool and
-# fill the rest from auth-rich blocks so D3 still has auth traffic.
-CIC_MONDAY_BENIGN_BLOCKS = 2
+# D3 needs auth traffic in its benign pool; refuse a corpus with fewer than
+# two auth-rich blocks instead of training a detector without benign auth.
+CIC_D3_AUTH_BLOCKS = 2
 
 
 @dataclass(frozen=True)
@@ -1119,39 +1120,27 @@ def prepare_datasets(
                 (raw_root, block)
                 for block in _benign_blocks(day_labels[raw_root], bounds)
             )
-        if not benign_candidates:
-            raise ValueError("CIC labels contain no benign blocks")
+        if len(benign_candidates) < CIC_BENIGN_BLOCKS:
+            raise ValueError(
+                f"CIC benign needs {CIC_BENIGN_BLOCKS} blocks, got "
+                f"{len(benign_candidates)}"
+            )
         auth_maxima = {
             raw_root: _auth_group_max(raw_root)
             for raw_root in {candidate[0] for candidate in benign_candidates}
         }
-        monday_candidates = [
-            (raw_root, block)
-            for raw_root, block in benign_candidates
-            if raw_root == cic.monday_raw
-        ]
-        auth_candidates = [
-            (raw_root, block)
-            for raw_root, block in benign_candidates
-            if _block_has_auth(block, auth_maxima[raw_root])
-        ]
-        selected = list(
-            monday_candidates[:CIC_MONDAY_BENIGN_BLOCKS]
+        selected = sorted(
+            benign_candidates, key=lambda candidate: candidate[1][0]
         )
-        for candidate in auth_candidates:
-            if len(selected) >= CIC_BENIGN_BLOCKS:
-                break
-            if candidate not in selected:
-                selected.append(candidate)
-        for candidate in benign_candidates:
-            if len(selected) >= CIC_BENIGN_BLOCKS:
-                break
-            if candidate not in selected:
-                selected.append(candidate)
-        if len(selected) < CIC_BENIGN_BLOCKS:
+        auth_blocks = sum(
+            1
+            for raw_root, block in selected
+            if _block_has_auth(block, auth_maxima[raw_root])
+        )
+        if auth_blocks < CIC_D3_AUTH_BLOCKS:
             raise ValueError(
-                f"CIC benign needs {CIC_BENIGN_BLOCKS} blocks, got "
-                f"{len(selected)}"
+                f"D3 needs {CIC_D3_AUTH_BLOCKS} auth-rich benign blocks, "
+                f"got {auth_blocks}"
             )
         cic_benign = [
             _block_run(

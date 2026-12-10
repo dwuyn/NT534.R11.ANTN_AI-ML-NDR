@@ -37,6 +37,7 @@ QC_THRESHOLDS = {
     "exact_duplicate_ratio": 0.01,
     "dns_split_ratio": 0.2,
     "window_coverage": 0.8,
+    "max_gap_seconds": 900.0,
 }
 DETECTOR_DIRS = frozenset(
     {"d1", "d2", "d3", "d4", "d5", "d6", "d7"}
@@ -326,6 +327,11 @@ def qc_run(
         hop_seconds,
     )
     flags = _flags(logs, dns, coverage, limits)
+    if (
+        run.kind == "benign"
+        and coverage["max_gap_seconds"] > limits["max_gap_seconds"]
+    ):
+        flags.append("internal_gap")
     if run.kind == "attack":
         flags.extend(_attack_flags(run))
     return {
@@ -474,12 +480,25 @@ def _physical_identity(path: Path) -> tuple:
 
 
 def _source_key(run: GroundTruthRun, path: Path, root: Path) -> str:
+    """Dataset identity: what the contamination check groups by."""
+
     if run.source:
         return run.source
     parts = Path(path).relative_to(root).parts
     if len(parts) > 1 and parts[0].lower() not in DETECTOR_DIRS:
         return parts[0]
     return run.variant
+
+
+def _role_key(run: GroundTruthRun, path: Path, root: Path) -> str:
+    """Benign/attack role identity: ``(dataset, variant)``.
+
+    Source flags are reported per role so an attack-run flag cannot gate the
+    same dataset's benign runs; contamination still groups by dataset source
+    so attack peers remain visible across variants.
+    """
+
+    return f"{_source_key(run, path, root)}/{run.variant}"
 
 
 def _overlap(left: GroundTruthRun, right: GroundTruthRun) -> bool:
@@ -505,6 +524,7 @@ def qc_runs(
     runs: dict[str, dict] = {}
     manifests: dict[str, GroundTruthRun] = {}
     groups: dict[str, list[str]] = defaultdict(list)
+    datasets: dict[str, list[str]] = defaultdict(list)
     seen: set[tuple] = set()
     for path in paths:
         identity = _physical_identity(path)
@@ -527,7 +547,9 @@ def qc_runs(
             raise ValueError(f"{path}: duplicate run_id {report['run_id']}")
         runs[report["run_id"]] = report
         manifests[report["run_id"]] = run
-        groups[_source_key(run, path, root)].append(report["run_id"])
+        dataset = _source_key(run, path, root)
+        groups[_role_key(run, path, root)].append(report["run_id"])
+        datasets[dataset].append(report["run_id"])
 
     duplicate_groups: list[list[str]] = []
     by_digest: dict[str, list[str]] = defaultdict(list)
@@ -541,15 +563,15 @@ def qc_runs(
             runs[run_id]["flags"].append("duplicate_capture")
     duplicate_groups.sort()
 
-    for source_run_ids in groups.values():
+    for dataset_run_ids in datasets.values():
         attack_runs = [
             manifests[run_id]
-            for run_id in source_run_ids
+            for run_id in dataset_run_ids
             if manifests[run_id].kind == "attack"
         ]
         if not attack_runs:
             continue
-        for run_id in source_run_ids:
+        for run_id in dataset_run_ids:
             run = manifests[run_id]
             if run.kind != "benign":
                 continue

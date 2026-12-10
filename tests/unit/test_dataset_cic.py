@@ -10,7 +10,9 @@ import pytest
 from ndr.datasets import (
     _attack_intervals,
     _attack_windows,
+    _auth_group_max,
     _benign_blocks,
+    _block_has_auth,
     _blocks,
     _bot_runs,
     _cic_labels,
@@ -306,3 +308,29 @@ def test_portscan_attacker_uses_labels_not_busiest_host(
     manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
 
     assert manifest["attacker_ip"] == "172.16.0.1"
+
+
+def test_auth_block_requires_a_full_bucket(tmp_path: Path) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rows = [
+        {
+            "ts": 1000.0 + index,
+            "uid": f"a{index}",
+            "id.orig_h": "10.0.0.1",
+            "id.orig_p": 40000,
+            "id.resp_h": "10.0.0.2",
+            "id.resp_p": 22,
+            "proto": "tcp",
+        }
+        for index in range(3)
+    ]
+    (raw / "ssh.log").write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    maxima = _auth_group_max(raw)
+
+    assert _block_has_auth((900.0, 1800.0), maxima)
+    # The 900 s bucket is not fully inside a block starting at 1200 s.
+    assert not _block_has_auth((1200.0, 2400.0), maxima)
