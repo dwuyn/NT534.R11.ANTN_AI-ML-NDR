@@ -90,10 +90,12 @@ def train(
     for _, conn_path in train_runs:
         records.extend(iter_conn_jsonl(conn_path))
     if not records:
-        raise ValueError("benign train runs contain no connection records")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
 
     profile = build_raw_profile(records)
     snapshots = build_snapshots(records, profile)
+    if not snapshots:
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
     if len(snapshots) < 100:
         raise ValueError(f"need >= 100 benign windows, got {len(snapshots)}")
     profile = finalize_profile(profile, snapshots)

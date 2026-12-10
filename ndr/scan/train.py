@@ -72,7 +72,7 @@ def train_scan(
     for _, conn_path in benign_train:
         records.extend(iter_conn_jsonl(conn_path))
     if not records:
-        raise ValueError("benign train runs contain no connection records")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
 
     profile = build_raw_profile(records)
     profile.feature_set_version = SCAN_FEATURE_SET_VERSION
@@ -80,7 +80,7 @@ def train_scan(
     for _, conn_path in benign_train:
         train_snapshots.extend(_snapshots_for_run(conn_path, profile))
     if not train_snapshots:
-        raise ValueError("benign train runs produced no scan windows")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
     profile = finalize_profile(profile, train_snapshots)
 
     calibration_runs = benign_runs(load_runs(split.calibration), "calibration")

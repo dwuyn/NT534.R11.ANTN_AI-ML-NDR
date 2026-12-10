@@ -86,7 +86,7 @@ def train_lateral(
     for _, mapping_path in benign_train:
         benign_events.extend(load_lateral_events(mapping_path.parent))
     if not benign_events:
-        raise ValueError("benign train runs contain no lateral events")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
 
     baseline = build_raw_lateral_profile(benign_events)
     baseline.feature_set_version = LATERAL_FEATURE_SET_VERSION
@@ -97,7 +97,7 @@ def train_lateral(
             _snapshots_for_run(run, mapping_path.parent, baseline)
         )
     if not train_snapshots:
-        raise ValueError("train runs produced no lateral windows")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
     baseline = finalize_lateral_profile(baseline, train_snapshots)
 
     x_train, y_train = _matrix(train_snapshots), _labels(train_snapshots)

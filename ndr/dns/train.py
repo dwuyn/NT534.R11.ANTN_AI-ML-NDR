@@ -112,7 +112,7 @@ def train_dns(
     for _, dns_path in benign_train:
         baseline_records.extend(iter_dns_jsonl(dns_path))
     if not baseline_records:
-        raise ValueError("benign train runs contain no DNS records")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
 
     baseline = build_raw_dns_profile(baseline_records)
     baseline.feature_set_version = DNS_FEATURE_SET_VERSION
@@ -123,7 +123,7 @@ def train_dns(
             _snapshots_for_run(run, dns_path, baseline, min_events=min_events)
         )
     if not train_snapshots:
-        raise ValueError("train runs produced no DNS windows")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
     baseline = finalize_dns_profile(baseline, train_snapshots)
 
     x_train, y_train = _matrix(train_snapshots), _labels(train_snapshots)

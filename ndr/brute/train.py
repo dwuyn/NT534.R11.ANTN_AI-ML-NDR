@@ -83,7 +83,7 @@ def train_brute(
     for _, ssh_path in benign_train:
         records.extend(load_auth_records(ssh_path.parent))
     if not records:
-        raise ValueError("benign train runs contain no auth records")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
 
     profile = build_raw_brute_profile(records)
     train_snapshots = []
@@ -92,7 +92,7 @@ def train_brute(
             _snapshots_for_run(ssh_path.parent, profile, min_events)
         )
     if not train_snapshots:
-        raise ValueError("benign train runs produced no auth windows")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
     profile = finalize_brute_profile(profile, train_snapshots)
 
     calibration_runs = benign_runs(

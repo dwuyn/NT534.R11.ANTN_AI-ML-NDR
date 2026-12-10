@@ -147,7 +147,7 @@ def train_beacon(
     for _, conn_path in benign_train:
         records.extend(iter_conn_jsonl(conn_path))
     if not records:
-        raise ValueError("benign train runs contain no connection records")
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
 
     profile = build_raw_profile(records)
     profile.feature_set_version = BEACON_FEATURE_SET_VERSION
@@ -167,8 +167,8 @@ def train_beacon(
                 )
             )
         if not snapshots:
-            raise ValueError(
-                f"benign train runs produced no {level} beacon windows"
+            raise InsufficientBenignWindows(
+                f"{CALIBRATOR_NAME}-{level}", 1, 0
             )
         train_snapshots[level] = snapshots
     profile = finalize_profile(profile, train_snapshots[IFOREST_LEVEL])

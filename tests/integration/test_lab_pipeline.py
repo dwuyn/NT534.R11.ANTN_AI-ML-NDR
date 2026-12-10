@@ -149,28 +149,31 @@ def _small_lab_fixture(tmp_path: Path) -> tuple[Path, Path]:
     return root, splits
 
 
-def _blank_calibration(
-    root: Path, splits: Path, detectors: list[str]
+def _blank_section(
+    root: Path, splits: Path, detectors: list[str], section: str
 ) -> None:
-    """Replace calibration sections with runs whose logs hold no windows."""
+    """Replace one split section with a run whose logs hold no windows."""
 
     payload = json.loads(splits.read_text(encoding="utf-8"))
     for detector in detectors:
         donor = root / payload[detector]["train"][0]
         subdir = payload[detector]["train"][0].split("/")[0]
         record = json.loads((donor / "run.json").read_text(encoding="utf-8"))
-        record["run_id"] = "blank-cal"
-        blank = root / subdir / "blank-cal"
+        run_id = f"blank-{section}"
+        record["run_id"] = run_id
+        blank = root / subdir / run_id
         blank.mkdir()
         (blank / "run.json").write_text(json.dumps(record), encoding="utf-8")
         for name in ("conn.jsonl", "ssh.jsonl", "dns.jsonl"):
             (blank / name).write_text("", encoding="utf-8")
-        payload[detector]["calibration"] = [f"{subdir}/blank-cal"]
+        payload[detector][section] = [f"{subdir}/{run_id}"]
     splits.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
-def _mixed_lab_fixture(tmp_path: Path) -> tuple[Path, Path]:
-    """D1 trainable; D2/D3/D5/D7 skip on empty calibration windows."""
+def _mixed_lab_fixture(
+    tmp_path: Path, blank_section: str = "calibration"
+) -> tuple[Path, Path]:
+    """D1 trainable; D2/D3/D5/D7 skip on an empty split section."""
 
     root = tmp_path / "mixed"
     generate(out_dir=root / "d1", seed=42, benign_runs=48, attack_runs=4)
@@ -188,7 +191,7 @@ def _mixed_lab_fixture(tmp_path: Path) -> tuple[Path, Path]:
             "D7": ("d7", 2, 2, 2),
         },
     )
-    _blank_calibration(root, splits, ["D2", "D3", "D5", "D7"])
+    _blank_section(root, splits, ["D2", "D3", "D5", "D7"], blank_section)
     return root, splits
 
 
@@ -267,7 +270,7 @@ def test_lab_train_records_calibration_skips(tmp_path: Path) -> None:
 
 def test_lab_train_skips_empty_calibration_windows(tmp_path: Path) -> None:
     root, splits = _small_lab_fixture(tmp_path)
-    _blank_calibration(root, splits, ["D1", "D2", "D3", "D5", "D7"])
+    _blank_section(root, splits, ["D1", "D2", "D3", "D5", "D7"], "calibration")
 
     summary = train_lab_models(root, splits, tmp_path / "models")
 
@@ -333,3 +336,25 @@ def test_lab_eval_requires_matching_manifest(tmp_path: Path) -> None:
     message = str(info.value)
     assert stored in message
     assert computed in message
+
+
+def test_lab_train_skips_empty_train_windows(tmp_path: Path) -> None:
+    root, splits = _mixed_lab_fixture(tmp_path, blank_section="train")
+    train_lab_models(root, splits, tmp_path / "models")
+    manifest = json.loads(
+        (tmp_path / "models" / "MANIFEST.json").read_text(encoding="utf-8")
+    )
+    assert "status" not in manifest["models"]["anomaly"]
+    for name in ("scan", "brute", "beacon", "dns"):
+        entry = manifest["models"][name]
+        assert entry["status"] == "skipped", (name, entry)
+        assert entry["reason"] == (
+            "insufficient benign windows for calibration: 0 < 1"
+        )
+
+    out = run_lab_eval(root, splits, tmp_path / "models", tmp_path / "eval")
+    payload = json.loads(splits.read_text(encoding="utf-8"))
+    assert set(out["detectors"]) == {"D1"}
+    assert set(out["total"]["runs"]) == {
+        Path(entry).name for entry in payload["D1"]["report"]
+    }
