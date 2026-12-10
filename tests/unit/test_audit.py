@@ -656,6 +656,7 @@ def test_loso_single_run_calibration_half_uses_pooled_baseline(
     assert direction["rotations"]
     assert all(
         rotation["calibration_baseline"] == "other_environments_pooled"
+        and rotation["test_baseline"] == "other_environments_pooled"
         for rotation in direction["rotations"]
     )
 
@@ -715,3 +716,63 @@ def test_features_are_computed_only_for_sampled_window_keys(
     assert built.x.shape[0] == len(computed)
     assert built.total_windows > built.x.shape[0]
     assert built.sampled is True
+
+
+def test_probe_normalizer_uses_subset_columns_not_prefixes() -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+    from dataclasses import replace
+
+    from ndr.audit import _environment_probe
+
+    rng = np.random.default_rng(7)
+    subset = ("scan_service_null_ratio", "scan_failed_ratio")
+    names = list(DETECTORS["D2"].feature_names)
+    runs = []
+    for environment in ("a", "b"):
+        for index in range(4):
+            x = rng.random((40, len(names))).astype(np.float32)
+            # Make prefix columns perfectly environment-specific; the subset
+            # columns stay random so a correct probe cannot separate the envs.
+            x[:, 0] = 10.0 if environment == "a" else -10.0
+            x[:, 1] = 5.0 if environment == "a" else -5.0
+            runs.append(
+                SimpleNamespace(
+                    source=environment,
+                    x=x,
+                    cv_group=f"{environment}-{index}",
+                    run_id=f"{environment}-{index}",
+                )
+            )
+    spec = replace(
+        DETECTORS["D2"], behavioral_features=subset
+    )
+    warnings: list[str] = []
+    probe = _environment_probe(spec, runs, 2, 7, warnings)
+
+    indices = [names.index(name) for name in subset]
+    extracted = [
+        SimpleNamespace(
+            source=run.source,
+            x=run.x[:, indices],
+            cv_group=run.cv_group,
+            run_id=run.run_id,
+        )
+        for run in runs
+    ]
+    subset_spec = replace(
+        DETECTORS["D2"],
+        feature_names=subset,
+        behavioral_features=subset,
+        env_features=(),
+        volume_features=(),
+    )
+    extracted_probe = _environment_probe(
+        subset_spec, extracted, 2, 7, []
+    )
+
+    assert probe["sets"]["behavioral"]["roc_auc"] == pytest.approx(
+        extracted_probe["sets"]["raw"]["roc_auc"], abs=1e-6
+    )
+    assert probe["sets"]["behavioral"]["roc_auc"] < 0.8

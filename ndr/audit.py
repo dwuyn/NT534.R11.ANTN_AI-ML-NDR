@@ -1211,21 +1211,25 @@ def _probe_sets(spec: DetectorSpec) -> dict[str, tuple[tuple[str, ...], bool]]:
 
 
 def _fit_normalizer(
-    runs: Sequence[RunFeatures], names: Sequence[str], seed: int
+    spec: DetectorSpec,
+    runs: Sequence[RunFeatures],
+    names: Sequence[str],
+    seed: int,
 ) -> SourceNormalizer:
+    # Fit on the same subset columns that _normalize_runs transforms; using
+    # the first len(names) columns corrupts every non-prefix subset.
+    indices = _column_indices(spec, names)
     tables: dict[str, dict[str, np.ndarray]] = {}
     by_source: dict[str, list[np.ndarray]] = defaultdict(list)
     for run in runs:
         by_source[run.source].append(run.x)
     for source, matrices in by_source.items():
-        matrix = np.vstack(matrices)
+        matrix = np.vstack(matrices)[:, indices]
         tables[source] = {
             name: np.sort(matrix[:, position].astype(float))
             for position, name in enumerate(names)
         }
-    return SourceNormalizer(
-        feature_names=tuple(names), tables=tables, seed=seed
-    )
+    return SourceNormalizer(feature_names=tuple(names), tables=tables, seed=seed)
 
 
 def _column_indices(spec: DetectorSpec, names: Sequence[str]) -> list[int]:
@@ -1348,7 +1352,7 @@ def _environment_probe(
                 for run in fold
             ]
             if normalize:
-                normalizer = _fit_normalizer(train_runs, names, seed)
+                normalizer = _fit_normalizer(spec, train_runs, names, seed)
                 x_train = _normalize_runs(
                     normalizer, train_runs, names, spec, seed, warnings, set_name
                 )
@@ -1747,6 +1751,37 @@ def _loso(
                 [contribution for _, contribution in half_contributions],
                 spec.empty_baseline,
             )
+            pooled_other = [
+                contributions[run.run_id]
+                for run in benign_runs
+                if run.source != source and run.run_id in contributions
+            ]
+            if len(calibration_base) == 1 and not pooled_other:
+                rotations.append(
+                    {
+                        "calibration_half": calibration_half,
+                        "test_half": test_half,
+                        "status": "insufficient_calibration_baseline",
+                        "reason": (
+                            "single-run calibration half has no benign "
+                            "history and no other environment to pool"
+                        ),
+                    }
+                )
+                if "other_environments_pooled" not in warnings:
+                    warnings.append("other_environments_pooled")
+                continue
+            pooled_eval = len(calibration_base) == 1 and bool(pooled_other)
+            eval_baseline = (
+                combine_baselines(pooled_other, spec.empty_baseline)
+                if pooled_eval
+                else half_baseline
+            )
+            eval_note = (
+                "other_environments_pooled"
+                if pooled_eval
+                else "target_calibration_half"
+            )
             rebuilt: dict[str, RunFeatures] = {}
 
             def _rebuild(
@@ -1766,15 +1801,10 @@ def _loso(
             for run in list(test_base) + list(
                 by_source_attack.get(source, [])
             ):
-                _rebuild(run, half_baseline, "target_calibration_half")
+                _rebuild(run, eval_baseline, eval_note)
             # Each calibration run is scored with a baseline that excludes its
             # own contribution: fitting the target table on itself would leak
             # that run's rarity into its own p-value.
-            pooled_other = [
-                contributions[run.run_id]
-                for run in benign_runs
-                if run.source != source and run.run_id in contributions
-            ]
             calibration = []
             calibration_note = "target_calibration_half_leave_one_run_out"
             for run in calibration_base:
@@ -1811,6 +1841,9 @@ def _loso(
                 "attack_runs": len(target_attack),
                 "calibration_baseline": (
                     calibration[0].baseline_note if calibration else None
+                ),
+                "test_baseline": (
+                    test_benign[0].baseline_note if test_benign else None
                 ),
             }
             if spec.heuristic is not None:

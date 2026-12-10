@@ -15,7 +15,6 @@ benign window raise instead of silently normalizing against another source.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
@@ -23,19 +22,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-
-
-def _tie_fraction(seed: int, feature: str, value: float) -> float:
-    """Deterministic uniform draw inside a tied block.
-
-    The draw is keyed by the seed, feature and value, never by the
-    environment: an environment-specific draw would inject the source identity
-    the transform is meant to remove whenever a benign feature is discrete.
-    """
-
-    payload = f"{seed}|{feature}|{value.hex()}".encode()
-    digest = hashlib.blake2b(payload, digest_size=8).digest()
-    return int.from_bytes(digest, "big") / float(1 << 64)
 
 
 @dataclass(frozen=True)
@@ -92,21 +78,6 @@ class SourceNormalizer:
 
     def environments(self) -> tuple[str, ...]:
         return tuple(sorted(self.tables))
-
-    def _percentile(
-        self, environment: str, feature: str, values: np.ndarray, value: float
-    ) -> float:
-        total = values.size
-        low = int(np.searchsorted(values, value, side="left"))
-        high = int(np.searchsorted(values, value, side="right"))
-        if low == high:
-            return low / total
-        if high - low == 1:
-            # A unique value sits between its neighbours; mid-rank keeps the
-            # transform monotone instead of adding noise to every observation.
-            return (low + 0.5) / total
-        draw = _tie_fraction(self.seed, feature, value)
-        return (low + draw * (high - low)) / total
 
     def transform(
         self, environment: str, features: Mapping[str, float]
@@ -181,11 +152,6 @@ class SourceNormalizer:
                 low[positions] + draws * (high[positions] - low[positions])
             ) / total
         return transformed
-
-    def transform_rows(
-        self, rows: Iterable[tuple[str, Mapping[str, float]]]
-    ) -> list[dict[str, float]]:
-        return [self.transform(environment, features) for environment, features in rows]
 
     def save(self, path: Path) -> None:
         payload = {

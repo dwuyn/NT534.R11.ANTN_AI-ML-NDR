@@ -103,6 +103,9 @@ def test_json_round_trip_preserves_transform(tmp_path: Path) -> None:
         for name, values in normalizer.tables[environment].items():
             assert loaded.tables[environment][name].tolist() == values.tolist()
     assert loaded.transform("b", {"f": 5.0}) == normalizer.transform("b", {"f": 5.0})
+    assert normalizer.transform("a", {"f": 2.0})["f"] == pytest.approx(
+        normalizer.transform_matrix("a", [[2.0]])[0, 0]
+    )
     assert json.loads(path.read_text(encoding="utf-8"))["environments"]
 
 
