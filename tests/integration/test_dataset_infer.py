@@ -9,7 +9,7 @@ from pathlib import Path
 from ndr.beacon.score import score_beacon
 from ndr.contracts import AlertEvent, DetectionEvent
 from ndr.lab import LAB_LOG_TYPES
-from ndr.runtime import run_infer
+from ndr.runtime import LOOKBACK_SECONDS, run_infer
 
 
 def test_run_infer_scores_all_detectors(tmp_path: Path, prelab_run) -> None:
@@ -84,7 +84,7 @@ def test_run_infer_builds_hour_windows_from_lookback_and_emits_slice(
     records.sort(key=lambda item: item["ts"])
     base = records[0]["ts"]
     slice_end_ts = math.ceil((base + 3600.0) / 300.0) * 300.0
-    lookback_start_ts = slice_end_ts - 3600.0
+    lookback_start_ts = slice_end_ts - LOOKBACK_SECONDS
 
     runs = tmp_path / "runs"
     run_dir = runs / attack.name
@@ -92,11 +92,12 @@ def test_run_infer_builds_hour_windows_from_lookback_and_emits_slice(
     shifted = [
         {
             **record,
-            "ts": record["ts"] + 1800.0,
-            "uid": f"{record['uid']}-copy",
+            "ts": record["ts"] + offset,
+            "uid": f"{record['uid']}-{int(offset)}",
         }
+        for offset in (-1800.0, 1800.0)
         for record in records
-        if record["ts"] + 1800.0 < slice_end_ts
+        if lookback_start_ts <= record["ts"] + offset < slice_end_ts
     ]
     lines = [
         json.dumps(record, sort_keys=True)
@@ -146,6 +147,16 @@ def test_run_infer_builds_hour_windows_from_lookback_and_emits_slice(
     )
     assert all(
         slice_start < event.window.end <= slice_end for event in emitted
+    )
+    # Every emitted window starts inside the 4200 s lookback and spans its
+    # full 3600 s, so no confirmed window is built from truncated data.
+    assert min(event.window.start.timestamp() for event in emitted) >= (
+        lookback_start_ts
+    )
+    assert all(
+        (event.window.end - event.window.start).total_seconds()
+        == event.window.size_sec
+        for event in emitted
     )
 
     raw = score_beacon(runs, prelab / "d5" / "model", tmp_path / "raw.jsonl")

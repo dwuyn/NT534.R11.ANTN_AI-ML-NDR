@@ -34,8 +34,11 @@ PCAP MTA có thể chứa malware sống. Chỉ xử lý trong VM dataset cô l�
 - `uv run pytest -q` xanh.
 - Input thật đã có: UWF CSV (10 MB / 0.6 MB), CIC Tuesday/Friday PCAP (11 GB / 8.3 GB), 11 PCAP MTA, GraphTunnel (234 MB).
 - UWF full Parquet tuần chỉ có **conn** (50.444 dòng, 27 cột), không có `ssh/http/files/ssl/smb/dns`; không giải quyết D3/D4/D6/D7.
-- `dataset-prep` tạo D1=252, D2=258, D3=12, D4=12, D5=51, D6=158, D7=36 run (theo `data/runs-v2/summary.json`).
-- Run chuẩn bị trước bản sửa dedup không còn hợp lệ: dedup theo `uid` làm mất các dòng DNS/HTTP nhiều transaction trên cùng một `uid`; dùng `data/runs-v2` do `dataset-prep` sinh sau bản sửa (chỉ bỏ event trùng khít).
+- `dataset-prep` tạo D1=245, D2=247, D3=4, D4=8, D5=15, D6=158, D7=36 run (theo `data/runs-v3/summary.json`).
+- Run CIC là block liên tục ≥ 1 h: benign lấy các đoạn ngoài attack ±15 phút, attack lấy cả khoảng tấn công ±5 phút; D1/D2/D3/D5 không còn slice 5–10 phút.
+- `dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json` ghi QC từng run/nguồn (distinct timestamp, dòng trùng, DNS request/response tách uid, coverage window 300 s). Nguồn vi phạm ngưỡng bị loại khỏi vai trò benign, ghi trong báo cáo.
+- QC `data/runs-v3`: CIC sạch (coverage 0.92–0.95, DNS split 0). `graph-tunnel-normal` bị cờ do timestamp DNS sụp (tỷ lệ phân biệt 0.003) và request/response tách uid (0.79); `uwf-benign` (0.41, bucket 10 phút), `mta` (0.00, run một transaction) và corpus D6 synthetic (0.50) bị cờ coverage; không dùng các nguồn này làm benign.
+- Run chuẩn bị trước bản sửa dedup không còn hợp lệ: dedup theo `uid` làm mất các dòng DNS/HTTP nhiều transaction trên cùng một `uid`; dùng `data/runs-v3` do `dataset-prep` sinh sau bản sửa (chỉ bỏ event trùng khít).
 - `dataset-train` bỏ qua (skip) detector không đủ benign window calibration ở ngân sách production; không tạo model giả. Public chỉ còn vai trò feature/robustness, không có số liệu v2 để báo cáo.
 - Image v2 chỉ chứa code; model do `ndr lab-train` sinh theo split manifest và mount lúc chạy. Image v1 `ndr-ml:0.2.0` có model + smoke fixture là artifact lịch sử, không tái lập từ repo.
 - Chưa chuyển sang ML VM target, chưa chạy `run-infer.sh` cron, chưa `--export-elk` vì thiếu `ML_HOST` và ELK credentials/CA.

@@ -35,8 +35,9 @@ MODEL_KEYS = (
 )
 ALIGNMENT_SECONDS = 600
 # The largest detector window (D5 confirmed, spec §5.1) bounds the lookback;
-# live inference reads one hour back and emits only the latest 10-minute slice.
-LOOKBACK_SECONDS = 3600
+# live inference reads that window plus the emission slice, because the first
+# confirmed window ending inside the slice starts one window before it.
+LOOKBACK_SECONDS = 3600 + ALIGNMENT_SECONDS
 DETECTOR_KEYS = ("D1", "D2", "D3", "D4", "D5", "D6", "D7")
 DETECTOR_FILES = {
     "D1": "anomaly.jsonl",

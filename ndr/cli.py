@@ -17,6 +17,7 @@ from ndr.beacon.train import train_beacon
 from ndr.brute.score import score_brute
 from ndr.brute.train import train_brute
 from ndr.datasets import prepare_datasets, train_datasets
+from ndr.dataqc import qc_runs, write_qc
 from ndr.dns.score import score_dns
 from ndr.dns.train import train_dns
 from ndr.elk import ElkConfig, export_alerts
@@ -38,6 +39,7 @@ from ndr.reporting.model_card import write_model_card
 from ndr.response.engine import ResponseSimulator, decide_response
 from ndr.response.policy import ResponsePolicy, load_allowlist
 from ndr.runtime import (
+    ALIGNMENT_SECONDS,
     LOOKBACK_SECONDS,
     model_dirs_from_root,
     prepare_live_run,
@@ -542,6 +544,26 @@ def _cmd_dataset_prep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_dataset_qc(args: argparse.Namespace) -> int:
+    report = qc_runs(Path(args.runs))
+    if args.json:
+        write_qc(report, Path(args.json))
+        print(
+            json.dumps(
+                {
+                    "runs": len(report["runs"]),
+                    "sources": len(report["sources"]),
+                    "flagged_runs": len(report["flagged_runs"]),
+                    "flagged_sources": report["flagged_sources"],
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
 def _cmd_dataset_train(args: argparse.Namespace) -> int:
     summary = train_datasets(
         runs_dir=Path(args.runs),
@@ -571,6 +593,17 @@ def _cmd_infer(args: argparse.Namespace) -> int:
         if args.window_start:
             emit_start = _parse_window(args.window_start)
             emit_end = _parse_window(args.window_end)
+            if emit_end - emit_start != timedelta(minutes=args.window_minutes):
+                raise ValueError(
+                    "window span must equal --window-minutes "
+                    f"({args.window_minutes} minutes)"
+                )
+            for label, value in (("start", emit_start), ("end", emit_end)):
+                if int(value.timestamp()) % ALIGNMENT_SECONDS != 0:
+                    raise ValueError(
+                        f"window {label} must be aligned to "
+                        f"{ALIGNMENT_SECONDS} seconds"
+                    )
         else:
             now = datetime.now(UTC)
             emit_end = datetime.fromtimestamp(
@@ -1108,6 +1141,13 @@ def _build_parser() -> argparse.ArgumentParser:
     dataset_prep.add_argument("--seed", type=int, default=42)
     dataset_prep.add_argument("--zeek", default="zeek")
     dataset_prep.set_defaults(func=_cmd_dataset_prep)
+
+    dataset_qc = subparsers.add_parser(
+        "dataset-qc", help="audit prepared run logs and window coverage"
+    )
+    dataset_qc.add_argument("--runs", required=True)
+    dataset_qc.add_argument("--json", default=None)
+    dataset_qc.set_defaults(func=_cmd_dataset_qc)
 
     dataset_train = subparsers.add_parser(
         "dataset-train", help="train all detectors from prepared dataset runs"

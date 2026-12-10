@@ -71,9 +71,21 @@ UWF_REQUIRED_COLUMNS = {
 }
 RUN_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 # D1 needs |B| >= 2/alpha, i.e. >= 2/F days of held-out benign calibration.
-# UWF buckets are 600 s, so 240 buckets = 40 h; with the 12 CIC benign runs the
-# calibration quarter is 63 runs = 10.5 h, above the 0.4 day needed at F = 5.
+# UWF buckets are 600 s, so 240 buckets = 40 h; with the CIC benign blocks the
+# calibration quarter is ~61 runs = ~12 h, above the 0.4 day needed at F = 5.
 D1_UWF_BENIGN_RUNS = 240
+# CIC runs are contiguous blocks, not back-to-back 5-minute slices: a base
+# 300 s window is then full for all but the last few starts of each run
+# (>= 91% at one hour), where short slices sat close to 50% coverage.
+CIC_BENIGN_BLOCK_SECONDS = 3600
+CIC_ATTACK_BLOCK_SECONDS = 3600
+CIC_ATTACK_MARGIN_SECONDS = 300
+# CIC labels have minute-level edges; a benign block closer than 15 minutes to
+# an attack extent would absorb attack traffic as benign.
+CIC_ATTACK_GUARD_SECONDS = 900
+CIC_AUTH_GROUP_SECONDS = 300
+CIC_AUTH_MIN_GROUP = 3
+CIC_D3_BENIGN_RUNS = 2
 
 
 @dataclass(frozen=True)
@@ -471,24 +483,159 @@ def _labels_between(
     return [row for row in labels if start <= row["ts"] <= end + 1]
 
 
-def _windows(
+def _blocks(
     low: float,
     high: float,
-    count: int,
     seconds: int,
+    margin: float = 0.0,
 ) -> list[tuple[float, float]]:
+    """Split ``[low - margin, high + margin]`` into contiguous blocks.
+
+    Blocks start at ``low`` and span ``seconds``; the final block absorbs the
+    remainder or the whole interval when it is shorter than ``seconds``. A
+    contiguous block instead of back-to-back short slices keeps the detector
+    windows inside it full-coverage.
+    """
+
+    low -= margin
+    high += margin
     if high <= low:
-        raise ValueError("cannot split an empty label interval")
-    step = seconds if seconds * count <= high - low else (high - low) / count
-    windows: list[tuple[float, float]] = []
-    for index in range(count):
-        start = low + index * step
-        end = min(start + step, high + 1)
-        if end > start:
-            windows.append((start, end))
-    if len(windows) < count:
-        raise ValueError(f"need {count} non-empty windows, got {len(windows)}")
-    return windows
+        raise ValueError("cannot split an empty interval")
+    blocks: list[tuple[float, float]] = []
+    cursor = low
+    while high - cursor >= 2 * seconds:
+        blocks.append((cursor, cursor + seconds))
+        cursor += seconds
+    blocks.append((cursor, high))
+    return blocks
+
+
+def _attack_intervals(labels: Sequence[dict]) -> list[tuple[float, float]]:
+    """Extent of every attack label, used to keep benign blocks clean."""
+
+    extents: dict[str, list[float]] = defaultdict(list)
+    for row in labels:
+        if row["label"] == "benign":
+            continue
+        extents[row["label"]].append(row["ts"])
+    return sorted((min(values), max(values)) for values in extents.values())
+
+
+def _clean_intervals(
+    bounds: tuple[float, float],
+    blocked: Sequence[tuple[float, float]],
+    guard: float,
+) -> list[tuple[float, float]]:
+    """Subtract attack extents (plus a guard band) from a day's bounds."""
+
+    low, high = bounds
+    intervals: list[tuple[float, float]] = []
+    cursor = low
+    for start, end in sorted(
+        (start - guard, end + guard) for start, end in blocked
+    ):
+        if end <= cursor:
+            continue
+        if start >= high:
+            break
+        if start > cursor:
+            intervals.append((cursor, min(start, high)))
+        cursor = max(cursor, end)
+        if cursor >= high:
+            return intervals
+    if cursor < high:
+        intervals.append((cursor, high))
+    return intervals
+
+
+def _benign_blocks(
+    labels: Sequence[dict],
+    bounds: tuple[float, float],
+    seconds: int = CIC_BENIGN_BLOCK_SECONDS,
+) -> list[tuple[float, float]]:
+    """Contiguous benign blocks outside attack extents, at least ``seconds``."""
+
+    blocks: list[tuple[float, float]] = []
+    blocked = _attack_intervals(labels)
+    for low, high in _clean_intervals(
+        bounds, blocked, CIC_ATTACK_GUARD_SECONDS
+    ):
+        # Snap to whole minutes so run edges and block steps stay on the
+        # 60 s window hop instead of carrying the raw capture's fractions.
+        low = math.ceil(low / 60.0) * 60.0
+        high = math.floor(high / 60.0) * 60.0
+        if high - low < seconds:
+            continue
+        blocks.extend(_blocks(low, high, seconds))
+    return blocks
+
+
+def _auth_group_max(
+    raw_root: Path,
+    group_seconds: int = CIC_AUTH_GROUP_SECONDS,
+) -> dict[int, int]:
+    """Largest per-source auth burst inside each ``group_seconds`` bucket."""
+
+    groups: Counter[tuple[str, str, int]] = Counter()
+    for name in ("ssh", "ftp"):
+        path = raw_root / f"{name}.log"
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            conn_id = obj.get("id") or {}
+            src = conn_id.get("orig_h") or obj.get("id.orig_h")
+            if not src:
+                continue
+            bucket = (
+                math.floor(float(obj["ts"]) / group_seconds) * group_seconds
+            )
+            groups[(src, name, bucket)] += 1
+    maxima: dict[int, int] = {}
+    for (_, _, bucket), count in groups.items():
+        maxima[bucket] = max(maxima.get(bucket, 0), count)
+    return maxima
+
+
+def _block_has_auth(
+    block: tuple[float, float],
+    maxima: dict[int, int],
+    min_group: int = CIC_AUTH_MIN_GROUP,
+    group_seconds: int = CIC_AUTH_GROUP_SECONDS,
+) -> bool:
+    start, end = block
+    return any(
+        count >= min_group
+        and start <= bucket
+        and bucket + group_seconds <= end
+        for bucket, count in maxima.items()
+    )
+
+
+def _block_run(
+    run_id: str,
+    start: float,
+    end: float,
+    expected: Sequence[str],
+    notes: str,
+) -> GroundTruthRun:
+    return _run(
+        run_id,
+        "benign",
+        "benign",
+        "cic-benign",
+        start,
+        end,
+        "0.0.0.0",
+        "0.0.0.0",
+        "cic",
+        (),
+        (),
+        expected,
+        notes,
+    )
 
 
 def _run(
@@ -526,209 +673,143 @@ def _run(
 def _attack_windows(
     labels: Sequence[dict],
     token: str,
-    count: int,
-    seconds: int,
     scenario: str,
     tool: str,
     tactic: Sequence[str],
     technique: Sequence[str],
     expected: Sequence[str],
 ) -> list[GroundTruthRun]:
-    rows = [row for row in labels if token in row["label"]]
+    """Attack blocks covering the whole labelled interval plus a margin."""
+
+    rows = sorted(
+        (row for row in labels if token in row["label"]),
+        key=lambda row: row["ts"],
+    )
     if not rows:
         raise ValueError(f"CIC labels contain no {token}")
-    low = min(row["ts"] for row in rows)
-    high = max(row["ts"] for row in rows)
-    attacker = Counter(row["src"] for row in rows).most_common(1)[0][0]
-    victim = Counter(row["dst"] for row in rows).most_common(1)[0][0]
-    return [
-        _run(
-            f"cic-{token.lower()}-{index}",
-            scenario,
-            "attack",
-            token,
-            start,
-            end,
-            attacker,
-            victim,
-            tool,
-            tactic,
-            technique,
-            expected,
-            f"CIC {token}",
-        )
-        for index, (start, end) in enumerate(
-            _windows(low, high, count, seconds), start=1
-        )
-    ]
-
-
-def _benign_windows(
-    labels: Sequence[dict],
-    count: int,
-    seconds: int,
-    expected: Sequence[str],
-    prefix: str,
-) -> list[GroundTruthRun]:
-    rows = [row for row in labels if row["label"] == "benign"]
-    if not rows:
-        raise ValueError("CIC labels contain no BENIGN rows")
-    low = min(row["ts"] for row in rows)
-    high = max(row["ts"] for row in rows)
-    return [
-        _run(
-            f"{prefix}-{index}",
-            "benign",
-            "benign",
-            "cic-benign",
-            start,
-            end,
-            "0.0.0.0",
-            "0.0.0.0",
-            "cic",
-            (),
-            (),
-            expected,
-            f"CIC benign {prefix}",
-        )
-        for index, (start, end) in enumerate(
-            _windows(low, high, count, seconds), start=1
-        )
-    ]
-
-
-def _auth_benign_windows(
-    raw_root: Path,
-    attack_runs: Sequence[GroundTruthRun],
-    count: int = 6,
-    seconds: int = 1200,
-    min_group: int = 3,
-) -> list[GroundTruthRun]:
-    groups: Counter[tuple[str, str, int]] = Counter()
-    group_seconds = 300
-    for name in ("ssh", "ftp"):
-        path = raw_root / f"{name}.log"
-        if not path.is_file():
+    blocks = _blocks(
+        rows[0]["ts"],
+        rows[-1]["ts"] + 1.0,
+        CIC_ATTACK_BLOCK_SECONDS,
+        margin=CIC_ATTACK_MARGIN_SECONDS,
+    )
+    runs: list[GroundTruthRun] = []
+    for index, (start, end) in enumerate(blocks, start=1):
+        group = [row for row in rows if start <= row["ts"] < end]
+        if not group:
             continue
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            obj = json.loads(line)
-            conn_id = obj.get("id") or {}
-            src = conn_id.get("orig_h") or obj.get("id.orig_h")
-            if not src:
-                continue
-            bucket = math.floor(float(obj["ts"]) / group_seconds) * group_seconds
-            groups[(src, name, bucket)] += 1
-    max_per_bucket: Counter[int] = Counter()
-    for (_, _, group_bucket), count_events in groups.items():
-        bucket = math.floor(group_bucket / seconds) * seconds
-        max_per_bucket[bucket] = max(max_per_bucket[bucket], count_events)
-    attack_ranges = [
-        (run.start_ts.timestamp(), run.end_ts.timestamp())
-        for run in attack_runs
-    ]
-
-    def overlaps(bucket: int) -> bool:
-        # Keep a 15-minute guard band around attack windows; CIC labels have
-        # minute-level edges and the 20-minute buckets would otherwise absorb
-        # attack traffic as benign.
-        return any(
-            bucket < attack_end + 900 and bucket + seconds > attack_start - 900
-            for attack_start, attack_end in attack_ranges
+        attacker = Counter(row["src"] for row in group).most_common(1)[0][0]
+        victim = Counter(row["dst"] for row in group).most_common(1)[0][0]
+        runs.append(
+            _run(
+                f"cic-{token.lower()}-{index}",
+                scenario,
+                "attack",
+                token,
+                start,
+                end,
+                attacker,
+                victim,
+                tool,
+                tactic,
+                technique,
+                expected,
+                f"CIC {token}",
+            )
         )
-
-    buckets = [
-        bucket
-        for bucket in sorted(max_per_bucket)
-        if max_per_bucket[bucket] >= min_group and not overlaps(bucket)
-    ][:count]
-    if len(buckets) < count:
-        raise ValueError(
-            f"D3 needs {count} benign windows with auth events, got {len(buckets)}"
-        )
-    return [
-        _run(
-            f"d3-benign-{index:02d}",
-            "benign",
-            "benign",
-            "cic-benign",
-            bucket,
-            bucket + seconds,
-            "0.0.0.0",
-            "0.0.0.0",
-            "cic",
-            (),
-            (),
-            ["D3"],
-            "CIC benign auth",
-        )
-        for index, bucket in enumerate(buckets, start=1)
-    ]
+    if not runs:
+        raise ValueError(f"CIC labels contain no {token} rows in blocks")
+    return runs
 
 
 def _bot_runs(labels: Sequence[dict]) -> list[GroundTruthRun]:
-    groups: dict[tuple[str, int], list[dict]] = defaultdict(list)
+    """One contiguous block set per botnet host over its whole attack interval."""
+
+    groups: dict[str, list[dict]] = defaultdict(list)
     for row in labels:
         if row["label"] != "bot":
             continue
         if not row["src"].startswith("192.168.10."):
             continue
-        bucket = math.floor(row["ts"] / 600.0) * 600
-        groups[(row["src"], bucket)].append(row)
+        groups[row["src"]].append(row)
     runs: list[GroundTruthRun] = []
-    for (src, bucket), group in sorted(groups.items()):
-        if len(group) < 10:
+    for src, rows in sorted(groups.items()):
+        if len(rows) < 10:
             continue
-        victim = Counter(row["dst"] for row in group).most_common(1)[0][0]
-        runs.append(
-            _run(
-                f"cic-bot-{bucket}-{src}",
-                "c2_beaconing",
-                "attack",
-                "cic-bot",
-                bucket,
-                bucket + 600,
-                src,
-                victim,
-                "cic-botnet",
-                ["TA0011"],
-                ["T1071"],
-                ["D5"],
-                "CIC botnet",
-            )
+        rows.sort(key=lambda row: row["ts"])
+        blocks = _blocks(
+            rows[0]["ts"],
+            rows[-1]["ts"] + 1.0,
+            CIC_ATTACK_BLOCK_SECONDS,
+            margin=CIC_ATTACK_MARGIN_SECONDS,
         )
+        for start, end in blocks:
+            group = [row for row in rows if start <= row["ts"] < end]
+            if len(group) < 10:
+                continue
+            victim = Counter(row["dst"] for row in group).most_common(1)[0][0]
+            runs.append(
+                _run(
+                    f"cic-bot-{int(start)}-{src}",
+                    "c2_beaconing",
+                    "attack",
+                    "cic-bot",
+                    start,
+                    end,
+                    src,
+                    victim,
+                    "cic-botnet",
+                    ["TA0011"],
+                    ["T1071"],
+                    ["D5"],
+                    "CIC botnet",
+                )
+            )
     return runs
 
 
 def _portscan_runs(labels: Sequence[dict]) -> list[GroundTruthRun]:
-    rows = [row for row in labels if row["label"] == "portscan"]
+    """Contiguous blocks over the whole port-scan interval plus a margin."""
+
+    rows = sorted(
+        (row for row in labels if row["label"] == "portscan"),
+        key=lambda row: row["ts"],
+    )
     if not rows:
         raise ValueError("CIC labels contain no PortScan rows")
-    low = min(row["ts"] for row in rows)
-    high = max(row["ts"] for row in rows)
-    attacker = Counter(row["src"] for row in rows).most_common(1)[0][0]
-    victim = Counter(row["dst"] for row in rows).most_common(1)[0][0]
-    return [
-        _run(
-            f"cic-portscan-{index}",
-            "port_scan",
-            "attack",
-            "cic-portscan",
-            start,
-            end,
-            attacker,
-            victim,
-            "cic",
-            ["TA0043"],
-            ["T1046"],
-            ["D2"],
-            "CIC PortScan",
+    blocks = _blocks(
+        rows[0]["ts"],
+        rows[-1]["ts"] + 1.0,
+        CIC_ATTACK_BLOCK_SECONDS,
+        margin=CIC_ATTACK_MARGIN_SECONDS,
+    )
+    runs: list[GroundTruthRun] = []
+    for index, (start, end) in enumerate(blocks, start=1):
+        group = [row for row in rows if start <= row["ts"] < end]
+        if not group:
+            continue
+        attacker = Counter(row["src"] for row in group).most_common(1)[0][0]
+        victim = Counter(row["dst"] for row in group).most_common(1)[0][0]
+        runs.append(
+            _run(
+                f"cic-portscan-{index}",
+                "port_scan",
+                "attack",
+                "cic-portscan",
+                start,
+                end,
+                attacker,
+                victim,
+                "cic",
+                ["TA0043"],
+                ["T1046"],
+                ["D2"],
+                "CIC PortScan",
+            )
         )
-        for index, (start, end) in enumerate(
-            _windows(low, high, 6, 120), start=1
-        )
-    ]
+    if not runs:
+        raise ValueError("CIC labels contain no PortScan rows in blocks")
+    return runs
 
 
 def _materialize_all(
@@ -1010,8 +1091,6 @@ def prepare_datasets(
             *_attack_windows(
                 tuesday_labels,
                 "ftp-patator",
-                3,
-                1200,
                 "brute_force",
                 "patator",
                 ["TA0006"],
@@ -1021,8 +1100,6 @@ def prepare_datasets(
             *_attack_windows(
                 tuesday_labels,
                 "ssh-patator",
-                3,
-                1200,
                 "brute_force",
                 "patator",
                 ["TA0006"],
@@ -1030,17 +1107,57 @@ def prepare_datasets(
                 ["D3"],
             ),
         ]
-        # D3's fixed test split is benign[5:]; every split needs at least one
-        # benign auth window, so select auth-rich windows outside attacks.
-        d3_benign = _auth_benign_windows(
-            cic.tuesday_raw,
-            d3_attacks,
-            count=6,
-            seconds=1200,
-        )
-        d3_runs = [*d3_attacks, *d3_benign]
-        _materialize_all(cic.tuesday_raw, d3_runs, out_dir / "d3")
-        d3_paths = {run.run_id: out_dir / "d3" / run.run_id for run in d3_runs}
+        # CIC benign runs are contiguous blocks outside every attack extent:
+        # short back-to-back slices left most 300 s windows truncated and let
+        # attack traffic leak into benign calibration. D3 additionally needs
+        # auth bursts inside its blocks; D5 takes the remaining blocks.
+        benign_candidates: list[tuple[Path, tuple[float, float]]] = []
+        for labels, bounds, raw_root in (
+            (tuesday_labels, cic.tuesday_bounds, cic.tuesday_raw),
+            (friday_labels, cic.friday_bounds, cic.friday_raw),
+        ):
+            benign_candidates.extend(
+                (raw_root, block)
+                for block in _benign_blocks(labels, bounds)
+            )
+        auth_maxima = {
+            raw_root: _auth_group_max(raw_root)
+            for raw_root in {candidate[0] for candidate in benign_candidates}
+        }
+        d3_candidates = [
+            (raw_root, block)
+            for raw_root, block in benign_candidates
+            if _block_has_auth(block, auth_maxima[raw_root])
+        ]
+        if len(d3_candidates) < CIC_D3_BENIGN_RUNS:
+            raise ValueError(
+                f"D3 needs {CIC_D3_BENIGN_RUNS} benign auth blocks, got "
+                f"{len(d3_candidates)}"
+            )
+        d3_selected = d3_candidates[:CIC_D3_BENIGN_RUNS]
+        d3_benign = [
+            _block_run(
+                f"d3-benign-{index:02d}",
+                block[0],
+                block[1],
+                ["D3"],
+                "CIC benign auth",
+            )
+            for index, (_, block) in enumerate(d3_selected, start=1)
+        ]
+        selected_blocks = {block for _, block in d3_selected}
+        d5_benign_candidates = [
+            (raw_root, block)
+            for raw_root, block in benign_candidates
+            if block not in selected_blocks
+        ]
+        _materialize_all(cic.tuesday_raw, d3_attacks, out_dir / "d3")
+        for (raw_root, _), run in zip(d3_selected, d3_benign):
+            _materialize_one(raw_root, run, out_dir / "d3")
+        d3_paths = {
+            run.run_id: out_dir / "d3" / run.run_id
+            for run in [*d3_attacks, *d3_benign]
+        }
         for run in d3_attacks:
             _assert_attacker(d3_paths[run.run_id], run.attacker_ip)
         d3_benign_paths = [d3_paths[run.run_id] for run in d3_benign]
@@ -1051,10 +1168,15 @@ def prepare_datasets(
                     "provide the Monday PCAP"
                 )
             monday_labels = _labels_between(cic.labels, cic.monday_bounds)
-            monday_benign = _benign_windows(
-                monday_labels, 6, 1200, ["D4"], "d4-benign"
-            )
-            for run in monday_benign:
+            monday_blocks = _benign_blocks(monday_labels, cic.monday_bounds)
+            if len(monday_blocks) < 2:
+                raise ValueError(
+                    f"D4 benign needs 2 Monday blocks, got {len(monday_blocks)}"
+                )
+            for index, (start, end) in enumerate(monday_blocks[:2], start=1):
+                run = _block_run(
+                    f"d4-benign-{index}", start, end, ["D4"], "CIC benign"
+                )
                 path = _materialize_one(cic.monday_raw, run, out_dir / "d4")
                 if not _has_lines(path / "http.jsonl"):
                     raise ValueError(
@@ -1065,34 +1187,33 @@ def prepare_datasets(
                 _link_run(path, out_dir / "d4" / path.name)
 
         d5_attacks = _bot_runs(friday_labels)
-        if len(d5_attacks) < 6:
+        if len(d5_attacks) < 2:
             raise ValueError(
-                f"D5 needs >=6 CIC botnet runs, got {len(d5_attacks)}"
+                f"D5 needs >=2 CIC botnet blocks, got {len(d5_attacks)}"
             )
         _materialize_all(cic.friday_raw, d5_attacks, out_dir / "d5")
         for run in d5_attacks:
             _assert_attacker(out_dir / "d5" / run.run_id, run.attacker_ip)
 
         d5_benign: list[GroundTruthRun] = []
-        for run in _benign_windows(friday_labels, 6, 600, ["D5"], "d5-benign"):
+        for index, (raw_root, block) in enumerate(
+            d5_benign_candidates, start=1
+        ):
+            run = _block_run(
+                f"d5-benign-{index:02d}",
+                block[0],
+                block[1],
+                ["D5"],
+                "CIC benign conn",
+            )
             try:
-                _materialize_one(cic.friday_raw, run, out_dir / "d5")
+                _materialize_one(raw_root, run, out_dir / "d5")
             except ValueError:
                 continue
             d5_benign.append(run)
-        if len(d5_benign) < 6:
-            d5_benign = []
-            for run in _benign_windows(
-                tuesday_labels, 6, 600, ["D5"], "d5-tue-benign"
-            ):
-                try:
-                    _materialize_one(cic.tuesday_raw, run, out_dir / "d5")
-                except ValueError:
-                    continue
-                d5_benign.append(run)
-        if len(d5_benign) < 6:
+        if len(d5_benign) < 2:
             raise ValueError(
-                f"D5 needs >=6 benign conn windows, got {len(d5_benign)}"
+                f"D5 needs >=2 benign conn blocks, got {len(d5_benign)}"
             )
 
         d1_runs = _d1_runs(uwf, d3_benign, d5_benign)

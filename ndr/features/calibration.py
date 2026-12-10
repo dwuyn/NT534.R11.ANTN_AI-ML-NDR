@@ -76,6 +76,18 @@ class BenignCalibrator:
     def windows_per_day(self) -> float:
         return float(self.benign.size) / self.days
 
+    @property
+    def raw_range(self) -> float:
+        """Spread of raw scores on the benign calibration slice.
+
+        D5 uses it to put each component's per-feature contributions on the
+        same scale: a term reaching this spread is one benign-range away from
+        the calmest benign window, so an unbounded novelty score does not
+        dominate every explanation by magnitude alone.
+        """
+
+        return float(self.benign[-1] - self.benign[0])
+
     def p_values(self, raw: np.ndarray, ids: Sequence[str]) -> np.ndarray:
         scores = np.asarray(raw, dtype=float)
         if scores.size != len(ids):

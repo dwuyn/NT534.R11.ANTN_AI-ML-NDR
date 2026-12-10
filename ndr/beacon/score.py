@@ -6,7 +6,11 @@ from pathlib import Path
 
 import joblib
 from ndr.anomaly.train import discover_runs
-from ndr.beacon.model import anomaly_raw, top_features
+from ndr.beacon.model import (
+    anomaly_raw,
+    component_contributions,
+    top_features,
+)
 from ndr.beacon.train import (
     LEVEL_ORDER,
     heuristic_raw_scores,
@@ -104,6 +108,7 @@ def score_beacon(
             matrix = iforest_matrix(snapshots)
             ids = [snapshot.snapshot_id for snapshot in snapshots]
             calibrator_heuristic = calibrators[level][0]
+            calibrator_novelty = calibrators[level][2]
             p_values, beyond_benign_range = combined_component_p_values(
                 calibrators[level],
                 (
@@ -123,10 +128,20 @@ def score_beacon(
 
             for snapshot, row in zip(snapshots, rows):
                 contribution = contribution_vector(
-                    {
-                        **beacon_contributions(snapshot.features),
-                        **beacon_novelty_contributions(snapshot.features),
-                    },
+                    component_contributions(
+                        {
+                            "heuristic": beacon_contributions(
+                                snapshot.features
+                            ),
+                            "novelty": beacon_novelty_contributions(
+                                snapshot.features
+                            ),
+                        },
+                        {
+                            "heuristic": calibrator_heuristic.raw_range,
+                            "novelty": calibrator_novelty.raw_range,
+                        },
+                    ),
                     BEACON_FEATURE_NAMES,
                 )
                 events.append(

@@ -8,6 +8,7 @@ import pytest
 
 from ndr.datasets import (
     _attack_windows,
+    _blocks,
     _bot_runs,
     _cic_labels,
     _portscan_runs,
@@ -75,8 +76,6 @@ def test_cic_attack_and_portscan_windows() -> None:
     ftp = _attack_windows(
         labels,
         "ftp-patator",
-        3,
-        1200,
         "brute_force",
         "patator",
         ["TA0006"],
@@ -86,16 +85,14 @@ def test_cic_attack_and_portscan_windows() -> None:
     ssh = _attack_windows(
         labels,
         "ssh-patator",
-        3,
-        1200,
         "brute_force",
         "patator",
         ["TA0006"],
         ["T1110"],
         ["D3"],
     )
-    assert len(ftp) == 3
-    assert len(ssh) == 3
+    assert len(ftp) == 1
+    assert len(ssh) == 1
     assert ftp[0].attacker_ip == "205.174.165.73"
     assert ftp[0].expected_detection == ["D3"]
 
@@ -110,7 +107,36 @@ def test_cic_attack_and_portscan_windows() -> None:
             for index in range(100)
         ]
     )
-    assert len(portscan) == 6
+    assert len(portscan) == 1
+
+
+def test_attack_blocks_cover_the_whole_interval_with_margin() -> None:
+    labels = [
+        {
+            "ts": 1000.0 + index * 60,
+            "label": "portscan",
+            "src": "205.174.165.73",
+            "dst": "205.174.165.68",
+        }
+        for index in range(150)  # 2.5 h of scan traffic
+    ]
+    runs = _portscan_runs(labels)
+
+    assert len(runs) == 2
+    spans = [
+        (run.end_ts - run.start_ts).total_seconds() for run in runs
+    ]
+    assert all(span >= 3600 for span in spans)
+    starts = sorted(run.start_ts for run in runs)
+    assert (starts[1] - starts[0]).total_seconds() == pytest.approx(spans[0])
+
+
+def test_blocks_are_contiguous_and_keep_an_hour_minimum() -> None:
+    blocks = _blocks(0.0, 2 * 3600 + 600.0, 3600)
+
+    assert [(end - start) for start, end in blocks] == [3600.0, 4200.0]
+    for (_, end), (start, _) in zip(blocks, blocks[1:]):
+        assert end == start
 
 
 def test_cic_bot_runs_require_six_groups() -> None:

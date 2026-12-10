@@ -446,9 +446,17 @@ uv run ndr prelab-demo --workdir /tmp/prelab --seed 42
 ```bash
 uv run ndr dataset-prep \
   --root data/datasets \
-  --out data/runs \
+  --out data/runs-v3 \
   --zeek scripts/zeek-docker
 ```
+
+QC từng run và từng nguồn (rows/log, tỷ lệ timestamp phân biệt, dòng trùng khít, tỷ lệ DNS request/response tách uid, tỷ lệ window phủ đủ):
+
+```bash
+uv run ndr dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json
+```
+
+Run CIC là block liên tục ≥ 1 h (attack lấy cả khoảng tấn công ± 5 phút), không còn slice 5–10 phút: window 300 s gần như phủ đủ, và block benign/attack không chồng thời gian nên calibration/report tách theo thời gian. Ngưỡng QC: `distinct_ts < 0.5`, dòng trùng `> 0.01`, DNS split `> 0.2`, coverage `< 0.8`; nguồn vi phạm bị loại khỏi vai trò benign (ghi trong báo cáo), không dùng ngầm.
 
 ### 13.3. Training
 
@@ -477,7 +485,7 @@ uv run ndr infer \
   --window-minutes 10
 ```
 
-`infer` chỉ score các detector có model dir dưới `--models`; detector thiếu model được ghi trong `summary.json` → `missing_detectors` và không sinh detection file (lab-train có thể chỉ train 5 detector). Với `--raw`, lần chạy đọc lookback 1 h `[slice_end − 3600 s, slice_end]` để dựng đủ window D5 1 h, nhưng chỉ emit detection có `window.end` trong slice 10 phút `(slice_end − 600 s, slice_end]` nên các lần cron không lặp window.
+`infer` chỉ score các detector có model dir dưới `--models`; detector thiếu model được ghi trong `summary.json` → `missing_detectors` và không sinh detection file (lab-train có thể chỉ train 5 detector). Với `--raw`, lần chạy đọc lookback `[slice_end − 4200 s, slice_end]` = window D5 confirmed 1 h + slice emit 10 phút, nên window confirmed đầu tiên kết thúc trong slice vẫn có đủ 3600 s dữ liệu; chỉ emit detection có `window.end` trong slice 10 phút `(slice_end − 600 s, slice_end]` để cron không lặp window. `--window-start/--window-end` phải cách nhau đúng `--window-minutes` và cả hai align 600 s.
 
 Hoặc:
 

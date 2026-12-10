@@ -4,6 +4,7 @@ import math
 
 import pytest
 
+from ndr.beacon.model import component_contributions
 from ndr.features.heuristics import (
     beacon_contributions,
     beacon_novelty,
@@ -86,3 +87,28 @@ def test_scan_and_dns_guards() -> None:
     assert scan_guard({"scan_unique_ports": 0, "scan_unique_hosts": 10})
     assert not dns_guard({"unique_subdomains": 9})
     assert dns_guard({"unique_subdomains": 10})
+
+
+def test_component_contributions_scale_within_component() -> None:
+    scaled = component_contributions(
+        {
+            "heuristic": {"ts_skew": 0.28, "ds_madm": 0.03},
+            "novelty": {"dst_rarity": 3.0, "host_pair_novelty_ratio": 1.0},
+        },
+        {"heuristic": 0.35, "novelty": 6.0},
+    )
+
+    assert scaled["ts_skew"] == pytest.approx(0.8)
+    assert scaled["ds_madm"] == pytest.approx(0.03 / 0.35)
+    assert scaled["dst_rarity"] == pytest.approx(0.5)
+    assert scaled["host_pair_novelty_ratio"] == pytest.approx(1.0 / 6.0)
+    # The unbounded novelty term no longer outranks a strong heuristic term
+    # merely because its raw scale is larger.
+    assert abs(scaled["ts_skew"]) > abs(scaled["dst_rarity"])
+
+
+def test_component_contributions_keep_terms_without_a_range() -> None:
+    scaled = component_contributions(
+        {"novelty": {"dst_rarity": 4.0}}, {"novelty": 0.0}
+    )
+    assert scaled == {"dst_rarity": 4.0}

@@ -5,7 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from ndr.runtime import model_dirs_from_root, prepare_live_run
+from ndr.features.beacon import BEACON_LEVELS
+from ndr.runtime import (
+    ALIGNMENT_SECONDS,
+    LOOKBACK_SECONDS,
+    model_dirs_from_root,
+    prepare_live_run,
+)
+
+
+def test_live_lookback_covers_largest_window_plus_slice() -> None:
+    assert LOOKBACK_SECONDS == max(BEACON_LEVELS.values()) + ALIGNMENT_SECONDS
 
 
 def test_prepare_live_run_accepts_empty_window(tmp_path: Path) -> None:

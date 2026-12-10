@@ -2,12 +2,38 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from typing import Sequence
 
 import numpy as np
 
 from ndr.contracts import FeatureSnapshot, TopFeature
 from ndr.features.baseline import BaselineProfile
+
+
+def component_contributions(
+    components: Mapping[str, Mapping[str, float]],
+    ranges: Mapping[str, float],
+) -> dict[str, float]:
+    """Scale each component's feature terms by that component's benign spread.
+
+    The heuristic terms are bounded by their fixed weights, while
+    ``dst_rarity`` is unbounded, so ranking raw terms makes the novelty
+    component dominate every explanation. Dividing each term by the raw range
+    observed on the benign calibration slice makes one unit of explanation one
+    benign-range for every component. A component with no spread (or a
+    missing range) keeps its raw terms.
+    """
+
+    scaled: dict[str, float] = {}
+    for component, contributions in components.items():
+        span = float(ranges.get(component, 0.0))
+        if not math.isfinite(span) or span <= 0.0:
+            span = 1.0
+        for name, value in contributions.items():
+            scaled[name] = float(value) / span
+    return scaled
 
 
 def anomaly_raw(iforest, matrix: np.ndarray) -> np.ndarray:
