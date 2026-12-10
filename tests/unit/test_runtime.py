@@ -35,6 +35,13 @@ def test_prepare_live_run_rejects_unaligned_window(tmp_path: Path) -> None:
         prepare_live_run([raw], tmp_path / "runs", start, end)
 
 
-def test_model_root_requires_all_detectors(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError):
+def test_model_root_scores_existing_detectors_only(tmp_path: Path) -> None:
+    (tmp_path / "scan").mkdir()
+    (tmp_path / "beacon").mkdir()
+    dirs = model_dirs_from_root(tmp_path)
+    assert dirs == {"scan": tmp_path / "scan", "beacon": tmp_path / "beacon"}
+
+
+def test_model_root_requires_at_least_one_detector(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="no detector model"):
         model_dirs_from_root(tmp_path)

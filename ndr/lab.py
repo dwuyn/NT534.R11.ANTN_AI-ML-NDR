@@ -24,7 +24,7 @@ from ndr.brute.train import train_brute
 from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.dns.score import score_dns
 from ndr.dns.train import train_dns
-from ndr.evaluation import evaluate
+from ndr.evaluation import detection_matches_run, evaluate
 from ndr.features.calibration import InsufficientBenignWindows
 from ndr.reporting.model_card import write_model_card
 from ndr.risk.engine import (
@@ -310,12 +310,14 @@ def _sha256_file(path: Path) -> str:
 def _git_commit() -> str:
     result = subprocess.run(
         ["git", "rev-parse", "HEAD"],
-        cwd=Path.cwd(),
-        check=True,
+        cwd=Path(__file__).resolve().parent,
+        check=False,
         capture_output=True,
         text=True,
     )
-    return result.stdout.strip()
+    if result.returncode != 0:
+        return "unknown"
+    return result.stdout.strip() or "unknown"
 
 
 def _require_lab_splits(splits: Mapping[str, RunSplit]) -> None:
@@ -390,6 +392,7 @@ def train_lab_models(
     _ensure_empty_directory(out_dir, "models directory")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    commit = _git_commit()
     models: dict[str, dict] = {}
     for detector, model_name in LAB_MODEL_DIRS.items():
         model_dir = out_dir / model_name
@@ -416,7 +419,7 @@ def train_lab_models(
         write_model_card(model_dir, out_dir / "cards" / f"{model_name}.md")
 
     manifest = {
-        "commit": _git_commit(),
+        "commit": commit,
         "created_at": datetime.now(UTC).isoformat(),
         "splits_sha256": _sha256_file(splits_path),
         "models": models,
@@ -522,6 +525,27 @@ def run_lab_eval(
         )
         alerts = build_alerts(events, enrichment)
         metrics = evaluate(alerts, events, runs)
+        if detector == "D1":
+            # D1 is corroboration-only (spec §5.5): report its window-level
+            # FP/day, and keep its attack runs out of the aggregate metrics.
+            detectors[detector] = {
+                "model": model_name,
+                "runs": [record.run_id for record in runs],
+                "corroboration_only": True,
+                "detector_fp_per_day": metrics["detector_fp_per_day"],
+            }
+            attack_runs = [record for record in runs if record.kind == "attack"]
+            all_events.extend(
+                event
+                for event in events
+                if not any(
+                    detection_matches_run(event, run) for run in attack_runs
+                )
+            )
+            for record in runs:
+                if record.kind != "attack":
+                    records_by_id.setdefault(record.run_id, record)
+            continue
         metrics["runs"] = [record.run_id for record in runs]
         metrics["model"] = model_name
         detectors[detector] = metrics
@@ -561,15 +585,28 @@ def run_lab_eval(
     if detectors:
         lines.extend(
             [
-                "| detector | model | runs | run_recall | alert_fp_per_day |",
-                "|---|---|---:|---:|---:|",
+                "| detector | model | runs | run_recall | alert_fp_per_day | detector_fp_per_day |",
+                "|---|---|---:|---:|---:|---:|",
             ]
         )
         for detector, entry in detectors.items():
+            detector_fp = sum(
+                item["value"] for item in entry["detector_fp_per_day"].values()
+            )
+            corroboration_only = entry.get("corroboration_only", False)
+            run_recall = (
+                "-"
+                if corroboration_only
+                else f"{entry['run_recall']['value']:.2f}"
+            )
+            alert_fp = (
+                "-"
+                if corroboration_only
+                else f"{entry['alert_fp_per_day']['value']:.2f}"
+            )
             lines.append(
                 f"| {detector} | {entry['model']} | {len(entry['runs'])} | "
-                f"{entry['run_recall']['value']:.2f} | "
-                f"{entry['alert_fp_per_day']['value']:.2f} |"
+                f"{run_recall} | {alert_fp} | {detector_fp:.2f} |"
             )
     else:
         lines.append("No detector trained; report metrics are null.")

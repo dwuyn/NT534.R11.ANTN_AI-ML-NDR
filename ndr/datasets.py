@@ -1192,20 +1192,23 @@ def train_datasets(
     d2_fp_budget_per_day = 5.0
     d6_fp_budget_per_day = 50.0
 
-    metadata = {
-        "D1": train(
-            ordered_split(runs_dir / "d1"),
-            out_dir=models_dir / "anomaly",
-            seed=seed,
-        ),
-        "D2": train_scan(
-            ordered_split(runs_dir / "d2"),
-            out_dir=models_dir / "scan",
-            fp_budget_per_day=d2_fp_budget_per_day,
-        ),
-    }
+    metadata: dict[str, ModelMetadata] = {}
     summaries: dict[str, dict] = {}
     for key, runs_name, model_name, train_fn, train_kwargs in (
+        (
+            "D1",
+            "d1",
+            "anomaly",
+            train,
+            {"seed": seed},
+        ),
+        (
+            "D2",
+            "d2",
+            "scan",
+            train_scan,
+            {"fp_budget_per_day": d2_fp_budget_per_day},
+        ),
         (
             "D3",
             "d3",

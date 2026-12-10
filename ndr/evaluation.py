@@ -6,14 +6,25 @@ positives are expressed per benign-observed day.
 
 Matching semantics
 ------------------
-An alert belongs to an attack run when ``entities["src_ip"]`` equals the run's
-``attacker_ip``, any ``entities["dst_ip"]`` equals the run's ``victim_ip``, and
-``[first_seen, last_seen]`` overlaps ``[start_ts, end_ts]`` (``timestamp``
-substitutes for a missing interval). The attacker IP also carries benign
-traffic, so an alert from the attacker to another destination, or outside the
-run interval, is a false positive. Detections use the same source,
-destination and window-overlap semantics on ``DetectionEvent.entity`` and
-``DetectionEvent.window``.
+An alert's seed detections are the ``DetectionEvent`` objects named by its
+``evidence["detections"]`` snapshot ids. When those resolve, the alert
+belongs to an attack run when at least one seed detection has
+``entity.src_ip`` == the run's ``attacker_ip``, ``entity.dst_ip`` empty or
+equal to the run's ``victim_ip``, and a window overlapping
+``[start_ts, end_ts]``. This uses the detection's full window rather than the
+alert's window-end timestamps, so runs shorter than a window are still
+matched. Alerts without resolvable seed detections fall back to
+``[first_seen, last_seen]`` (``timestamp`` substitutes for a missing
+interval) overlapping the run.
+
+The attacker IP also carries benign traffic: an alert from the attacker to a
+destination other than the victim that overlaps an attack run's interval is
+excluded from the metrics entirely (neither true positive nor false
+positive, spec §6.2). An alert from the attacker IP outside every run is a
+false positive.
+
+Detections use the same source, destination and window-overlap semantics on
+``DetectionEvent.entity`` and ``DetectionEvent.window``.
 
 Output shape of :func:`evaluate`
 --------------------------------
@@ -53,7 +64,7 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 
 from scipy.stats import chi2
@@ -107,13 +118,38 @@ def _alert_interval(alert: AlertEvent) -> tuple[datetime, datetime]:
     return first, alert.last_seen or first
 
 
-def alert_matches_run(alert: AlertEvent, run: GroundTruthRun) -> bool:
-    """Whether ``alert`` is attributable to the attack run ``run``."""
+def _alert_detections(
+    alert: AlertEvent,
+    detections_by_snapshot: Mapping[str, DetectionEvent] | None,
+) -> list[DetectionEvent]:
+    if not detections_by_snapshot:
+        return []
+    ids = alert.evidence.get("detections") or []
+    return [
+        detections_by_snapshot[snapshot_id]
+        for snapshot_id in ids
+        if snapshot_id in detections_by_snapshot
+    ]
+
+
+def alert_matches_run(
+    alert: AlertEvent,
+    run: GroundTruthRun,
+    detections_by_snapshot: Mapping[str, DetectionEvent] | None = None,
+) -> bool:
+    """Whether ``alert`` is attributable to the attack run ``run``.
+
+    Seed detections named in the alert evidence take precedence; an alert
+    without resolvable seeds falls back to its own interval.
+    """
 
     if run.kind != "attack" or run.attacker_ip is None:
         return False
     if alert.entities.get("src_ip") != run.attacker_ip:
         return False
+    seeds = _alert_detections(alert, detections_by_snapshot)
+    if seeds:
+        return any(detection_matches_run(detection, run) for detection in seeds)
     dst_ip = alert.entities.get("dst_ip")
     if dst_ip is not None and dst_ip != run.victim_ip:
         return False
@@ -121,7 +157,7 @@ def alert_matches_run(alert: AlertEvent, run: GroundTruthRun) -> bool:
     return first <= run.end_ts and last >= run.start_ts
 
 
-def _detection_matches_run(detection: DetectionEvent, run: GroundTruthRun) -> bool:
+def detection_matches_run(detection: DetectionEvent, run: GroundTruthRun) -> bool:
     if run.kind != "attack" or run.attacker_ip is None:
         return False
     entity = detection.entity
@@ -131,6 +167,47 @@ def _detection_matches_run(detection: DetectionEvent, run: GroundTruthRun) -> bo
         return False
     window = detection.window
     return window.start <= run.end_ts and window.end >= run.start_ts
+
+
+def _alert_other_destination_overlaps(
+    alert: AlertEvent,
+    run: GroundTruthRun,
+    detections_by_snapshot: Mapping[str, DetectionEvent] | None,
+) -> bool:
+    """Attacker alert to a non-victim destination overlapping the run."""
+
+    if run.kind != "attack" or run.attacker_ip is None:
+        return False
+    if alert.entities.get("src_ip") != run.attacker_ip:
+        return False
+    dst_ip = alert.entities.get("dst_ip")
+    if dst_ip is None or dst_ip == run.victim_ip:
+        return False
+    seeds = _alert_detections(alert, detections_by_snapshot)
+    if seeds:
+        return any(
+            detection.entity.src_ip == run.attacker_ip
+            and detection.window.start <= run.end_ts
+            and detection.window.end >= run.start_ts
+            for detection in seeds
+        )
+    first, last = _alert_interval(alert)
+    return first <= run.end_ts and last >= run.start_ts
+
+
+def _alert_match_time(
+    alert: AlertEvent,
+    run: GroundTruthRun,
+    detections_by_snapshot: Mapping[str, DetectionEvent] | None,
+) -> datetime:
+    seeds = [
+        detection
+        for detection in _alert_detections(alert, detections_by_snapshot)
+        if detection_matches_run(detection, run)
+    ]
+    if seeds:
+        return min(detection.timestamp for detection in seeds)
+    return _alert_interval(alert)[0]
 
 
 def _runs_by_attacker(runs: Sequence[GroundTruthRun]) -> dict[str, list[GroundTruthRun]]:
@@ -157,6 +234,9 @@ def evaluate(
     report_days = observed_days(benign_runs)
 
     runs_by_attacker = _runs_by_attacker(attack_runs)
+    detections_by_snapshot = {
+        detection.snapshot_id: detection for detection in detections
+    }
     alerts_by_src: dict[str, list[AlertEvent]] = {}
     for alert in alerts:
         src_ip = alert.entities.get("src_ip")
@@ -176,20 +256,34 @@ def evaluate(
         matching = [
             alert
             for alert in alerts_by_src.get(run.attacker_ip, ())
-            if alert_matches_run(alert, run)
+            if alert_matches_run(alert, run, detections_by_snapshot)
         ]
         if not matching:
             continue
         detected += 1
         detected_by_variant[run.variant] += 1
-        first_seen = min(_alert_interval(alert)[0] for alert in matching)
+        first_seen = min(
+            _alert_match_time(alert, run, detections_by_snapshot)
+            for alert in matching
+        )
         mttds.append(max(0.0, (first_seen - run.start_ts).total_seconds()))
 
     fp_alerts = 0
     for alert in alerts:
         candidates = runs_by_attacker.get(alert.entities.get("src_ip") or "", ())
-        if not any(alert_matches_run(alert, run) for run in candidates):
-            fp_alerts += 1
+        if any(
+            alert_matches_run(alert, run, detections_by_snapshot)
+            for run in candidates
+        ):
+            continue
+        if any(
+            _alert_other_destination_overlaps(
+                alert, run, detections_by_snapshot
+            )
+            for run in candidates
+        ):
+            continue
+        fp_alerts += 1
 
     detector_counts: dict[str, int] = {}
     for detection in detections:
@@ -198,7 +292,7 @@ def evaluate(
         rule_id = detection.rule.id
         detector_counts.setdefault(rule_id, 0)
         candidates = runs_by_attacker.get(detection.entity.src_ip, ())
-        if not any(_detection_matches_run(detection, run) for run in candidates):
+        if not any(detection_matches_run(detection, run) for run in candidates):
             detector_counts[rule_id] += 1
 
     recall_low, recall_high = wilson_interval(detected, len(attack_runs))

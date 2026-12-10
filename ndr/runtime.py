@@ -10,7 +10,7 @@ from pathlib import Path
 from ndr.anomaly.score import score
 from ndr.beacon.score import score_beacon
 from ndr.brute.score import score_brute
-from ndr.contracts import GroundTruthRun
+from ndr.contracts import DetectionEvent, GroundTruthRun
 from ndr.dns.score import score_dns
 from ndr.elk import ElkConfig, export_alerts
 from ndr.lab import prepare_lab_runs
@@ -34,6 +34,9 @@ MODEL_KEYS = (
     "dns",
 )
 ALIGNMENT_SECONDS = 600
+# The largest detector window (D5 confirmed, spec §5.1) bounds the lookback;
+# live inference reads one hour back and emits only the latest 10-minute slice.
+LOOKBACK_SECONDS = 3600
 DETECTOR_KEYS = ("D1", "D2", "D3", "D4", "D5", "D6", "D7")
 DETECTOR_FILES = {
     "D1": "anomaly.jsonl",
@@ -44,19 +47,39 @@ DETECTOR_FILES = {
     "D6": "lateral.jsonl",
     "D7": "dns.jsonl",
 }
+DETECTOR_MODELS = {
+    detector: model
+    for detector, model in zip(DETECTOR_KEYS, MODEL_KEYS)
+}
+DETECTOR_SCORERS = {
+    "D1": score,
+    "D2": score_scan,
+    "D3": score_brute,
+    "D4": score_malware,
+    "D5": score_beacon,
+    "D6": score_lateral,
+    "D7": score_dns,
+}
 
 
 def model_dirs_from_root(root: Path) -> dict[str, Path]:
+    """Model dirs present under ``root``, keyed like :data:`MODEL_KEYS`.
+
+    Lab training only writes the detectors it could calibrate, so a deploy
+    root may hold a subset. At least one detector must be present.
+    """
+
     root = Path(root)
-    dirs = {key: root / key for key in MODEL_KEYS}
-    missing = [
-        str(path)
-        for path in dirs.values()
-        if not path.is_dir()
-    ]
-    if missing:
-        raise FileNotFoundError(", ".join(missing))
+    dirs = {key: root / key for key in MODEL_KEYS if (root / key).is_dir()}
+    if not dirs:
+        raise FileNotFoundError(f"{root}: no detector model directories")
     return dirs
+
+
+def _write_detections(path: Path, events: Sequence[DetectionEvent]) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(event.model_dump_json() + "\n")
 
 
 def _validate_window(start: datetime, end: datetime) -> None:
@@ -120,12 +143,33 @@ def run_infer(
     model_dirs: Mapping[str, Path],
     enrichment_path: Path | None = None,
     export_elk: bool = False,
+    emit_start: datetime | None = None,
+    emit_end: datetime | None = None,
 ) -> dict:
-    if set(model_dirs) != set(MODEL_KEYS):
+    """Score prepared run directories with the available detector models.
+
+    ``model_dirs`` may name a subset of :data:`MODEL_KEYS` (lab training skips
+    detectors it cannot calibrate); detectors without a model dir are listed
+    in ``summary["missing_detectors"]`` and produce no detection file. When
+    ``emit_start``/``emit_end`` are given only detections whose window ends in
+    the half-open slice ``(emit_start, emit_end]`` are kept, so consecutive
+    cron runs do not repeat windows built from the one-hour lookback.
+    """
+
+    unknown = sorted(set(model_dirs) - set(MODEL_KEYS))
+    if unknown:
         raise ValueError(
-            f"model_dirs must have keys {list(MODEL_KEYS)}, "
-            f"got {sorted(model_dirs)}"
+            f"unknown model dirs {unknown}; expected a subset of "
+            f"{list(MODEL_KEYS)}"
         )
+    if not model_dirs:
+        raise ValueError(
+            f"model_dirs must name at least one of {list(MODEL_KEYS)}"
+        )
+    if (emit_start is None) != (emit_end is None):
+        raise ValueError("emit_start and emit_end must be given together")
+    if emit_start is not None and emit_start >= emit_end:
+        raise ValueError("emit_start must be before emit_end")
 
     runs_dir = Path(runs_dir)
     workdir = Path(workdir)
@@ -134,43 +178,25 @@ def run_infer(
     _guard_outputs(workdir, detections_dir)
     detections_dir.mkdir(parents=True)
 
-    events = {
-        "D1": score(
+    events: dict[str, list[DetectionEvent]] = {}
+    for detector in DETECTOR_KEYS:
+        model_key = DETECTOR_MODELS[detector]
+        if model_key not in model_dirs:
+            continue
+        out_path = detections_dir / DETECTOR_FILES[detector]
+        events[detector] = DETECTOR_SCORERS[detector](
             input_dir=runs_dir,
-            model_dir=Path(model_dirs["anomaly"]),
-            out_path=detections_dir / DETECTOR_FILES["D1"],
-        ),
-        "D2": score_scan(
-            input_dir=runs_dir,
-            model_dir=Path(model_dirs["scan"]),
-            out_path=detections_dir / DETECTOR_FILES["D2"],
-        ),
-        "D3": score_brute(
-            input_dir=runs_dir,
-            model_dir=Path(model_dirs["brute"]),
-            out_path=detections_dir / DETECTOR_FILES["D3"],
-        ),
-        "D4": score_malware(
-            input_dir=runs_dir,
-            model_dir=Path(model_dirs["malware"]),
-            out_path=detections_dir / DETECTOR_FILES["D4"],
-        ),
-        "D5": score_beacon(
-            input_dir=runs_dir,
-            model_dir=Path(model_dirs["beacon"]),
-            out_path=detections_dir / DETECTOR_FILES["D5"],
-        ),
-        "D6": score_lateral(
-            input_dir=runs_dir,
-            model_dir=Path(model_dirs["lateral"]),
-            out_path=detections_dir / DETECTOR_FILES["D6"],
-        ),
-        "D7": score_dns(
-            input_dir=runs_dir,
-            model_dir=Path(model_dirs["dns"]),
-            out_path=detections_dir / DETECTOR_FILES["D7"],
-        ),
-    }
+            model_dir=Path(model_dirs[model_key]),
+            out_path=out_path,
+        )
+        if emit_start is not None:
+            kept = [
+                event
+                for event in events[detector]
+                if emit_start < event.window.end <= emit_end
+            ]
+            _write_detections(out_path, kept)
+            events[detector] = kept
 
     enrichment = load_enrichment(enrichment_path)
     alerts = build_alerts(load_detections(detections_dir), enrichment)
@@ -180,11 +206,14 @@ def run_infer(
     if export_elk:
         exported = export_alerts(alerts, ElkConfig.from_env())
 
-    counts = {key: len(events[key]) for key in DETECTOR_KEYS}
+    counts = {detector: len(events[detector]) for detector in events}
     summary = {
         "detectors": {
-            key: {"detections": counts[key]} for key in DETECTOR_KEYS
+            detector: {"detections": counts[detector]}
+            for detector in DETECTOR_KEYS
+            if detector in counts
         },
+        "missing_detectors": sorted(set(MODEL_KEYS) - set(model_dirs)),
         "total_detections": sum(counts.values()),
         "total_alerts": len(alerts),
         "exported_alerts": exported,

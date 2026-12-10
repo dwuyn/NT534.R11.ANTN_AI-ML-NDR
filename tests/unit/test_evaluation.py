@@ -67,6 +67,7 @@ def make_alert(
     *,
     timestamp: datetime | None = None,
     with_interval: bool = True,
+    evidence: dict | None = None,
 ) -> AlertEvent:
     entities = {}
     if src is not None:
@@ -82,7 +83,7 @@ def make_alert(
         risk=90,
         level="high",
         entities=entities,
-        evidence={},
+        evidence=evidence or {},
         response=ResponseRecommendation(recommended="monitor"),
     )
 
@@ -139,10 +140,14 @@ def test_poisson_nonzero_interval_brackets_observed_rate() -> None:
     assert lo < 4 / 2.0 < hi
 
 
-def test_attacker_alert_to_other_destination_is_fp() -> None:
+def test_attacker_alert_to_other_destination_is_excluded() -> None:
     run = attack_run(attacker="10.77.0.10", victim="10.77.0.20", start=T0, end=T0 + timedelta(minutes=10))
     alert = make_alert(src="10.77.0.10", dst="1.1.1.1", first=T0 + timedelta(seconds=60), last=T0 + timedelta(seconds=120))
     assert not alert_matches_run(alert, run)
+    out = evaluate([alert], [], [run, benign_run(days=2.0)])
+    assert out["run_recall"]["detected"] == 0
+    assert out["alert_fp_per_day"]["count"] == 0
+    assert out["alert_fp_per_day"]["value"] == 0.0
 
 
 def test_alert_outside_run_interval_is_fp() -> None:
@@ -197,16 +202,42 @@ def test_sliding_duplicates_count_run_once() -> None:
     assert out["alert_fp_per_day"]["value"] == 0.0
 
 
+def test_short_run_matched_by_detection_windows() -> None:
+    run_start = T0 + timedelta(seconds=600.5)
+    run = attack_run(start=run_start, end=run_start + timedelta(seconds=0.016))
+    detections = [
+        make_detection(
+            "NDR-ML-SCAN-001",
+            start=T0 + timedelta(seconds=60 * k),
+            end=T0 + timedelta(seconds=60 * k + 300),
+        )
+        for k in range(6, 11)
+    ]
+    alert = make_alert(
+        first=min(d.timestamp for d in detections),
+        last=max(d.timestamp for d in detections),
+        evidence={"detections": [d.snapshot_id for d in detections]},
+    )
+
+    assert not alert_matches_run(alert, run)
+    assert alert_matches_run(alert, run, {d.snapshot_id: d for d in detections})
+
+    out = evaluate([alert], detections, [run, benign_run(days=1.0)])
+    assert out["run_recall"]["detected"] == 1
+    assert out["alert_fp_per_day"]["count"] == 0
+    assert out["mttd_seconds"] == pytest.approx(59.5)
+
+
 def test_alert_fp_per_day_counts_alerts_matching_no_run() -> None:
     run = attack_run()
     alerts = [
         make_alert(first=T0 + timedelta(seconds=60)),  # true positive
-        make_alert(dst="1.1.1.1"),  # attacker IP, wrong destination
+        make_alert(dst="1.1.1.1"),  # wrong destination during run: excluded
         make_alert(first=T0 + timedelta(minutes=30)),  # outside run interval
     ]
     out = evaluate(alerts, [], [run, benign_run(days=2.0)])
-    assert out["alert_fp_per_day"]["count"] == 2
-    assert out["alert_fp_per_day"]["value"] == pytest.approx(1.0)
+    assert out["alert_fp_per_day"]["count"] == 1
+    assert out["alert_fp_per_day"]["value"] == pytest.approx(0.5)
     assert out["alert_fp_per_day"]["ci_low"] > 0.0
 
 
@@ -269,13 +300,13 @@ def test_detector_fp_per_day_by_rule() -> None:
         make_detection("SCAN", src="10.77.0.10", dst="1.1.1.1"),  # FP: wrong dst
         make_detection("BRUTE", start=T0 + timedelta(minutes=30)),  # FP: outside
         make_detection("DNS", start=T0 + timedelta(minutes=2)),  # TP: no FP
-        make_detection("DNS", src="10.0.0.5", is_alert=False),  # non-alert ignored
+        make_detection("QUIET", src="10.0.0.5", is_alert=False),  # ignored
     ]
     out = evaluate([], detections, [run, benign_run(days=2.0)])
     assert out["detector_fp_per_day"]["SCAN"] == {"count": 1, "value": 0.5}
     assert out["detector_fp_per_day"]["BRUTE"] == {"count": 1, "value": 0.5}
     assert out["detector_fp_per_day"]["DNS"] == {"count": 0, "value": 0.0}
-    assert "10.0.0.5" not in out["detector_fp_per_day"]
+    assert "QUIET" not in out["detector_fp_per_day"]
 
 
 def test_report_days_uses_benign_runs_only() -> None:

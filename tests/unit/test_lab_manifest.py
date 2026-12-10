@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -123,3 +124,31 @@ def test_manifest_invalid_json_and_missing(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         load_lab_manifest(tmp_path / "missing.json")
+
+
+def test_git_commit_uses_package_repository(monkeypatch) -> None:
+    from ndr import lab
+
+    seen: dict = {}
+
+    def fake_run(command, **kwargs):
+        seen["command"] = command
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, "deadbeef\n", "")
+
+    monkeypatch.setattr(lab.subprocess, "run", fake_run)
+
+    assert lab._git_commit() == "deadbeef"
+    assert "rev-parse" in seen["command"]
+    assert seen["cwd"] == Path(lab.__file__).resolve().parent
+
+
+def test_git_commit_outside_repository_is_unknown(monkeypatch) -> None:
+    from ndr import lab
+
+    def fake_run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 128, "", "not a git repo")
+
+    monkeypatch.setattr(lab.subprocess, "run", fake_run)
+
+    assert lab._git_commit() == "unknown"

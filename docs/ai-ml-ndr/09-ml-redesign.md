@@ -4,7 +4,7 @@
 > Thay thế trong [`02-system-design.md`](./02-system-design.md): §2.3–2.4 (phần bus/feature store), §5.4, §6.1–6.12, §7.2 (công thức `base`), §10.2–10.6.  
 > Thay thế trong [`03-implementation-plan.md`](./03-implementation-plan.md): §5.4 (split), §10.2 (cách tính metric).  
 > Các phần còn lại của 02/03 (contract Zeek, MITRE, response guardrail, LLM, bảo mật) giữ nguyên.  
-> Trạng thái triển khai: core v2 đã có `ndr lab-train`/`ndr lab-eval` và split manifest `configs/lab-splits.json` v0 — split v0 chỉ để smoke pipeline (benign laptop vs attack PVE, D3 lấy từ CIC), chưa dùng để báo cáo.
+> Trạng thái triển khai: core v2 đã có `ndr lab-train`/`ndr lab-eval` và split manifest `configs/lab-splits.json` v0 — split v0 chỉ để smoke pipeline (benign laptop vs attack PVE, D3 lấy từ CIC), chưa dùng để báo cáo. D4 heuristic và D6 rule chuỗi + graph novelty (§5.1, §5.5) là thiết kế mục tiêu cho Plan 2; code hiện tại của D4/D6 vẫn là LightGBM.
 
 ---
 

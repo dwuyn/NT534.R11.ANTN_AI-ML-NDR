@@ -37,7 +37,12 @@ from ndr.prelab import run_prelab
 from ndr.reporting.model_card import write_model_card
 from ndr.response.engine import ResponseSimulator, decide_response
 from ndr.response.policy import ResponsePolicy, load_allowlist
-from ndr.runtime import model_dirs_from_root, prepare_live_run, run_infer
+from ndr.runtime import (
+    LOOKBACK_SECONDS,
+    model_dirs_from_root,
+    prepare_live_run,
+    run_infer,
+)
 from ndr.risk.engine import (
     build_alerts,
     demo_enrichment,
@@ -556,28 +561,31 @@ def _parse_window(value: str) -> datetime:
 
 def _cmd_infer(args: argparse.Namespace) -> int:
     workdir = Path(args.workdir)
+    emit_start = None
+    emit_end = None
     if args.raw:
         if args.window_minutes != 10:
             raise ValueError("--window-minutes must be 10")
         if bool(args.window_start) != bool(args.window_end):
             raise ValueError("--window-start and --window-end must be used together")
         if args.window_start:
-            start = _parse_window(args.window_start)
-            end = _parse_window(args.window_end)
+            emit_start = _parse_window(args.window_start)
+            emit_end = _parse_window(args.window_end)
         else:
             now = datetime.now(UTC)
-            end = datetime.fromtimestamp(
+            emit_end = datetime.fromtimestamp(
                 (int(now.timestamp()) // 600) * 600, tz=UTC
             )
-            start = end - timedelta(minutes=args.window_minutes)
+            emit_start = emit_end - timedelta(minutes=args.window_minutes)
+        lookback_start = emit_end - timedelta(seconds=LOOKBACK_SECONDS)
         workdir.mkdir(parents=True, exist_ok=True)
         runs_root = workdir / "runs"
         runs_root.mkdir(parents=True, exist_ok=True)
         prepare_live_run(
             [Path(path) for path in args.raw],
             runs_root,
-            start,
-            end,
+            lookback_start,
+            emit_end,
         )
         runs_dir = runs_root
     else:
@@ -591,6 +599,8 @@ def _cmd_infer(args: argparse.Namespace) -> int:
         model_dirs=model_dirs_from_root(Path(args.models)),
         enrichment_path=Path(args.enrichment) if args.enrichment else None,
         export_elk=args.export_elk,
+        emit_start=emit_start,
+        emit_end=emit_end,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
@@ -609,7 +619,7 @@ def _add_detector_commands(
     generate_fn,
     train_fn,
     score_fn,
-    train_split: bool = False,
+    train_accepts_seed: bool = True,
     target_fp_default: float = 10.0,
     benign_runs_default: int = 6,
     attack_runs_default: int = 6,
@@ -640,30 +650,24 @@ def _add_detector_commands(
     )
     train_parser.add_argument("--input", default=synth_default)
     train_parser.add_argument("--out", default=model_default)
-    train_parser.add_argument("--seed", type=int, default=42)
+    if train_accepts_seed:
+        train_parser.add_argument("--seed", type=int, default=42)
     train_parser.add_argument(
         "--target-fp-per-day", type=float, default=target_fp_default
     )
 
     def run_train(args: argparse.Namespace) -> int:
-        if train_split:
-            metadata = train_fn(
-                ordered_split(Path(args.input)),
-                out_dir=Path(args.out),
-                seed=args.seed,
-                fp_budget_per_day=args.target_fp_per_day,
-            )
-        else:
-            metadata = train_fn(
-                input_dir=Path(args.input),
-                out_dir=Path(args.out),
-                seed=args.seed,
-                target_fp_per_day=args.target_fp_per_day,
-            )
+        kwargs: dict = {
+            "out_dir": Path(args.out),
+            "fp_budget_per_day": args.target_fp_per_day,
+        }
+        if train_accepts_seed:
+            kwargs["seed"] = args.seed
+        metadata = train_fn(ordered_split(Path(args.input)), **kwargs)
         print(f"trained {metadata.model_name} {metadata.version} in {args.out}")
         print(
             f"threshold={metadata.threshold:.6f} "
-            f"windows={metadata.training.get('windows', metadata.training.get('train_windows', 0))}"
+            f"windows={metadata.training['windows']}"
         )
         print(json.dumps(metadata.metrics, indent=2))
         return 0
@@ -723,26 +727,23 @@ def _add_detector_commands(
         model = workdir / "model"
         detections = workdir / f"{prefix}.jsonl"
         report = workdir / "report.md"
-        if train_split:
-            generate_fn(
-                out_dir=synthetic,
-                seed=args.seed,
-                benign_runs=benign_runs_default,
-                attack_runs=attack_runs_default,
-            )
-            train_fn(
-                ordered_split(synthetic),
-                out_dir=model,
-                seed=args.seed,
-                fp_budget_per_day=(
-                    demo_fp_budget_per_day
-                    if demo_fp_budget_per_day is not None
-                    else target_fp_default
-                ),
-            )
-        else:
-            generate_fn(out_dir=synthetic, seed=args.seed)
-            train_fn(input_dir=synthetic, out_dir=model, seed=args.seed)
+        generate_fn(
+            out_dir=synthetic,
+            seed=args.seed,
+            benign_runs=benign_runs_default,
+            attack_runs=attack_runs_default,
+        )
+        kwargs: dict = {
+            "out_dir": model,
+            "fp_budget_per_day": (
+                demo_fp_budget_per_day
+                if demo_fp_budget_per_day is not None
+                else target_fp_default
+            ),
+        }
+        if train_accepts_seed:
+            kwargs["seed"] = args.seed
+        train_fn(ordered_split(synthetic), **kwargs)
         score_fn(input_dir=synthetic, model_dir=model, out_path=detections)
         summary = build_report(
             detections_path=detections,
@@ -958,7 +959,7 @@ def _build_parser() -> argparse.ArgumentParser:
         generate_fn=generate_scan_corpus,
         train_fn=train_scan,
         score_fn=score_scan,
-        train_split=True,
+        train_accepts_seed=False,
         # Production budget; the demo uses 8 benign runs (>= 200 benign
         # scan windows in its stratified calibration quarter) and F = 50.
         target_fp_default=1.0,
@@ -977,7 +978,7 @@ def _build_parser() -> argparse.ArgumentParser:
         generate_fn=generate_brute_corpus,
         train_fn=train_brute,
         score_fn=score_brute,
-        train_split=True,
+        train_accepts_seed=False,
         # Production budget; only brute-demo uses the synthetic 50 (its
         # calibration quarter spans 2.5 h and needs F >= 19.2). 18 benign
         # runs keep >= 200 auth windows in that quarter.
@@ -997,7 +998,6 @@ def _build_parser() -> argparse.ArgumentParser:
         generate_fn=generate_malware_corpus,
         train_fn=train_malware,
         score_fn=score_malware,
-        train_split=True,
         # Production budget; the demo corpus keeps >= 200 benign downloads
         # in its 2.5 h calibration quarter and uses F = 50.
         target_fp_default=0.5,
@@ -1016,7 +1016,6 @@ def _build_parser() -> argparse.ArgumentParser:
         generate_fn=generate_lateral_corpus,
         train_fn=train_lateral,
         score_fn=score_lateral,
-        train_split=True,
         # Production budget; each run yields ~6 windows, so the demo keeps
         # 140 benign runs (>= 200 calibration windows) and F = 50.
         target_fp_default=0.5,

@@ -477,6 +477,8 @@ uv run ndr infer \
   --window-minutes 10
 ```
 
+`infer` chỉ score các detector có model dir dưới `--models`; detector thiếu model được ghi trong `summary.json` → `missing_detectors` và không sinh detection file (lab-train có thể chỉ train 5 detector). Với `--raw`, lần chạy đọc lookback 1 h `[slice_end − 3600 s, slice_end]` để dựng đủ window D5 1 h, nhưng chỉ emit detection có `window.end` trong slice 10 phút `(slice_end − 600 s, slice_end]` nên các lần cron không lặp window.
+
 Hoặc:
 
 ```bash
@@ -523,7 +525,7 @@ docker build -t ndr-ml:v2 .
 docker save ndr-ml:v2 | gzip > dist/ndr-ml-v2.tar.gz
 ```
 
-Image chỉ chứa code; model do `ndr lab-train` sinh và được mount vào `/models` lúc chạy.
+Image chỉ chứa code; model do `ndr lab-train` sinh và được mount vào `/models` lúc chạy. Model mount có thể thiếu D4/D6: `infer` score các detector hiện có và ghi phần thiếu vào `missing_detectors`, không fail toàn bộ cron.
 
 Deploy script chạy mỗi 10 phút:
 

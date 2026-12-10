@@ -205,6 +205,16 @@ def report_run_ids(splits: Path) -> set[str]:
     }
 
 
+def report_run_ids_by_kind(root: Path, splits: Path, detector: str) -> tuple[set[str], set[str]]:
+    payload = json.loads(splits.read_text(encoding="utf-8"))
+    benign: set[str] = set()
+    attack: set[str] = set()
+    for entry in payload[detector]["report"]:
+        record = json.loads((root / entry / "run.json").read_text(encoding="utf-8"))
+        (benign if record["kind"] == "benign" else attack).add(Path(entry).name)
+    return benign, attack
+
+
 def test_lab_train_then_eval_uses_report_only(tmp_path: Path) -> None:
     root, splits = build_lab_fixture(tmp_path)
     summary = train_lab_models(root, splits, tmp_path / "models")
@@ -232,10 +242,17 @@ def test_lab_train_then_eval_uses_report_only(tmp_path: Path) -> None:
     evaluated = {run for entry in out["detectors"].values() for run in entry["runs"]}
     assert evaluated == report_run_ids(splits)
     assert "alert_fp_per_day" in out["total"]
-    assert set(out["total"]["runs"]) == report_run_ids(splits)
+    _, d1_attack = report_run_ids_by_kind(root, splits, "D1")
+    assert set(out["total"]["runs"]) == report_run_ids(splits) - d1_attack
     assert set(out["detectors"]) == {"D1", "D2", "D3", "D5", "D7"}
     assert out["skipped"] == []
     assert (tmp_path / "eval" / "summary.json").is_file()
+    d1 = out["detectors"]["D1"]
+    assert "detector_fp_per_day" in d1
+    assert "run_recall" not in d1
+    assert "alert_fp_per_day" not in d1
+    lab_report = (tmp_path / "eval" / "lab.md").read_text(encoding="utf-8")
+    assert "| D1 |" in lab_report
     d5_report = json.loads(splits.read_text(encoding="utf-8"))["D5"]["report"]
     staged = tmp_path / "eval" / "report-runs" / "D5" / Path(d5_report[0]).name
     assert staged.is_symlink()
@@ -303,10 +320,11 @@ def test_lab_eval_total_uses_trained_detectors_only(tmp_path: Path) -> None:
     out = run_lab_eval(root, splits, tmp_path / "models", tmp_path / "eval")
 
     payload = json.loads(splits.read_text(encoding="utf-8"))
-    d1_report = {Path(entry).name for entry in payload["D1"]["report"]}
+    d1_benign, d1_attack = report_run_ids_by_kind(root, splits, "D1")
     assert set(out["detectors"]) == {"D1"}
     assert out["total"]["detectors"] == ["D1"]
-    assert set(out["total"]["runs"]) == d1_report
+    assert set(out["total"]["runs"]) == d1_benign
+    assert d1_attack
     skipped_report = {
         Path(entry).name
         for detector in ("D2", "D3", "D5", "D7")
@@ -353,8 +371,6 @@ def test_lab_train_skips_empty_train_windows(tmp_path: Path) -> None:
         )
 
     out = run_lab_eval(root, splits, tmp_path / "models", tmp_path / "eval")
-    payload = json.loads(splits.read_text(encoding="utf-8"))
+    d1_benign, _ = report_run_ids_by_kind(root, splits, "D1")
     assert set(out["detectors"]) == {"D1"}
-    assert set(out["total"]["runs"]) == {
-        Path(entry).name for entry in payload["D1"]["report"]
-    }
+    assert set(out["total"]["runs"]) == d1_benign
