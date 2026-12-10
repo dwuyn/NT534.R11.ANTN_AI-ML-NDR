@@ -8,6 +8,7 @@ dependencies = [
   "pydantic>=2.8,<3",
   "joblib>=1.4,<2",
   "lightgbm>=4.7.0",
+  "scipy>=1.11,<2",
 ]
 
 [dependency-groups]
