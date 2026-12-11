@@ -484,3 +484,68 @@ def test_recalibrate_d5_refreshes_popularity_allowlist(tmp_path: Path) -> None:
         )
         > 0.5
     )
+
+
+def test_recalibrate_d4_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ndr.features.malware import MALWARE_FEATURE_SET_VERSION
+    from ndr.malware.train import train_malware
+    from ndr.splits import ordered_split
+    from ndr.synth.malware import generate_malware_corpus
+
+    # The synthetic benign runs are shorter than the 300 s QC coverage grid
+    # (flagged window_coverage); QC refusal itself is covered by the tests
+    # above, so this test isolates the recalibration round trip.
+    monkeypatch.setattr("ndr.recalibrate.qc_run", lambda _: {"flags": []})
+
+    corpus = tmp_path / "malware"
+    model = tmp_path / "model-d4"
+    generate_malware_corpus(corpus, seed=7, benign_runs=20, attack_runs=6)
+    train_malware(ordered_split(corpus), model, seed=7, fp_budget_per_day=50.0)
+    target = _target_dirs(corpus)
+
+    metadata = recalibrate_model(
+        model, target, tmp_path / "d4-out", fp_budget_per_day=50.0
+    )
+
+    loaded = ModelMetadata.model_validate_json(
+        (tmp_path / "d4-out" / "metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata == loaded
+    assert loaded.model_name == "malware_heuristic"
+    assert loaded.feature_set_version == MALWARE_FEATURE_SET_VERSION
+    assert loaded.training["calibration_source"] == "target"
+    assert loaded.training["previous_calibration_source"] == "public"
+    assert (tmp_path / "d4-out" / "download_baseline.json").is_file()
+    calibrator = BenignCalibrator.load(tmp_path / "d4-out" / "calibration.npz")
+    assert metadata.threshold == pytest.approx(calibrator.threshold(50.0))
+
+
+def test_recalibrate_d6_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ndr.features.lateral import LATERAL_FEATURE_SET_VERSION
+    from ndr.lateral.train import train_lateral
+    from ndr.splits import ordered_split
+    from ndr.synth.lateral import generate_lateral_corpus
+
+    monkeypatch.setattr("ndr.recalibrate.qc_run", lambda _: {"flags": []})
+
+    corpus = tmp_path / "lateral"
+    model = tmp_path / "model-d6"
+    generate_lateral_corpus(corpus, seed=7, benign_runs=140, attack_runs=18)
+    train_lateral(ordered_split(corpus), model, seed=7, fp_budget_per_day=50.0)
+    target = _target_dirs(corpus)
+
+    metadata = recalibrate_model(
+        model, target, tmp_path / "d6-out", fp_budget_per_day=50.0
+    )
+
+    loaded = ModelMetadata.model_validate_json(
+        (tmp_path / "d6-out" / "metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata == loaded
+    assert loaded.model_name == "lateral_rule"
+    assert loaded.feature_set_version == LATERAL_FEATURE_SET_VERSION
+    assert loaded.training["calibration_source"] == "target"
+    assert loaded.training["previous_calibration_source"] == "public"
+    assert (tmp_path / "d6-out" / "lateral_baseline.json").is_file()
+    calibrator = BenignCalibrator.load(tmp_path / "d6-out" / "calibration.npz")
+    assert metadata.threshold == pytest.approx(calibrator.threshold(50.0))

@@ -9,6 +9,7 @@ from ndr.features.heuristics import (
     BEACON_ALLOWLIST_FANOUT,
     BEACON_ALLOWLIST_MULTIPLIER,
     MALWARE_RARITY_CAP,
+    MALWARE_SCRIPT_WEIGHT,
     beacon_allowlist_factor,
     beacon_contributions,
     beacon_heuristic_score,
@@ -156,6 +157,28 @@ def test_malware_contributions_cap_rarity_weight_payload() -> None:
     assert contributions["content_type_mismatch"] == 2.0
     assert contributions["host_ip_novel"] == 1.0
     assert malware_guard(f) is True
+
+
+def test_malware_script_extension_weighs_less_than_binary() -> None:
+    base = {
+        "host_rarity": 0.0,
+        "user_agent_rarity": 0.0,
+        "file_ext_executable": 0.0,
+        "file_ext_script": 1.0,
+        "mime_exec": 0.0,
+        "content_type_mismatch": 0.0,
+        "first_seen_file": 0.0,
+        "url_payload_novel": 0.0,
+        "host_ip_novel": 0.0,
+        "ua_given_host_novel": 0.0,
+    }
+    script = malware_contributions(base)["file_ext_script"]
+    binary = malware_contributions(
+        {**base, "file_ext_script": 0.0, "file_ext_executable": 1.0}
+    )["file_ext_executable"]
+    assert script == MALWARE_SCRIPT_WEIGHT
+    assert binary == 2.0
+    assert script < binary
 
 
 def test_lateral_contributions_chain_dominates_and_guard() -> None:

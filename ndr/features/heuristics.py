@@ -34,6 +34,7 @@ DNS_GUARD_THRESHOLD = 10
 # (content type, payload existence), not corpus scale.
 MALWARE_RARITY_CAP = 4.0
 MALWARE_PAYLOAD_WEIGHT = 2.0
+MALWARE_SCRIPT_WEIGHT = 1.0
 MALWARE_NOVELTY_WEIGHT = 1.0
 
 
@@ -143,7 +144,10 @@ def malware_contributions(f: Mapping[str, float]) -> dict[str, float]:
     their uncapped value grows with corpus size, so a benign one-off image
     request would score like a malicious executable. Payload evidence
     (executable MIME, extension, declared/inferred MIME mismatch, first-seen
-    hash) and prevalence novelty carry the decision.
+    hash) and prevalence novelty carry the decision. A binary executable
+    extension weighs twice a script extension: benign web JavaScript is
+    ubiquitous, so ``.js`` alone is weak evidence and would otherwise
+    saturate the benign calibration score.
     """
     return {
         "host_rarity": min(MALWARE_RARITY_CAP, max(0.0, f["host_rarity"])),
@@ -152,7 +156,7 @@ def malware_contributions(f: Mapping[str, float]) -> dict[str, float]:
         ),
         "file_ext_executable": MALWARE_PAYLOAD_WEIGHT
         * f["file_ext_executable"],
-        "file_ext_script": MALWARE_PAYLOAD_WEIGHT * f["file_ext_script"],
+        "file_ext_script": MALWARE_SCRIPT_WEIGHT * f["file_ext_script"],
         "mime_exec": MALWARE_PAYLOAD_WEIGHT * f["mime_exec"],
         "content_type_mismatch": MALWARE_PAYLOAD_WEIGHT
         * f["content_type_mismatch"],
