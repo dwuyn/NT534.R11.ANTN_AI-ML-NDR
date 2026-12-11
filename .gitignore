@@ -67,6 +67,8 @@ zeek-logs/
 models/saved/
 models/
 models-lab/
+models-public/
+.scratch/
 artifacts/smoke/
 
 # Editor / IDE

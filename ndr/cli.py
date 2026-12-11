@@ -855,6 +855,21 @@ def _cmd_public_prep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_public_train(args: argparse.Namespace) -> int:
+    from ndr.public_models import train_public_models
+
+    manifest = train_public_models(
+        runs_root=Path(args.runs),
+        configs_dir=Path(args.configs),
+        audits_dir=Path(args.audits),
+        out_dir=Path(args.out),
+        seed=args.seed,
+        detectors=set(args.detectors) if args.detectors else None,
+    )
+    print(json.dumps(manifest, indent=2, sort_keys=True))
+    return 0
+
+
 def _cmd_recalibrate(args: argparse.Namespace) -> int:
     from ndr.recalibrate import recalibrate_model
 
@@ -1256,6 +1271,24 @@ def _build_parser() -> argparse.ArgumentParser:
     public_prep.add_argument("--source", required=True)
     public_prep.add_argument("--out", required=True)
     public_prep.set_defaults(func=_cmd_public_prep)
+
+    public_train = subparsers.add_parser(
+        "public-train",
+        help="train, evaluate and hash the public D1-D7 model set",
+    )
+    public_train.add_argument("--runs", required=True)
+    public_train.add_argument("--configs", default="configs/public")
+    public_train.add_argument("--audits", default="docs/ai-ml-ndr/audits")
+    public_train.add_argument("--out", default="models-public")
+    public_train.add_argument("--seed", type=int, default=42)
+    public_train.add_argument(
+        "--detectors",
+        nargs="+",
+        choices=["D1", "D2", "D3", "D4", "D5", "D6", "D7"],
+        default=None,
+        help="partial rebuild subset (default: the complete D1-D7 set)",
+    )
+    public_train.set_defaults(func=_cmd_public_train)
 
     recalibrate = subparsers.add_parser(
         "recalibrate",
