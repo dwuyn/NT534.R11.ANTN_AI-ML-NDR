@@ -1313,20 +1313,38 @@ def _environment_probe(
     seed: int,
     warnings: list[str],
 ) -> dict:
-    counts = Counter(run.source for run in benign_runs)
+    # Environments whose benign runs never pass the detector's window floor
+    # carry no rows, so they cannot be a class in the probe (and would leave
+    # every training fold "missing" that environment).
+    runs = [run for run in benign_runs if run.x.shape[0] > 0]
+    counts = Counter(run.source for run in runs)
     eligible = sorted(source for source, count in counts.items() if count >= 2)
     if len(eligible) < 2:
         return {
             "available": False,
             "reason": (
-                "need >= 2 benign environments with >= 2 runs each; got "
+                "need >= 2 benign environments with >= 2 runs each that produce "
+                "windows; got "
                 + ", ".join(f"{source}:{count}" for source, count in sorted(counts.items()))
             ),
             "gate_auc_max": PROBE_AUC_GATE,
         }
-    runs = [run for run in benign_runs if run.source in eligible]
+    runs = [run for run in runs if run.source in eligible]
+    # Every environment must appear in each training fold. A grouped split can
+    # isolate both runs of a 2-run environment in one test fold, leaving the
+    # other training folds without that class; the fold count therefore cannot
+    # exceed the smallest eligible environment's run count.
+    probe_folds = min(
+        folds_requested, min(Counter(run.source for run in runs).values())
+    )
+    if probe_folds < folds_requested:
+        warnings.append(
+            f"probe: folds reduced from {folds_requested} to {probe_folds} so "
+            "every environment appears in each training fold (smallest "
+            f"eligible environment has {probe_folds} runs)"
+        )
     folds, method = _make_folds(
-        runs, folds_requested, seed, stratify=True, group_key="run"
+        runs, probe_folds, seed, stratify=True, group_key="run"
     )
     if len(folds) < 2:
         return {

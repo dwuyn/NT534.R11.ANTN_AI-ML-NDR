@@ -701,9 +701,9 @@ def test_features_are_computed_only_for_sampled_window_keys(
     computed: list[int] = []
     original = scan_module.compute_scan_features
 
-    def counting(records, baseline, window_sec=300):
+    def counting(records, baseline, window_sec=300, **kwargs):
         computed.append(len(records))
-        return original(records, baseline, window_sec)
+        return original(records, baseline, window_sec, **kwargs)
 
     monkeypatch.setattr(scan_module, "compute_scan_features", counting)
     spec = SPECS["D2"]
@@ -727,7 +727,7 @@ def test_probe_normalizer_uses_subset_columns_not_prefixes() -> None:
     from ndr.audit import _environment_probe
 
     rng = np.random.default_rng(7)
-    subset = ("scan_service_null_ratio", "scan_failed_ratio")
+    subset = ("scan_no_payload_ratio", "scan_failed_ratio")
     names = list(DETECTORS["D2"].feature_names)
     runs = []
     for environment in ("a", "b"):
@@ -776,3 +776,48 @@ def test_probe_normalizer_uses_subset_columns_not_prefixes() -> None:
         extracted_probe["sets"]["raw"]["roc_auc"], abs=1e-6
     )
     assert probe["sets"]["behavioral"]["roc_auc"] < 0.8
+
+
+def test_probe_folds_reduced_to_smallest_environment() -> None:
+    """A 2-run environment must still appear in every training fold."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from ndr.audit import _environment_probe
+
+    rng = np.random.default_rng(11)
+    names = list(DETECTORS["D2"].feature_names)
+    counts = {"many": 5, "few": 2}
+    runs = [
+        SimpleNamespace(
+            source=environment,
+            x=rng.random((20, len(names))).astype(np.float32),
+            cv_group=f"{environment}-{index}",
+            run_id=f"{environment}-{index}",
+        )
+        for environment, count in counts.items()
+        for index in range(count)
+    ]
+    # An environment with no qualifying window is not a probe class.
+    runs.extend(
+        SimpleNamespace(
+            source="empty",
+            x=np.empty((0, len(names)), dtype=np.float32),
+            cv_group=f"empty-{index}",
+            run_id=f"empty-{index}",
+        )
+        for index in range(2)
+    )
+
+    warnings: list[str] = []
+    probe = _environment_probe(DETECTORS["D2"], runs, 3, 7, warnings)
+
+    assert probe["available"] is True
+    assert probe["folds"] == 2
+    assert "empty" not in probe["environments"]
+    assert all(
+        payload["roc_auc"] is not None
+        for payload in probe["sets"].values()
+    )
+    assert any("folds reduced from 3 to 2" in warning for warning in warnings)
