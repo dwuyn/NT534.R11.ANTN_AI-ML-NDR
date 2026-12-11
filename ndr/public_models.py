@@ -710,13 +710,25 @@ def _write_card(
             "Kết quả `public-eval` trên đúng split report của config; đối chiếu",
             "bảng report split trong audit doc.",
             "",
-            f"- Report days: {metrics['report_days']:.4f}",
             f"- Run recall: {recall['detected']}/{recall['total']} = "
             f"{_format_ci(recall['value'], recall['ci_low'], recall['ci_high'])}",
-            f"- Alert FP/ngày: {fp['count']} = "
-            f"{_format_ci(fp['value'], fp['ci_low'], fp['ci_high'])}",
         ]
     )
+    by_source = metrics.get("benign_fp_by_source") or {}
+    if by_source:
+        for source, payload in sorted(by_source.items()):
+            lines.append(
+                f"- Alert FP/ngày ({source}): {payload['alerts']} alert over "
+                f"{payload['days']:.4f} ngày = {payload['per_day']:.3f}"
+            )
+    else:
+        lines.extend(
+            [
+                f"- Report days: {metrics['report_days']:.4f}",
+                f"- Alert FP/ngày: {fp['count']} = "
+                f"{_format_ci(fp['value'], fp['ci_low'], fp['ci_high'])}",
+            ]
+        )
     for variant, counts in metrics["recall_by_variant"].items():
         lines.append(
             f"- Variant `{variant}`: {counts['detected']}/{counts['total']}"
