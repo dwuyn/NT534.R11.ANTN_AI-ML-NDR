@@ -34,12 +34,15 @@ uv run ndr public-prep --source data/datasets/<nguồn> --out data/runs-v3/<ngu�
 uv run ndr dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json
 
 # Bằng chứng chọn scorer (per detector, ghi ra .scratch)
-uv run ndr audit --detector Dx --runs <run dirs...> --out .scratch/<task>/audit-Dx \
+uv run ndr audit --detector Dx --runs <run dirs...> --out <audit-dir> \
   --folds 3 --max-windows-per-run 2000 --fp-budget 24
 
-# Build artifact public và đánh giá report split
+# Build artifact public và đánh giá report split (một detector khi guard 7 GB)
 uv run ndr public-train --runs data/runs-v3 --configs configs/public \
-  --out models-public
+  --out models-public --detectors Dx
+# Ghép các build riêng và sinh lại MANIFEST/public-eval/SHA256SUMS
+uv run python scripts/assemble_public_models.py build-D1 ... build-D7 \
+  --runs data/runs-v3 --out models-public
 ```
 
 - `public-prep` ghi `run.json` + log JSONL + `qc.json` cho từng nguồn; mọi run mới là
@@ -49,7 +52,10 @@ uv run ndr public-train --runs data/runs-v3 --configs configs/public \
 - Sửa nhãn: CIC-IDS-2017 dùng nhãn sửa của Engelen et al. (2021) và loại mọi nhãn attack
   khỏi block benign; IoT-23/CTU-13 lấy nhãn từ `conn.log.labeled`/scenario của
   Stratosphere; OTRF gán theo timeline emulation; `cic-ids-2017-benign-downloads` là 10
-  bản sao một cửa sổ nên chỉ tính một run.
+  bản sao một cửa sổ nên chỉ tính một run. CIC bot Friday có nhiều bot online cùng lúc:
+  `_bot_runs` gộp mỗi bot thành một run trên toàn khoảng hoạt động (migration một lần:
+  `uv run python scripts/merge_cic_bot_runs.py data/runs-v3/d5`); alert từ bot khác
+  trong run attack được báo riêng là attack-run unmatched, không tính FP/ngày benign.
 
 ## Yêu cầu CIC-IDS-2017
 

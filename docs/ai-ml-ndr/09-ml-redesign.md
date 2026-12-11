@@ -256,7 +256,10 @@ Lịch: benign chạy liên tục ≥ 7 ngày; train ngày 1–2, calibration ng
 | D6 | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) lateral, CIC benign | PCAP + Zeek `smb_mapping`/`smb_files`/`dce_rpc` | Attack dev/report held-out; benign CIC | OTRF không nhãn, tự gán theo timeline; benign CIC không có chain admin → FP guard-limited |
 | D7 | [GraphTunnel](https://github.com/ggyggy666/DNS-Tunnel-Datasets), CIC benign, [dns-tunnel-2023](https://www.stratosphereips.org/datasets) (university-2016) | Zeek `dns` | Train/calibration CIC; report = tunnel 9 tool + university benign | GraphTunnel normal fail QC; `wildcard` chỉ hard negative; university là môi trường thứ hai |
 
-Bổ sung so với bản trước: IoT-23/CTU-13 (D1/D5 attack), CSE-CIC-IDS2018 (D3 attack), dns-tunnel-2023 (D7 môi trường thứ hai), OTRF lateral (D6), và các block benign CIC-IDS-2017 tách theo thời gian. `CIC-Bell-DNS-EXF-2021` vẫn bị chặn truy cập nên không dùng. D3 có model public nhưng calibration suy biến (benign CIC không có failed auth): model chỉ dùng như guard heuristic, threshold triển khai vẫn phải lấy từ benign môi trường đích.
+Bổ sung so với bản trước: IoT-23/CTU-13 (D1/D5 attack; CTU-13 download cũng vào
+D4 train/report), CSE-CIC-IDS2018 (D3 attack), dns-tunnel-2023 (D7 môi trường thứ hai;
+benign conn của nó cũng vào report D1/D2), OTRF lateral (D6), và các block benign
+CIC-IDS-2017 tách theo thời gian. `CIC-Bell-DNS-EXF-2021` vẫn bị chặn truy cập nên không dùng. D3 có model public nhưng calibration suy biến (benign CIC không có failed auth): model chỉ dùng như guard heuristic, threshold triển khai vẫn phải lấy từ benign môi trường đích.
 
 ### 6.4 Học hành vi từ public, không học vẹt môi trường
 

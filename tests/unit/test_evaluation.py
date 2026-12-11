@@ -241,6 +241,40 @@ def test_alert_fp_per_day_counts_alerts_matching_no_run() -> None:
     assert out["alert_fp_per_day"]["ci_low"] > 0.0
 
 
+def test_attack_unmatched_alerts_are_not_benign_fp() -> None:
+    run = attack_run()
+    benign_det = make_detection(src="192.168.1.10", dst="1.2.3.4")
+    attack_det = make_detection(src="10.77.0.99", dst="5.6.7.8")
+    alerts = [
+        make_alert(
+            src="192.168.1.10",
+            dst="1.2.3.4",
+            first=T0 + timedelta(minutes=30),
+            evidence={"detections": [benign_det.snapshot_id]},
+        ),
+        make_alert(
+            src="10.77.0.99",
+            dst="5.6.7.8",
+            first=T0 + timedelta(minutes=5),
+            evidence={"detections": [attack_det.snapshot_id]},
+        ),
+    ]
+    out = evaluate(
+        alerts,
+        [benign_det, attack_det],
+        [run, benign_run(days=2.0)],
+        detection_run_kinds={
+            benign_det.snapshot_id: "benign",
+            attack_det.snapshot_id: "attack",
+        },
+    )
+
+    assert out["alert_fp_per_day"]["count"] == 1
+    assert out["alert_fp_per_day"]["value"] == pytest.approx(0.5)
+    assert out["attack_unmatched_alerts"]["count"] == 1
+    assert out["detector_fp_per_day"]["NDR-ML-SCAN-001"]["count"] == 1
+
+
 def test_recall_by_variant_and_wilson_ci() -> None:
     runs = [
         attack_run("attack-scan-0", variant="scan"),

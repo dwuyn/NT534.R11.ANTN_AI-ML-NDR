@@ -15,10 +15,10 @@ public**: trước khi triển khai phải chạy `ndr recalibrate` trên benign
 |---|---|---|---|---|
 | CIC-IDS-2017 (Mon/Tue/Fri) | Windows/DC testbed | Benign chung D1/D3/D4/D5/D7; attack dev D3; benign report D4/D6 | Block benign pass; Friday download là 10 bản sao một cửa sổ (`duplicate_capture`), chỉ dùng một run report | Sharafaldin, Habibi Lashkari, Ghorbani, ICISSP 2018 |
 | IoT-23 | IoT honeypot | Benign baseline D1/D2/D5; attack C&C/HeartBeat/scan | Benign 60-1, 21-1-b-2 không tạo window; honeypot `hue` fail coverage; attack > 6 h cắt còn 6 h | Garcia, Parmisano, Erquiaga, *Sensors* 2020 |
-| CTU-13 | Botnet lab | Attack-only D1/D5 report | Không có benign cùng môi trường; chỉ dùng report/robustness | Garcia et al., *Computers & Security* 2014 |
+| CTU-13 | Botnet lab | Attack-only D1/D5, và D4 train/report (download) | Không có benign cùng môi trường; chỉ dùng report/robustness | Garcia et al., *Computers & Security* 2014 |
 | UWF-ZeekData24 | University | Benign D1/D2, conn-only | Pass; scan thưa, không có log khác conn | Elam et al., *Data* 2025 |
 | CSE-CIC-IDS2018 | Cloud testbed | Attack SSH brute D3 report | Pass; attack-only | UNB CIC, 2018 |
-| dns-tunnel-2023 / university-2016 | University | D7 môi trường thứ hai: 4 benign + 27 attack | Pass; single-class theo detector | Stratosphere IPS |
+| dns-tunnel-2023 / university-2016 | University | D7 môi trường thứ hai (4 benign + 27 attack); benign conn cũng vào report D1/D2 | Pass; single-class theo detector | Stratosphere IPS |
 | GraphTunnel | Lab tunnel corpus | D7 train/report; `wildcard` hard negative | Normal fail `distinct_ts:dns`/`dns_split`/coverage; tunnel pass; wildcard chỉ đánh giá | GraphTunnel dataset |
 | OTRF Security-Datasets (APT29) | Windows lateral emulation | D6 attack dev/report | Attack-only, nhãn tự gán theo timeline; `psremoting` không tạo window | OTRF |
 | Malware-Traffic-Analysis | Malware lab | D4 attack dev/report | Chỉ replay PCAP trong VM cô lập; không giải nén/exec payload | malware-traffic-analysis.net |
@@ -54,25 +54,28 @@ D7 có nhánh lgbm lexical cho lab; model public là heuristic.
 ## 3. Metric report split (từ `public-eval.json`)
 
 Report split của từng config được đo lại trên code cuối; đây là số liệu chuẩn của
-artifact (CI 95%: Wilson cho recall, Poisson cho FP/ngày). Report run không được dùng
-cho bất kỳ lựa chọn feature/model/ngưỡng nào.
+artifact (CI 95%: Wilson cho recall, Poisson cho FP/ngày). Nguyên tắc là report không
+được dùng cho lựa chọn feature/model/ngưỡng; các ngoại lệ đã công bố (D2: chẩn đoán
+`SH`, biến thể sàn TRW, run 48-1; D4/D5/D6: các vòng in-sample trước) được liệt kê trong
+mục report/limits của từng audit tương ứng (`audits/D2.md`, `D4.md`, `D5.md`, `D6.md`).
 
 | Detector | Model | Report days | Run recall (95% CI) | Alert FP/ngày (95% CI) | Ngân sách |
 |---|---|---:|---|---:|---:|
 | D1 | `anomaly_iforest` | 1.790 | 0/11 = 0.000 (0.000–0.259) | 0 = 0.00 (0.00–2.06) | 5.0/ngày |
 | D2 | `scan_heuristic` | 1.790 | 3/3 = 1.000 (0.438–1.000) | 2 = 1.12 (0.14–4.04) | 24.0/ngày |
 | D3 | `brute_heuristic` | 0.155 | 3/3 = 1.000 (0.438–1.000) | 0 = 0.00 (0.00–23.82) | 24.0/ngày |
-| D4 | `malware_heuristic` | 0.198 | 28/32 = 0.875 (0.719–0.950) | 5 = 25.25 (8.20–58.92) | 24.0/ngày |
-| D5 | `beaconing_heuristic` | 0.155 | 10/20 = 0.500 (0.299–0.701) | 11 = 71.03 (35.46–127.09) | 24.0/ngày |
+| D4 | `malware_heuristic` | 0.198 | 28/32 = 0.875 (0.719–0.950) | 4 = 20.20 (5.50–51.72); detector 25.25 | 24.0/ngày |
+| D5 | `beaconing_heuristic` | 0.155 | 7/13 = 0.538 (0.291–0.768) | 5 = 32.29 (10.48–75.35); detector 38.74 | 24.0/ngày |
 | D6 | `lateral_rule` | 0.198 | 15/20 = 0.750 (0.531–0.888) | 0 = 0.00 (0.00–18.63) | 24.0/ngày |
-| D7 | `dns_tunnel_heuristic` | 0.322 | 51/51 = 1.000 (0.930–1.000) | 212 = 659.30 (573.54–754.28) | 24.0/ngày |
+| D7 | `dns_tunnel_heuristic` | CIC 0.155 + uni 0.167 | 51/51 = 1.000 (0.930–1.000) | CIC 0; university 212/4 h = 1 272 (window-level 84 852) | 24.0/ngày |
 
 Đọc bảng theo alert-level sau D8 dedup. **D1** không nằm trong `ALERT_RULES`
 (corroboration-only) nên `public-eval` đếm 0 alert; audit D1 đo detection window trực
-tiếp (6/11 run). **D5** cộng cả hai mức cửa sổ (900 s + 3600 s) sau dedup, nên
-alert-level cao hơn từng bảng per-level trong audit; ngân sách 24/ngày áp cho mỗi mức.
-**D7** gồm 3 block CIC + 4 run university benign: toàn bộ FP đến từ resolver/forwarder
-của university, không phải tunneling; CIC-only vẫn 0 FP. Chi tiết theo variant:
+tiếp (6/11 run). **D5** cộng cả hai mức cửa sổ (900 s + 3600 s) sau dedup; 6 alert
+attack-unmatched (bot khác trong run attack) báo riêng, không chia cho ngày benign.
+**D7** gồm 3 block CIC + 4 run university benign: CIC đóng góp 0 alert, university
+212 alert / 4 h = 1 272 alert/ngày (window-level 84 852 alert-window/ngày), toàn bộ từ
+resolver/forwarder, không phải tunneling. Chi tiết theo variant:
 
 - D2: `iot23-mirai-c_c-partofahorizontalportscan` 1/1, `iot23-mirai-partofahorizontalportscan` 2/2.
 - D3: `cse-cic-ids2018-ssh-bruteforce` 1/1, `ftp-patator` 1/1, `ssh-patator` 1/1.
@@ -112,9 +115,9 @@ uv run ndr infer --runs <run dirs> --models models-target --workdir <out>
 - **Threshold không transfer**: mọi số report dưới đây là calibration public; FP/ngày
   trên mạng đích chỉ đúng sau `ndr recalibrate`. D1 report FP vượt ngân sách ~4× là ví
   dụ; D2/D4/D7 cũng ghi nhận threshold chuyển giữa thời gian/môi trường không bảo toàn.
-- **D1** chỉ corroboration: probe fail, audit detection 6/11 run (window recall 0.009)
-  và 20.50 FP/ngày; `public-eval` alert-level bằng 0 vì D1 không nằm trong `ALERT_RULES`.
-  Không dùng làm `base` hay claim năng lực triển khai.
+- **D1** chỉ corroboration: probe fail, detection-level benign-origin **35 alert window
+  = 19.55/ngày** (trước khi lọc origin là 137, gồm traffic attack run); alert-level 0 vì
+  D1 không nằm trong `ALERT_RULES`. Không dùng làm `base` hay claim năng lực triển khai.
 - **D2** recall report 1.000 chỉ đúng family Mirai (IoT-23 48/49); artifact cuối 3/3,
   1.12 FP/ngày trên 1.790 ngày benign. Không có masscan/zmap, scan chậm, scan phân tán;
   TRW live chỉ có lookback 4 200 s.
@@ -122,27 +125,27 @@ uv run ndr infer --runs <run dirs> --models models-target --workdir <out>
   FP/recall do guard `auth_fail_count ≥ 5` quyết định, 0 FP/ngày với CI 0–23.82. Cần
   benign đích có auth thật để calibrate.
 - **D4** FP/ngày bị giới hạn bởi calibration (block calibration không có executable
-  benign): 25.25 FP/ngày, CI 8.20–58.92; recall report 0.875, miss các run không có
-  HTTP. HTTPS không giải mã thì mù.
-- **D5** recall report 0.500 (10/20 union hai mức) và alert-level 71.03 FP/ngày (CI
-  35.46–127.09), vượt budget 24/ngày khi cộng hai mức; CIC bot không beacon đều, IoT
-  benign thưa. Allowlist theo port có thể bỏ sót C2 trên port dịch vụ; popularity
-  evasion bằng hạ tầng dùng chung.
+  benign): **20.20 alert/ngày** (CI 5.50–51.72; detector-level 25.25); 1 alert
+  attack-unmatched; recall report 0.875, miss các run không có HTTP. HTTPS không giải mã
+  thì mù.
+- **D5** recall report 0.538 (7/13 run sau khi gộp CIC bot) và alert-level **32.29
+  FP/ngày** (CI 10.48–75.35; detector-level 38.74); 6 alert attack-unmatched (bot khác
+  trong run attack) báo riêng. CIC bot không beacon đều, IoT benign thưa; allowlist theo
+  port có thể bỏ sót C2 trên port dịch vụ; popularity evasion bằng hạ tầng dùng chung.
 - **D6** FP 0/ngày (CI 0–18.63) là guard-limited: benign CIC không có chuỗi admin hợp
   lệ (SCCM/PDQ/backup) nên chưa kiểm chứng precision; recall 0.750, miss reconnaissance
   và enumeration không có primitive thực thi.
-- **D7** recall 1.000 trên 9 family attack (51/51), nhưng alert-level benign là 659.30
-  FP/ngày (212 alert, CI 573.54–754.28) và window-level university 84 852 alert-window/
-  ngày (14 144 window, chủ yếu resolver/forwarder) — cross-environment FP thật; wildcard
-  benign vẫn bật 19.8% window. Cần loại resolver/forwarder và recalibrate trên benign
-  đích.
+- **D7** recall 1.000 trên 9 family attack (51/51). CIC benign: 0 alert, 0 window/ngày.
+  University benign: **1 272 alert/ngày** (212 alert / 4 h) và **84 852 alert-window/
+  ngày** (14 144 window / 14 402 s), chủ yếu resolver/forwarder — cross-environment FP
+  thật; wildcard benign vẫn bật 19.8% window. Hai mẫu số (4 h university) tách biệt,
+  không cộng/ chia với CIC. Cần loại resolver/forwarder và recalibrate trên benign đích.
 - Nguồn public single-class theo detector; attack-only (CTU-13, OTRF, MTA,
   CSE-CIC-IDS2018) không đo được FPR tại chỗ. Chưa có benign PVE để kiểm chứng ngoài
   phân bố.
-- Đã quan sát một lần lỗi UTF-8 thoáng qua khi đọc log dưới áp lực bộ nhớ (file trên
-  đĩa còn nguyên, nghi bit flip lúc đọc). Reader hiện báo đúng `file:dòng` thay vì
-  decode lenient; khuyến nghị thêm `sha256` từng file log vào QC dataset (đã có trong
-  output `ndr dataset-qc`) và so lại sau copy/mount.
+- Khuyến nghị vận hành: lưu `sha256` từng file log trong QC dataset (`ndr dataset-qc`
+  đã xuất) và so lại sau copy/mount; reader báo lỗi UTF-8/JSON kèm `file:dòng` thay vì
+  decode lenient.
 
 ## 6. Việc còn lại
 
