@@ -19,8 +19,8 @@ from ndr.features.calibration import (
     zero_window_floor,
 )
 from ndr.features.dns import (
-    DNS_FEATURE_NAMES,
     DNS_FEATURE_SET_VERSION,
+    DNS_LGBM_FEATURES,
     build_dns_snapshots,
 )
 from ndr.features.dns_baseline import (
@@ -29,6 +29,7 @@ from ndr.features.dns_baseline import (
     save_dns_profile,
 )
 from ndr.features.heuristics import dns_contributions, dns_guard, raw_score
+from ndr.features.layer0 import Layer0Index
 from ndr.features.lgbm import fit_lgbm, raw_scores
 from ndr.features.windows import DNS_MIN_EVENTS, DNS_WINDOW_SECONDS
 from ndr.splits import RunSplit, benign_runs, load_runs
@@ -45,7 +46,7 @@ DEFAULT_FP_BUDGET_PER_DAY = 1.0
 def _matrix(snapshots: list) -> np.ndarray:
     return np.asarray(
         [
-            [snapshot.features[name] for name in DNS_FEATURE_NAMES]
+            [snapshot.features[name] for name in DNS_LGBM_FEATURES]
             for snapshot in snapshots
         ],
         dtype=float,
@@ -62,12 +63,14 @@ def _snapshots_for_run(
     baseline,
     min_events: int = DNS_MIN_EVENTS,
     resolvers: Collection[str] = (),
+    layer0: Layer0Index | None = None,
 ) -> list:
     snapshots = build_dns_snapshots(
         list(iter_dns_jsonl(dns_path)),
         baseline,
         min_events=min_events,
         resolvers=resolvers,
+        layer0=layer0,
     )
     for snapshot in snapshots:
         snapshot.label = (
@@ -125,6 +128,10 @@ def train_dns(
     baseline.feature_set_version = DNS_FEATURE_SET_VERSION
 
     train_snapshots = []
+    train_layer0 = {
+        dns_path.parent: Layer0Index.from_run_dir(dns_path.parent)
+        for _, dns_path in train_inputs
+    }
     for run, dns_path in train_inputs:
         train_snapshots.extend(
             _snapshots_for_run(
@@ -133,6 +140,7 @@ def train_dns(
                 baseline,
                 min_events=min_events,
                 resolvers=resolvers,
+                layer0=train_layer0[dns_path.parent],
             )
         )
     if not train_snapshots:
@@ -149,6 +157,10 @@ def train_dns(
         load_runs(split.calibration, "dns.jsonl"), "calibration"
     )
     calibration_snapshots = []
+    calibration_layer0 = {
+        dns_path.parent: Layer0Index.from_run_dir(dns_path.parent)
+        for _, dns_path in calibration_runs
+    }
     for run, dns_path in calibration_runs:
         calibration_snapshots.extend(
             _snapshots_for_run(
@@ -157,6 +169,7 @@ def train_dns(
                 baseline,
                 min_events=min_events,
                 resolvers=resolvers,
+                layer0=calibration_layer0[dns_path.parent],
             )
         )
     if not calibration_snapshots:
@@ -225,7 +238,7 @@ def train_dns(
         created_at=datetime.now(timezone.utc),
         stage="staging",
         feature_set_version=DNS_FEATURE_SET_VERSION,
-        features=list(DNS_FEATURE_NAMES),
+        features=list(DNS_LGBM_FEATURES),
         threshold=threshold,
         normalization={},
         scorer="lgbm+heuristic",
@@ -289,6 +302,10 @@ def train_dns_heuristic(
     baseline.feature_set_version = DNS_FEATURE_SET_VERSION
 
     train_snapshots = []
+    train_layer0 = {
+        dns_path.parent: Layer0Index.from_run_dir(dns_path.parent)
+        for _, dns_path in benign_train
+    }
     for run, dns_path in benign_train:
         train_snapshots.extend(
             _snapshots_for_run(
@@ -297,6 +314,7 @@ def train_dns_heuristic(
                 baseline,
                 min_events=min_events,
                 resolvers=resolvers,
+                layer0=train_layer0[dns_path.parent],
             )
         )
     if not train_snapshots:
@@ -307,6 +325,10 @@ def train_dns_heuristic(
         load_runs(split.calibration, "dns.jsonl"), "calibration"
     )
     calibration_snapshots = []
+    calibration_layer0 = {
+        dns_path.parent: Layer0Index.from_run_dir(dns_path.parent)
+        for _, dns_path in calibration_runs
+    }
     for run, dns_path in calibration_runs:
         calibration_snapshots.extend(
             _snapshots_for_run(
@@ -315,6 +337,7 @@ def train_dns_heuristic(
                 baseline,
                 min_events=min_events,
                 resolvers=resolvers,
+                layer0=calibration_layer0[dns_path.parent],
             )
         )
     if not calibration_snapshots:
@@ -354,7 +377,7 @@ def train_dns_heuristic(
         created_at=datetime.now(timezone.utc),
         stage="staging",
         feature_set_version=DNS_FEATURE_SET_VERSION,
-        features=list(DNS_FEATURE_NAMES),
+        features=list(DNS_LGBM_FEATURES),
         threshold=threshold,
         normalization={},
         scorer="heuristic",

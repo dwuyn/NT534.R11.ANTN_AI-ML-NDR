@@ -33,6 +33,7 @@ from ndr.features.calibration import (
     InsufficientBenignWindows,
     zero_window_floor,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.windows import MIN_EVENTS, WINDOW_HOP_SECONDS, WINDOW_SECONDS
 from ndr.splits import observed_days
 
@@ -94,9 +95,9 @@ def _expected_contract(detector: str) -> tuple[str, tuple[str, ...]]:
         )
 
         return LATERAL_FEATURE_SET_VERSION, LATERAL_FEATURE_NAMES
-    from ndr.features.dns import DNS_FEATURE_NAMES, DNS_FEATURE_SET_VERSION
+    from ndr.features.dns import DNS_FEATURE_SET_VERSION, DNS_LGBM_FEATURES
 
-    return DNS_FEATURE_SET_VERSION, DNS_FEATURE_NAMES
+    return DNS_FEATURE_SET_VERSION, DNS_LGBM_FEATURES
 
 
 def _check_contract(metadata: ModelMetadata, detector: str) -> None:
@@ -307,6 +308,7 @@ def _recalibrate_d2(
                 profile,
                 min_events=min_events,
                 window_sec=window,
+                layer0=Layer0Index.from_run_dir(path.parent),
             )
         )
     if not profile_snapshots:
@@ -320,6 +322,7 @@ def _recalibrate_d2(
                 profile,
                 min_events=min_events,
                 window_sec=window,
+                layer0=Layer0Index.from_run_dir(path.parent),
             )
         )
     if not snapshots:
@@ -373,6 +376,7 @@ def _recalibrate_d3(
                 profile,
                 min_events=min_events,
                 window_sec=window,
+                layer0=Layer0Index.from_run_dir(run_dir),
             )
         )
     raw = np.asarray(
@@ -460,6 +464,9 @@ def _recalibrate_d5(
         joblib.load(out_dir / "iforest.joblib") if scorecard else None
     )
     records = [run for run, _ in runs]
+    layer0_by_run = {
+        run_dir: Layer0Index.from_run_dir(run_dir) for _, run_dir in runs
+    }
     levels_info = metadata.training.get("levels", {})
     levels: dict[str, dict] = {}
     calibration: dict[str, float] = {}
@@ -482,6 +489,7 @@ def _recalibrate_d5(
                     hop_sec=hop_sec,
                     level=level,
                     popularity_baseline=popularity,
+                    layer0=layer0_by_run[run_dir],
                 )
             )
         if not snapshots:
@@ -583,7 +591,10 @@ def _recalibrate_d6(
     for _, run_dir in runs:
         snapshots.extend(
             build_lateral_snapshots(
-                load_lateral_events(run_dir), profile, min_events=min_events
+                load_lateral_events(run_dir),
+                profile,
+                min_events=min_events,
+                layer0=Layer0Index.from_run_dir(run_dir),
             )
         )
     raw = np.asarray(
@@ -609,7 +620,7 @@ def _recalibrate_d7(
     budget: float,
 ) -> tuple[ModelMetadata, int]:
     from ndr.dns.train import COMPONENTS, heuristic_raw_scores
-    from ndr.features.dns import DNS_FEATURE_NAMES, build_dns_snapshots
+    from ndr.features.dns import DNS_LGBM_FEATURES, build_dns_snapshots
     from ndr.features.dns_baseline import load_dns_profile
     from ndr.features.heuristics import dns_guard
     from ndr.features.lgbm import raw_scores
@@ -630,6 +641,7 @@ def _recalibrate_d7(
                 profile,
                 min_events=min_events,
                 resolvers=resolvers,
+                layer0=Layer0Index.from_run_dir(run_dir),
             )
         )
     records = [run for run, _ in runs]
@@ -657,7 +669,7 @@ def _recalibrate_d7(
     else:
         calibrator_lgbm, threshold = _fit(
             "D7-lgbm",
-            raw_scores(lgbm, _matrix(guard_snapshots, DNS_FEATURE_NAMES)),
+            raw_scores(lgbm, _matrix(guard_snapshots, DNS_LGBM_FEATURES)),
             records,
             budget,
             components=COMPONENTS,

@@ -24,6 +24,7 @@ from ndr.features.heuristics import (
     contribution_vector,
     raw_score,
 )
+from ndr.features.layer0 import Layer0Index
 
 
 def score_brute(
@@ -50,6 +51,7 @@ def score_brute(
             load_auth_records(ssh_path.parent),
             baseline,
             min_events=min_events,
+            layer0=Layer0Index.from_run_dir(ssh_path.parent),
         )
         if not snapshots:
             continue

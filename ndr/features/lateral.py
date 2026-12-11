@@ -26,6 +26,12 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
+from ndr.features.heuristics import lateral_contributions, raw_score
+from ndr.features.layer0 import (
+    LAYER0_ALL_FEATURES,
+    Layer0Index,
+    zero_layer0_features,
+)
 from ndr.features.long_window import (
     LONG_WINDOW_CONN_FEATURES,
     LongWindowIndex,
@@ -42,7 +48,7 @@ LATERAL_WINDOW_SECONDS = 600
 LATERAL_HOP_SECONDS = 60
 LATERAL_MIN_EVENTS = 3
 LATERAL_CHAIN_SECONDS = 600
-LATERAL_FEATURE_SET_VERSION = "v0.9.0"
+LATERAL_FEATURE_SET_VERSION = "v0.10.0"
 
 LATERAL_FEATURE_NAMES: tuple[str, ...] = (
     "smb_unique_dsts",
@@ -64,7 +70,7 @@ LATERAL_FEATURE_NAMES: tuple[str, ...] = (
     "graph_out_degree",
     "graph_new_edges",
     "dst_criticality",
-) + LONG_WINDOW_CONN_FEATURES
+) + LONG_WINDOW_CONN_FEATURES + LAYER0_ALL_FEATURES
 
 EXECUTABLE_EXTENSIONS = frozenset({"exe", "dll", "ps1", "bat", "js", "vbs", "scr"})
 SERVICE_BINARY_EXTENSIONS = frozenset(
@@ -591,6 +597,7 @@ def build_lateral_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    layer0: Layer0Index | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
     all_events = list(events)
@@ -621,6 +628,13 @@ def build_lateral_snapshots(
             cached = long_window.features(key.src_ip, end_ts=end_ts)
             long_window_cache[(key.src_ip, end_ts)] = cached
         features.update(cached)
+        heuristic = raw_score(lateral_contributions(features))
+        features.update(
+            layer0.features(key.src_ip, start=key.start_ts, end=end_ts)
+            if layer0 is not None
+            else zero_layer0_features()
+        )
+        features["l0_heuristic"] = heuristic
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(

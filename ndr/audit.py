@@ -107,6 +107,7 @@ from ndr.features.lateral import (
     build_raw_lateral_profile,
     load_lateral_events,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.lgbm import fit_lgbm
 from ndr.features.lgbm import raw_scores as lgbm_raw_scores
 from ndr.features.malware import (
@@ -200,6 +201,7 @@ def _build_scan(
         limit=limit,
         seed=seed,
         stats=stats,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 
@@ -216,6 +218,7 @@ def _build_brute(
         limit=limit,
         seed=seed,
         stats=stats,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 
@@ -251,6 +254,7 @@ def _beacon_builder(level: str):
             limit=limit,
             seed=seed,
             stats=stats,
+            layer0=Layer0Index.from_run_dir(run_dir),
         )
 
     return build
@@ -272,6 +276,7 @@ def _build_lateral(
         limit=limit,
         seed=seed,
         stats=stats,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 
@@ -288,6 +293,7 @@ def _build_dns(
         limit=limit,
         seed=seed,
         stats=stats,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 

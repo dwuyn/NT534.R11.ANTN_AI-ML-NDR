@@ -54,7 +54,8 @@ def _baseline() -> BaselineProfile:
 def test_golden_scan_window_features() -> None:
     features = compute_scan_features(_records(), _baseline())
     assert tuple(features) == tuple(
-        name for name in SCAN_FEATURE_NAMES if not name.startswith("lw")
+        name for name in SCAN_FEATURE_NAMES
+        if not name.startswith(("lw", "l0_"))
     )
     assert features["scan_unique_ports"] == pytest.approx(9)
     assert features["scan_unique_hosts"] == pytest.approx(2)
@@ -174,7 +175,7 @@ def test_build_scan_snapshots_entity_and_min_events() -> None:
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
     assert snapshot.snapshot_id == "fs-scan-720-300-10.0.0.1"
-    assert snapshot.feature_set_version == "v0.7.0"
+    assert snapshot.feature_set_version == "v0.8.0"
     assert snapshot.window.size_sec == 300
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"

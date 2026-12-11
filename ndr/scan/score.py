@@ -17,6 +17,7 @@ from ndr.features.heuristics import (
     scan_contributions,
     scan_guard,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.scan import (
     SCAN_FEATURE_NAMES,
     SCAN_FEATURE_SET_VERSION,
@@ -44,7 +45,11 @@ def score_scan(
 
     events: list[DetectionEvent] = []
     for _, conn_path in discover_runs(input_dir):
-        snapshots = build_scan_snapshots(iter_conn_jsonl(conn_path), baseline)
+        snapshots = build_scan_snapshots(
+            iter_conn_jsonl(conn_path),
+            baseline,
+            layer0=Layer0Index.from_run_dir(conn_path.parent),
+        )
         if not snapshots:
             continue
         contributions = [

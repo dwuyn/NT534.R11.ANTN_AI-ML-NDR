@@ -16,6 +16,7 @@ from ndr.features.heuristics import (
     lateral_guard,
     raw_score,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.lateral import (
     LATERAL_FEATURE_NAMES,
     LATERAL_FEATURE_SET_VERSION,
@@ -52,6 +53,7 @@ def score_lateral(
             load_lateral_events(mapping_path.parent),
             baseline,
             min_events=min_events,
+            layer0=Layer0Index.from_run_dir(mapping_path.parent),
         )
         if not snapshots:
             continue

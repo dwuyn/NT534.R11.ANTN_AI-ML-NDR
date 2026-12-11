@@ -19,6 +19,7 @@ from ndr.features.calibration import (
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
     DNS_FEATURE_SET_VERSION,
+    DNS_LGBM_FEATURES,
     build_dns_snapshots,
 )
 from ndr.features.dns_baseline import load_dns_profile
@@ -27,6 +28,7 @@ from ndr.features.heuristics import (
     dns_contributions,
     dns_guard,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.lgbm import raw_scores
 from ndr.features.windows import DNS_MIN_EVENTS
 from ndr.zeek import iter_dns_jsonl
@@ -43,8 +45,8 @@ def score_dns(
             f"model feature_set_version {metadata.feature_set_version} "
             f"!= {DNS_FEATURE_SET_VERSION}"
         )
-    if list(metadata.features) != list(DNS_FEATURE_NAMES):
-        raise ValueError("model feature order does not match DNS_FEATURE_NAMES")
+    if list(metadata.features) != list(DNS_LGBM_FEATURES):
+        raise ValueError("model feature order does not match DNS_LGBM_FEATURES")
 
     baseline = load_dns_profile(model_dir / "dns_baseline.json")
     heuristic_only = metadata.scorer == "heuristic"
@@ -73,6 +75,7 @@ def score_dns(
             baseline,
             min_events=min_events,
             resolvers=resolvers,
+            layer0=Layer0Index.from_run_dir(dns_path.parent),
         )
         if not snapshots:
             continue
@@ -94,7 +97,7 @@ def score_dns(
         else:
             matrix = np.asarray(
                 [
-                    [snapshot.features[name] for name in DNS_FEATURE_NAMES]
+                    [snapshot.features[name] for name in DNS_LGBM_FEATURES]
                     for snapshot in snapshots
                 ],
                 dtype=float,

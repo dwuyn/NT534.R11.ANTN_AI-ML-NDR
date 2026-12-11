@@ -10,7 +10,11 @@ from ndr.anomaly.train import discover_runs
 from ndr.contracts import DetectionEvent
 from ndr.dns.score import score_dns
 from ndr.dns.train import train_dns
-from ndr.features.dns import DNS_FEATURE_NAMES, build_dns_snapshots
+from ndr.features.dns import (
+    DNS_FEATURE_NAMES,
+    DNS_LGBM_FEATURES,
+    build_dns_snapshots,
+)
 from ndr.features.dns_baseline import load_dns_profile
 from ndr.features.heuristics import dns_guard
 from ndr.splits import ordered_split
@@ -41,7 +45,7 @@ def test_dns_combines_two_components(tmp_path: Path) -> None:
     )
 
     assert meta.scorer == "lgbm+heuristic"
-    assert meta.features == list(DNS_FEATURE_NAMES)
+    assert meta.features == list(DNS_LGBM_FEATURES)
     for artifact in (
         "lgbm.joblib",
         "calibration_lgbm.npz",
@@ -88,7 +92,7 @@ def test_dns_pipeline_end_to_end(tmp_path: Path) -> None:
         fp_budget_per_day=FP_BUDGET_PER_DAY,
     )
 
-    assert metadata.features == list(DNS_FEATURE_NAMES)
+    assert metadata.features == list(DNS_LGBM_FEATURES)
     assert len(metadata.training["runs"]) == len(split.train)
     assert sorted(metadata.training["calibration_runs"]) == sorted(
         path.name for path in split.calibration

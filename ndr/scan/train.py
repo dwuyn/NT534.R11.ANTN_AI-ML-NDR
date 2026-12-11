@@ -20,6 +20,7 @@ from ndr.features.calibration import (
     zero_window_floor,
 )
 from ndr.features.heuristics import raw_score, scan_contributions, scan_guard
+from ndr.features.layer0 import Layer0Index
 from ndr.features.scan import (
     SCAN_FEATURE_NAMES,
     SCAN_FEATURE_SET_VERSION,
@@ -50,7 +51,11 @@ def _snapshots_for_run(
 ) -> list:
     # build_scan_snapshots streams the records; materialising the list would
     # keep every ConnRecord alive on top of the window buckets.
-    return build_scan_snapshots(iter_conn_jsonl(conn_path), baseline)
+    return build_scan_snapshots(
+        iter_conn_jsonl(conn_path),
+        baseline,
+        layer0=Layer0Index.from_run_dir(conn_path.parent),
+    )
 
 
 def train_scan(

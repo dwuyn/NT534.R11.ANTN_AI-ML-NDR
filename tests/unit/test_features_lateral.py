@@ -108,7 +108,8 @@ def test_golden_window_features() -> None:
     features = compute_lateral_features(_golden_events(), _baseline(), 0.0)
 
     assert set(features) == {
-        name for name in LATERAL_FEATURE_NAMES if not name.startswith("lw")
+        name for name in LATERAL_FEATURE_NAMES
+        if not name.startswith(("lw", "l0_"))
     }
     assert features["smb_unique_dsts"] == 3.0
     assert features["smb_admin_share_count"] == 5.0

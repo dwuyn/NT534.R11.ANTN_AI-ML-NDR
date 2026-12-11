@@ -14,6 +14,13 @@ from publicsuffix2 import PublicSuffixList
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
+from ndr.features.heuristics import dns_contributions, raw_score
+from ndr.features.layer0 import (
+    LAYER0_ALL_FEATURES,
+    LAYER0_HEURISTIC_FEATURE,
+    Layer0Index,
+    zero_layer0_features,
+)
 from ndr.features.long_window import (
     LONG_WINDOW_DNS_ENTITY_FEATURES,
     LONG_WINDOW_DNS_FEATURES,
@@ -33,7 +40,7 @@ from ndr.zeek import DnsRecord
 if TYPE_CHECKING:
     from ndr.features.dns_baseline import DnsBaselineProfile
 
-DNS_FEATURE_SET_VERSION = "v0.6.0"
+DNS_FEATURE_SET_VERSION = "v0.7.0"
 
 DNS_FEATURE_NAMES: tuple[str, ...] = (
     "query_count",
@@ -66,7 +73,19 @@ DNS_FEATURE_NAMES: tuple[str, ...] = (
     "subdomain_rarity_mean",
     "dga_like_score_mean",
     "tunnel_score",
-) + LONG_WINDOW_DNS_FEATURES + LONG_WINDOW_DNS_ENTITY_FEATURES
+) + LONG_WINDOW_DNS_FEATURES + LONG_WINDOW_DNS_ENTITY_FEATURES + LAYER0_ALL_FEATURES
+
+#: D7's learned-arm input. ``l0_heuristic`` is exactly the DNS heuristic score
+#: the separate heuristic component consumes, so feeding it to the LGBM would
+#: make the two Bonferroni-combined p-values depend on the same evidence
+#: (double counting; it also widened the benign false-positive tail, 14 vs 11
+#: alerts on the synthetic pre-lab corpus). The layer-0 log counts stay in the
+#: matrix so a lab capture with the notice/suricata policies can use them.
+#: Snapshots still carry every ``DNS_FEATURE_NAMES`` key and Task 7's
+#: supervised lab models consume ``l0_heuristic`` directly.
+DNS_LGBM_FEATURES: tuple[str, ...] = tuple(
+    name for name in DNS_FEATURE_NAMES if name != LAYER0_HEURISTIC_FEATURE
+)
 
 VOWELS = frozenset("aeiou")
 NON_TUNNEL_SUFFIXES = frozenset({"arpa", "local"})
@@ -358,6 +377,7 @@ def build_dns_snapshots(
     seed: int = 0,
     stats: dict | None = None,
     resolvers: Collection[str] = (),
+    layer0: Layer0Index | None = None,
 ) -> list[FeatureSnapshot]:
     """Build (host, parent domain) DNS snapshots.
 
@@ -411,6 +431,13 @@ def build_dns_snapshots(
             )
             entity_long_window_cache[entity_key] = entity_cached
         features.update(entity_cached)
+        heuristic = raw_score(dns_contributions(features))
+        features.update(
+            layer0.features(key.src_ip, start=key.start_ts, end=end_ts)
+            if layer0 is not None
+            else zero_layer0_features()
+        )
+        features["l0_heuristic"] = heuristic
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(

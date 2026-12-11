@@ -14,6 +14,12 @@ import numpy as np
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
+from ndr.features.heuristics import brute_contributions, raw_score
+from ndr.features.layer0 import (
+    LAYER0_ALL_FEATURES,
+    Layer0Index,
+    zero_layer0_features,
+)
 from ndr.features.long_window import (
     LONG_WINDOW_CONN_FEATURES,
     LongWindowIndex,
@@ -24,7 +30,7 @@ from ndr.zeek import ConnRecord, iter_conn_jsonl, iter_ftp_jsonl, iter_ssh_jsonl
 BRUTE_WINDOW_SECONDS = 300
 BRUTE_WINDOW_HOP_SECONDS = 60
 BRUTE_MIN_EVENTS = 5
-BRUTE_FEATURE_SET_VERSION = "v0.8.0"
+BRUTE_FEATURE_SET_VERSION = "v0.9.0"
 
 BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "auth_fail_count",
@@ -37,7 +43,7 @@ BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "ftp_530_ratio",
     "auth_fails_before_success",
     "auth_success_after_burst",
-) + LONG_WINDOW_CONN_FEATURES
+) + LONG_WINDOW_CONN_FEATURES + LAYER0_ALL_FEATURES
 
 SSH_SERVICE = "ssh"
 FTP_SERVICE = "ftp"
@@ -278,6 +284,7 @@ def build_brute_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    layer0: Layer0Index | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
     all_records = list(records)
@@ -307,6 +314,13 @@ def build_brute_snapshots(
             cached = long_window.features(key.src_ip, end_ts=end_ts)
             long_window_cache[(key.src_ip, end_ts)] = cached
         features.update(cached)
+        heuristic = raw_score(brute_contributions(features))
+        features.update(
+            layer0.features(key.src_ip, start=start, end=end_ts)
+            if layer0 is not None
+            else zero_layer0_features()
+        )
+        features["l0_heuristic"] = heuristic
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(

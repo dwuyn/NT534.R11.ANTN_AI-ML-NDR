@@ -19,6 +19,7 @@ from ndr.features.heuristics import (
     lateral_guard,
     raw_score,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.lateral import (
     LATERAL_FEATURE_NAMES,
     LATERAL_FEATURE_SET_VERSION,
@@ -78,7 +79,9 @@ def train_lateral(
     for _, mapping_path in benign_train:
         train_snapshots.extend(
             build_lateral_snapshots(
-                load_lateral_events(mapping_path.parent), baseline
+                load_lateral_events(mapping_path.parent),
+                baseline,
+                layer0=Layer0Index.from_run_dir(mapping_path.parent),
             )
         )
     if not train_snapshots:
@@ -92,7 +95,9 @@ def train_lateral(
     for _, mapping_path in calibration_runs:
         calibration_snapshots.extend(
             build_lateral_snapshots(
-                load_lateral_events(mapping_path.parent), baseline
+                load_lateral_events(mapping_path.parent),
+                baseline,
+                layer0=Layer0Index.from_run_dir(mapping_path.parent),
             )
         )
     if not calibration_snapshots:
