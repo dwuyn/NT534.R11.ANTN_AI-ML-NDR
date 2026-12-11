@@ -39,12 +39,14 @@ log() { printf '==> %s\n' "$*"; }
 # --------------------------------------------------------------------------
 install -d -m 0700 /etc/ndr-lab
 if [ ! -s /etc/ndr-lab/secrets.env ]; then
-    umask 077
-    {
-        echo "NDR_LAB_SSH_PASSWORD=Lab-$(openssl rand -hex 16)!"
-        echo "NDR_LAB_SMB_PASSWORD=Lab-$(openssl rand -hex 16)!"
-        echo "NDR_LAB_WIN_ADMIN_PASSWORD=Lab-$(openssl rand -hex 16)!"
-    } > /etc/ndr-lab/secrets.env
+    (
+        umask 077
+        {
+            echo "NDR_LAB_SSH_PASSWORD=Lab-$(openssl rand -hex 16)!"
+            echo "NDR_LAB_SMB_PASSWORD=Lab-$(openssl rand -hex 16)!"
+            echo "NDR_LAB_WIN_ADMIN_PASSWORD=Lab-$(openssl rand -hex 16)!"
+        } > /etc/ndr-lab/secrets.env
+    )
 fi
 chmod 600 /etc/ndr-lab/secrets.env
 set -a
@@ -89,6 +91,9 @@ if [ "$REPO_ROOT" != "$REPO_HOST" ]; then
 fi
 rsync -a --delete --exclude .venv "$REPO_HOST/" "$LAB_ROOT/repo/"
 rsync -a --delete "$SELF_DIR/zeek-site/" "$LAB_ROOT/zeek-site/"
+# The replay container is unprivileged: host uid 100000 is its root, and the
+# bind mount must be writable there before docker/uv run inside it.
+chown -R 100000:100000 "$LAB_ROOT"
 
 if ! command -v uv >/dev/null 2>&1; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -220,14 +225,17 @@ if ! provisioned 202; then
     pct exec 202 --keep-env 1 -- bash /tmp/ndr-service.sh
     mark 202
 fi
+# Simulation assets are refreshed on every run (cheap, keeps names stable).
+pct exec 201 -- mkdir -p /opt/ndr-sim
+for f in "$SELF_DIR"/sim/kali/*.py; do
+    pct push 201 "$f" "/opt/ndr-sim/$(basename "$f")"
+done
+pct exec 201 -- sh -c 'chmod 0755 /opt/ndr-sim/*.py'
+
 if ! provisioned 201; then
     log "temporary attacker NAT for package installation"
     iptables -t nat -A POSTROUTING -s 10.88.0.0/24 -o vmbr0 -j MASQUERADE
     trap 'iptables -t nat -D POSTROUTING -s 10.88.0.0/24 -o vmbr0 -j MASQUERADE 2>/dev/null || true' EXIT
-    pct exec 201 -- mkdir -p /tmp/ndr-sim
-    for f in "$SELF_DIR"/sim/kali/*.py; do
-        pct push 201 "$f" "/tmp/ndr-sim/$(basename "$f")"
-    done
     pct push 201 "$SELF_DIR/provision/attacker.sh" /tmp/ndr-attacker.sh
     pct exec 201 -- bash /tmp/ndr-attacker.sh
     mark 201
@@ -237,20 +245,21 @@ fi
 
 # dnscat2 client is built on the attacker and copied to the clients.
 if [ ! -x /tmp/ndr-dnscat2 ]; then
-    pct pull 201 /usr/local/bin/dnscat2 /tmp/ndr-dnscat2
+    pct pull 201 /usr/bin/dnscat2 /tmp/ndr-dnscat2
     chmod 0755 /tmp/ndr-dnscat2
 fi
 for id in 210 211 212; do
+    pct exec "$id" -- mkdir -p /opt/ndr-sim
+    for f in "$SELF_DIR"/sim/victim/*.py; do
+        pct push "$id" "$f" "/opt/ndr-sim/$(basename "$f")"
+    done
+    pct exec "$id" -- sh -c 'chmod 0755 /opt/ndr-sim/*.py'
+    pct push "$id" /tmp/ndr-dnscat2 /usr/bin/dnscat2
+    pct exec "$id" -- chmod 0755 /usr/bin/dnscat2
     if provisioned "$id"; then
         continue
     fi
     log "provisioning CT $id"
-    pct exec "$id" -- mkdir -p /opt/ndr-sim
-    for f in "$SELF_DIR"/sim/victim/*.py; do
-        pct push "$id" "$f" "/tmp/ndr-sim-$(basename "$f")"
-    done
-    pct exec "$id" -- sh -c 'mkdir -p /opt/ndr-sim && mv /tmp/ndr-sim-*.py /opt/ndr-sim/'
-    pct push "$id" /tmp/ndr-dnscat2 /usr/local/bin/dnscat2
     pct push "$id" "$SELF_DIR/provision/common.sh" /tmp/ndr-common.sh
     pct push "$id" "$SELF_DIR/provision/client.sh" /tmp/ndr-client.sh
     pct exec "$id" --keep-env 1 -- bash /tmp/ndr-client.sh
@@ -259,7 +268,6 @@ done
 
 if ! provisioned 220; then
     log "provisioning ndr-replay (docker, uv, images)"
-    pct exec 220 -- chown -R 100000:100000 /data
     pct push 220 "$SELF_DIR/provision/replay.sh" /tmp/ndr-replay.sh
     pct exec 220 -- bash /tmp/ndr-replay.sh
     mark 220
@@ -273,8 +281,10 @@ RULES_DIR="$RULES_REGISTRY/$RULES_DATE"
 if [ ! -s "$RULES_DIR/suricata.rules" ]; then
     log "fetching ET Open rules snapshot into $RULES_DIR"
     install -d -m 0775 "$RULES_DIR"
+    chown 100000:100000 "$RULES_DIR"
+    # The volume path must be the CT's view (/data), not the host path.
     pct exec 220 -- docker run --rm --network host \
-        -v "$RULES_DIR:/out" jasonish/suricata:8.0 \
+        -v "/data/rules/$RULES_DATE:/out" jasonish/suricata:8.0 \
         suricata-update --no-test -o /out
 fi
 ln -sfn "$RULES_DIR" "$RULES_REGISTRY/latest"
@@ -293,7 +303,7 @@ systemctl enable --now ndr-firewall.service
 systemctl enable ndr-capture.service
 systemctl restart ndr-capture.service
 for instance in victim service windows client-210 client-211 client-212; do
-    systemctl enable "ndr-benign@$instance.timer" >/dev/null
+    systemctl enable --now "ndr-benign@$instance.timer" >/dev/null
 done
 systemctl daemon-reload
 

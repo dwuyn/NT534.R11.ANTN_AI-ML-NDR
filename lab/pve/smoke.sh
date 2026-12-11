@@ -27,6 +27,7 @@ set -a
 source /etc/ndr-lab/secrets.env
 set +a
 mkdir -p "$OUT" "$ATTACKS"
+chown -R 100000:100000 "$OUT"
 
 cleanup() {
     if [ -n "${CAPTURE_PID:-}" ]; then

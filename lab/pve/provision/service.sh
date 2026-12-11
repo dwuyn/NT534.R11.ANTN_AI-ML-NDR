@@ -4,7 +4,10 @@
 set -euo pipefail
 source /tmp/ndr-common.sh
 
-apt-get install -y -qq --no-install-recommends unbound nmap
+apt-get install -y -qq --no-install-recommends unbound unbound-anchor nmap
+if [ ! -s /var/lib/unbound/root.key ]; then
+    unbound-anchor -a /var/lib/unbound/root.key || true
+fi
 
 cat > /etc/unbound/unbound.conf.d/ndr-lab.conf <<'EOF'
 server:
