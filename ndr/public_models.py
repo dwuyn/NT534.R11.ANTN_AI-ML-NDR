@@ -395,6 +395,12 @@ def _train_one(
             f"({exc.name}: need >= {exc.need} benign windows, got {exc.got}); "
             "size the config for the floor instead of skipping the detector"
         ) from exc
+    reported = metadata.training.get("min_events")
+    if reported is not None and int(reported) != config.min_events:
+        raise ValueError(
+            f"{config.path}: config min_events {config.min_events} but "
+            f"{metadata.model_name} trained with min_events {reported}"
+        )
     metadata.training["calibration_source"] = "public"
     metadata.training["fp_budget_per_day"] = config.fp_budget_per_day
     metadata.training["config_sha256"] = config.sha256

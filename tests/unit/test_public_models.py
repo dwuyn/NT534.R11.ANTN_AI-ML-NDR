@@ -373,6 +373,34 @@ def test_train_public_models_fails_loudly_on_calibration_floor(
     assert "got 5" in message
 
 
+def test_train_public_models_rejects_a_min_events_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, configs, audits = _tiny_tree(tmp_path)
+    _write_config(configs, "D7", min_events=4)
+    _write_audit(audits, "D7")
+    entry = PUBLIC_TRAINERS[("D7", "heuristic")]
+    base = _fake_trainer("dns_tunnel_heuristic", "heuristic", {})
+
+    def wrong_min_events(split, out_dir: Path, **kwargs: object) -> ModelMetadata:
+        metadata = base(split, out_dir, **kwargs)
+        metadata.training["min_events"] = 99
+        (out_dir / "metadata.json").write_text(
+            metadata.model_dump_json(), encoding="utf-8"
+        )
+        return metadata
+
+    monkeypatch.setitem(
+        PUBLIC_TRAINERS,
+        ("D7", "heuristic"),
+        replace(entry, train=wrong_min_events),
+    )
+    with pytest.raises(ValueError, match="min_events 4.*min_events 99"):
+        train_public_models(
+            runs, configs, audits, tmp_path / "models", detectors={"D7"}
+        )
+
+
 def test_train_public_models_rejects_preexisting_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
