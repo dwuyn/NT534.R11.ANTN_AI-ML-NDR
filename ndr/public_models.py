@@ -674,7 +674,7 @@ def _write_evaluation(
             low = payload.get("ci_low")
             high = payload.get("ci_high")
             interval = (
-                f" ({_format_ci(payload['per_day'], low, high)})"
+                f" (95% CI {low:.3f}–{high:.3f})"
                 if low is not None and high is not None
                 else ""
             )
