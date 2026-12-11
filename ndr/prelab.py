@@ -48,8 +48,8 @@ TARGET_FP_PER_DAY = 10.0
 D1_FP_PER_DAY = 5.0
 
 # The synthetic demo corpora are short: D2's calibration quarter spans 1.5 h
-# (753 windows), so the window floor 2/alpha = 2*W_day/F admits F >= 32.
-# F = 40 keeps the demo benign FP/day at 6 under the <= 10 prelab gate.
+# (753 windows), so the window floor 2/alpha = 2*W_day/F admits F >= 32; the
+# shared F = 50 leaves the demo benign FP/day at 0 (prelab gate <= 10).
 # D3 needs 18 benign runs to put >= 200 auth windows in its calibration
 # quarter (the http-only benign scenario has no auth events); D4 needs 20
 # benign runs, D6 needs 140 (each run yields ~6 lateral windows), and D7
@@ -59,7 +59,6 @@ D1_FP_PER_DAY = 5.0
 # benign FP/day under the 10/day prelab gate; production training keeps the
 # per-detector budget on corpora spanning >= 2 days.
 SYNTH_FP_BUDGET_PER_DAY = 50.0
-SCAN_FP_BUDGET_PER_DAY = 40.0
 DNS_SYNTH_FP_BUDGET_PER_DAY = 8.0
 SCAN_BENIGN_RUNS = 8
 BRUTE_BENIGN_RUNS = 18
@@ -140,7 +139,7 @@ def run_prelab(
     train_scan(
         ordered_split(d2_synth),
         d2_model,
-        fp_budget_per_day=SCAN_FP_BUDGET_PER_DAY,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
     )
     d2_events = score_scan(input_dir=d2_synth, model_dir=d2_model, out_path=d2_det)
     d2_report = build_report(

@@ -54,6 +54,30 @@ def is_failed_conn(record: ConnRecord) -> bool:
     )
 
 
+#: A SYN that never got a SYN-ACK.  ``SH`` ends with the originator's FIN and
+#: ``RSTOS0`` is reset before the responder's SYN-ACK, so both are TRW
+#: failures ("no response"), even though the Zeek scan-policy failure ratio
+#: keeps its narrower definition.
+TRW_NO_RESPONSE_STATES = frozenset({"SH", "RSTOS0"})
+#: Mid-stream captures (no SYN at all) carry no first-contact evidence.
+TRW_UNKNOWN_STATES = frozenset({"OTH"})
+
+
+def scan_first_contact_outcome(record: ConnRecord) -> bool | None:
+    """TRW evidence for one first contact: success, failure, or unknown.
+
+    ``None`` means the connection state cannot tell whether the scanner got a
+    response (mid-stream ``OTH``); the walk skips it rather than counting a
+    spurious success.
+    """
+
+    if record.conn_state in TRW_UNKNOWN_STATES:
+        return None
+    if record.conn_state in TRW_NO_RESPONSE_STATES:
+        return False
+    return not is_failed_conn(record)
+
+
 def port_entropy(ports: Sequence[int | str]) -> float:
     total = len(ports)
     if total == 0:

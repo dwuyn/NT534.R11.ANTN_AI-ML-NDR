@@ -31,14 +31,19 @@ from ndr.features.baseline import (
     FIRST_CONTACT_HORIZON_SECONDS,
     BaselineProfile,
 )
-from ndr.features.conn import interval_cv, is_failed_conn, port_entropy
+from ndr.features.conn import (
+    interval_cv,
+    is_failed_conn,
+    port_entropy,
+    scan_first_contact_outcome,
+)
 from ndr.features.windows import group_windows, select_window_pairs, window_type
 from ndr.zeek import ConnRecord
 
 SCAN_WINDOW_SECONDS = 300
 SCAN_WINDOW_HOP_SECONDS = 60
 SCAN_MIN_EVENTS = 10
-SCAN_FEATURE_SET_VERSION = "v0.6.0"
+SCAN_FEATURE_SET_VERSION = "v0.6.1"
 
 #: TRW steps: a failure multiplies the likelihood ratio by
 #: (1-theta1)/(1-theta0), a success by theta1/theta0.  The alert bound is the
@@ -111,10 +116,15 @@ class ScanTracker:
             if previous is None or record.ts - previous > self.horizon_seconds:
                 self.first_seen.setdefault(destination, record.ts)
                 if destination not in self.seeded:
-                    if is_failed_conn(record):
-                        self.llr += fail_step
-                    else:
-                        self.llr += success_step
+                    outcome = scan_first_contact_outcome(record)
+                    if outcome is not None:
+                        step = fail_step if outcome is False else success_step
+                        # Continuous-monitoring TRW (Jung et al. §III-B):
+                        # a run of benign successes must not drive the walk
+                        # so far below the neutral prior that a later scan
+                        # cannot reach the alert bound.  Clamp at zero
+                        # evidence instead of accumulating arbitrary credit.
+                        self.llr = max(0.0, self.llr + step)
             last_seen[destination] = record.ts
         self.frontier = end_ts
 
@@ -180,11 +190,13 @@ def compute_scan_features(
     host_norm = _normalized_entropy(len(records), host_bits)
     ports_per_host = len(ports) / max(1, len(hosts))
     hosts_per_port = len(hosts) / max(1, len(ports))
-    fanout_shape = (
-        port_norm
-        + host_norm
-        + math.log1p(max(ports_per_host, hosts_per_port))
-    )
+    # Entropy shape is scale-free and symmetric.  The raw fan-out ratio is
+    # only evidence of scanning when contacts fail: a client that reaches
+    # many hosts on one or two common ports (CDN, update, backup) has a
+    # large hosts/port ratio and no failures, and must not be rewarded for
+    # it.  A real scan opens many ports/hosts *and* leaves failed contacts.
+    fanout_ratio = math.log1p(max(ports_per_host, hosts_per_port))
+    fanout_shape = port_norm + host_norm + fanout_ratio * (failed / count)
     alert = min(1.0, max(0.0, float(trw_llr)) / TRW_ALERT_LLR)
 
     return {
