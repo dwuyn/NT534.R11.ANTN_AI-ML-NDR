@@ -20,7 +20,8 @@ LABELS="$OUT/labels.json"
 ALL_LABELS="$OUT/all-labels.json"
 
 [ "$(id -u)" -eq 0 ] || { echo "smoke must run as root on the PVE host" >&2; exit 1; }
-[ -x /usr/local/bin/uv ] || { echo "uv is not installed; run bootstrap.sh first" >&2; exit 1; }
+UV=/usr/local/bin/uv
+[ -x "$UV" ] || { echo "uv is not installed; run bootstrap.sh first" >&2; exit 1; }
 [ -s /etc/ndr-lab/secrets.env ] || { echo "missing /etc/ndr-lab/secrets.env" >&2; exit 1; }
 set -a
 # shellcheck disable=SC1091
@@ -47,7 +48,7 @@ sleep 2
 pct exec 210 -- curl -fsS --max-time 60 -o /dev/null https://www.wikipedia.org/ || true
 
 echo "==> running one plain variant per family (${SECONDS_PER_RUN}s each)"
-NDR_LAB_ATTACK_OUT="$ATTACKS" uv run --project "$REPO" python - \
+NDR_LAB_ATTACK_OUT="$ATTACKS" "$UV" run --project "$REPO" python - \
     "$SECONDS_PER_RUN" "$ALL_LABELS" "$LABELS" "$OUT" <<'PY'
 import json
 import sys
