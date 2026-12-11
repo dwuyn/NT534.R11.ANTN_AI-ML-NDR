@@ -318,6 +318,11 @@ if ! qm status 400 >/dev/null 2>&1; then
         echo "Windows ISO looks truncated ($win_size bytes): $WIN_ISO" >&2
         exit 1
     fi
+    virtio_size=$(stat -c %s "$VIRTIO_ISO")
+    if [ "$virtio_size" -lt 600000000 ]; then
+        echo "virtio-win ISO looks truncated ($virtio_size bytes): $VIRTIO_ISO" >&2
+        exit 1
+    fi
 
     log "building unattended Windows answer ISO"
     bash "$SELF_DIR/windows/build-answer-iso.sh" \
