@@ -346,6 +346,28 @@ def test_train_public_models_wires_budget_min_events_and_artifacts(
     assert not any("SHA256SUMS" in line for line in sums)
 
 
+def test_select_configs_returns_only_requested_detectors() -> None:
+    configs = {
+        detector: public_models.PublicConfig(
+            detector=detector,
+            scorer="heuristic",
+            fp_budget_per_day=1.0,
+            min_events=1,
+            train=("a",),
+            calibration=("b",),
+            report=("c",),
+            notes="",
+            path=Path(f"{detector}.json"),
+            sha256="0",
+        )
+        for detector in public_models.DETECTOR_KEYS
+    }
+
+    selected = public_models._select_configs(configs, {"D2", "D7"})
+
+    assert [config.detector for config in selected] == ["D2", "D7"]
+
+
 def test_train_public_models_requires_all_detectors_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

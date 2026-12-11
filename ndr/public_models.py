@@ -401,7 +401,7 @@ def _select_configs(
     missing = [detector for detector in requested if detector not in configs]
     if missing:
         raise ValueError(f"no config for {', '.join(missing)}")
-    return [configs[detector] for detector in DETECTOR_KEYS if detector in configs]
+    return [configs[detector] for detector in DETECTOR_KEYS if detector in requested]
 
 
 def _trainer_kwargs(
