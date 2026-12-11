@@ -171,19 +171,41 @@ def test_prepare_lab_v3_requires_conn_events(tmp_path: Path) -> None:
         prepare_lab_v3([raw], labels, tmp_path / "lab-v3")
 
 
-def test_replay_capture_runs_pinned_zeek_then_suricata(tmp_path: Path) -> None:
-    pcap = tmp_path / "lab.pcap"
-    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+SURICATA_YAML = (
+    "default-rule-path: /var/lib/suricata/rules\n"
+    "rule-files:\n"
+    "  - suricata.rules\n"
+)
+SURICATA_RULE = 'alert ip any any -> any any (msg:"lab"; sid:1;)\n'
+
+
+def _site(tmp_path: Path) -> Path:
     site = tmp_path / "site"
     site.mkdir()
     (site / "local.zeek").write_text("# lab site policy\n", encoding="utf-8")
-    (site / "suricata.yaml").write_text(
-        "default-log-dir: /out\n", encoding="utf-8"
-    )
+    (site / "suricata.yaml").write_text(SURICATA_YAML, encoding="utf-8")
+    return site
+
+
+def _rules(tmp_path: Path, content: str | None = SURICATA_RULE) -> Path:
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    if content is not None:
+        (rules / "suricata.rules").write_text(content, encoding="utf-8")
+    return rules
+
+
+def test_replay_capture_runs_pinned_zeek_then_suricata(tmp_path: Path) -> None:
+    pcap = tmp_path / "lab.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+    site = _site(tmp_path)
+    rules = _rules(tmp_path)
     raw = tmp_path / "raw"
     runner = _Runner()
 
-    result = replay_capture(pcap, raw, site_dir=site, runner=runner)
+    result = replay_capture(
+        pcap, raw, site_dir=site, rules_dir=rules, runner=runner
+    )
 
     assert result == raw
     assert raw.is_dir()
@@ -193,6 +215,8 @@ def test_replay_capture_runs_pinned_zeek_then_suricata(tmp_path: Path) -> None:
     assert f"{pcap.parent.resolve()}:/in:ro" in zeek_cmd
     assert f"{site.resolve()}:/usr/local/zeek/share/zeek/site:ro" in zeek_cmd
     assert f"{raw.resolve()}:/out" in zeek_cmd
+    # Offloaded capture checksums must not suppress Zeek's protocol logs.
+    assert "-C" in zeek_cmd
     assert zeek_cmd[zeek_cmd.index("-r") + 1] == "/in/lab.pcap"
     assert "LogAscii::use_json=T" in zeek_cmd
     # Standalone Zeek does not auto-load local.zeek, so replay passes it.
@@ -201,6 +225,7 @@ def test_replay_capture_runs_pinned_zeek_then_suricata(tmp_path: Path) -> None:
     assert SURICATA_IMAGE in suricata_cmd
     assert f"{pcap.parent.resolve()}:/in:ro" in suricata_cmd
     assert f"{site.resolve()}:/site:ro" in suricata_cmd
+    assert f"{rules.resolve()}:/var/lib/suricata/rules:ro" in suricata_cmd
     assert f"{raw.resolve()}:/out" in suricata_cmd
     log_dir = suricata_cmd.index("-l")
     assert suricata_cmd[log_dir + 1] == "/out"
@@ -212,16 +237,68 @@ def test_replay_capture_runs_pinned_zeek_then_suricata(tmp_path: Path) -> None:
         assert cmd[network + 1] == "none"
 
 
-def test_replay_capture_reports_docker_failure(tmp_path: Path) -> None:
+def test_replay_capture_requires_suricata_config(tmp_path: Path) -> None:
     pcap = tmp_path / "lab.pcap"
     pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
     site = tmp_path / "site"
     site.mkdir()
-    (site / "local.zeek").write_text("", encoding="utf-8")
+    (site / "local.zeek").write_text("# lab site policy\n", encoding="utf-8")
+    rules = _rules(tmp_path)
+    runner = _Runner()
+
+    with pytest.raises(ValueError, match="suricata.yaml"):
+        replay_capture(
+            pcap, tmp_path / "raw", site_dir=site, rules_dir=rules, runner=runner
+        )
+    assert runner.cmds == []
+    assert not (tmp_path / "raw").exists()
+
+
+@pytest.mark.parametrize(
+    "rules_content", [None, ""], ids=["missing", "empty"]
+)
+def test_replay_capture_requires_suricata_rules(
+    tmp_path: Path, rules_content: str | None
+) -> None:
+    pcap = tmp_path / "lab.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+    site = _site(tmp_path)
+    rules = _rules(tmp_path, rules_content)
+    runner = _Runner()
+
+    with pytest.raises(ValueError, match="suricata.rules"):
+        replay_capture(
+            pcap, tmp_path / "raw", site_dir=site, rules_dir=rules, runner=runner
+        )
+    assert runner.cmds == []
+
+
+def test_replay_capture_rejects_config_without_rules_path(tmp_path: Path) -> None:
+    pcap = tmp_path / "lab.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+    site = _site(tmp_path)
+    (site / "suricata.yaml").write_text("outputs: []\n", encoding="utf-8")
+    rules = _rules(tmp_path)
+    runner = _Runner()
+
+    with pytest.raises(ValueError, match="/var/lib/suricata/rules/suricata.rules"):
+        replay_capture(
+            pcap, tmp_path / "raw", site_dir=site, rules_dir=rules, runner=runner
+        )
+    assert runner.cmds == []
+
+
+def test_replay_capture_reports_docker_failure(tmp_path: Path) -> None:
+    pcap = tmp_path / "lab.pcap"
+    pcap.write_bytes(b"\xd4\xc3\xb2\xa1")
+    site = _site(tmp_path)
+    rules = _rules(tmp_path)
     runner = _Runner(returncode=2)
 
     with pytest.raises(RuntimeError, match="zeek"):
-        replay_capture(pcap, tmp_path / "raw", site_dir=site, runner=runner)
+        replay_capture(
+            pcap, tmp_path / "raw", site_dir=site, rules_dir=rules, runner=runner
+        )
 
 
 def test_write_replay_manifest_records_pinned_inputs(tmp_path: Path) -> None:
@@ -231,16 +308,19 @@ def test_write_replay_manifest_records_pinned_inputs(tmp_path: Path) -> None:
     path = write_replay_manifest(
         raw,
         zeek_version="9.0.1",
+        zeek_image="zeek/zeek@sha256:cafe",
         site_commit="abc1234",
         suricata_image="jasonish/suricata@sha256:deadbeef",
+        rules_sha256="0" * 64,
     )
 
     assert path == raw / "replay.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["zeek_version"] == "9.0.1"
-    assert data["zeek_image"] == "zeek/zeek:9.0.1"
+    assert data["zeek_image"] == "zeek/zeek@sha256:cafe"
     assert data["site_commit"] == "abc1234"
     assert data["suricata_image"] == "jasonish/suricata@sha256:deadbeef"
+    assert data["rules_sha256"] == "0" * 64
     assert data["created_at"]
 
 

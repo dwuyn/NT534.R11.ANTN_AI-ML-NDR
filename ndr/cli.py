@@ -31,10 +31,12 @@ from ndr.lab import (
 )
 from ndr.labgen.replay import (
     SURICATA_IMAGE,
+    ZEEK_IMAGE,
     ZEEK_VERSION,
     prepare_lab_v3,
     replay_capture,
     resolve_image_digest,
+    sha256_file,
     write_replay_manifest,
 )
 from ndr.llm.eval import build_eval_alerts, evaluate_triage
@@ -528,17 +530,22 @@ def _site_commit(site_dir: Path) -> str:
 def _cmd_labgen_replay(args: argparse.Namespace) -> int:
     out = Path(args.out)
     raw_out = out / "raw"
+    site = Path(args.site)
+    rules = Path(args.rules)
     replay_capture(
         Path(args.pcap),
         raw_out,
-        site_dir=Path(args.site),
+        site_dir=site,
+        rules_dir=rules,
         docker=args.docker,
     )
     write_replay_manifest(
         raw_out,
         zeek_version=ZEEK_VERSION,
-        site_commit=_site_commit(Path(args.site)),
+        zeek_image=resolve_image_digest(ZEEK_IMAGE, docker=args.docker),
+        site_commit=_site_commit(site),
         suricata_image=resolve_image_digest(SURICATA_IMAGE, docker=args.docker),
+        rules_sha256=sha256_file(rules / "suricata.rules"),
     )
 
     # prepare_lab_runs needs an empty output root, but raw logs stay under
@@ -1293,6 +1300,7 @@ def _build_parser() -> argparse.ArgumentParser:
     labgen_replay.add_argument("--labels", required=True)
     labgen_replay.add_argument("--out", required=True)
     labgen_replay.add_argument("--site", required=True)
+    labgen_replay.add_argument("--rules", required=True)
     labgen_replay.add_argument("--docker", default="docker")
     labgen_replay.set_defaults(func=_cmd_labgen_replay)
 
