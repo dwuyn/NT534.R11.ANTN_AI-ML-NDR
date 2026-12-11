@@ -9,6 +9,8 @@ without a running lab.
 
 from __future__ import annotations
 
+import json
+import math
 import random
 import shlex
 import subprocess
@@ -17,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 DAY_SECONDS = 86_400.0
+QM_TIMEOUT_GRACE = 5.0
 NIGHT = (0.0, 5 * 3600.0)
 BUSINESS = (8 * 3600.0, 19 * 3600.0)
 DAYLIGHT = (7 * 3600.0, 22 * 3600.0)
@@ -89,13 +92,15 @@ GUEST_BY_VMID: dict[int, LabGuest] = {
 LAB_GATEWAY = "10.77.0.1"
 CLIENT_NAMES = ("client1", "client2", "client3")
 
-MONITOR_URLS = (
-    f"http://{LAB_GUESTS['victim'].address}:9100/metrics",
-    f"http://{LAB_GUESTS['client1'].address}:9100/metrics",
-    f"http://{LAB_GUESTS['client2'].address}:9100/metrics",
-    f"http://{LAB_GUESTS['client3'].address}:9100/metrics",
-    f"http://{LAB_GUESTS['windows'].address}:9182/metrics",
-)
+MONITOR_TARGETS: dict[int, tuple[str, ...]] = {
+    15: (f"http://{LAB_GUESTS['victim'].address}:9100/metrics",),
+    30: (
+        f"http://{LAB_GUESTS['client1'].address}:9100/metrics",
+        f"http://{LAB_GUESTS['client2'].address}:9100/metrics",
+        f"http://{LAB_GUESTS['client3'].address}:9100/metrics",
+    ),
+    60: (f"http://{LAB_GUESTS['windows'].address}:9182/metrics",),
+}
 INVENTORY_TARGETS = tuple(
     LAB_GUESTS[name].address
     for name in ("victim", "client1", "client2", "client3", "windows")
@@ -105,7 +110,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
     "client": ("web", "apt", "ntp", "ssh_admin", "dns_long", "smb", "ftp", "backup"),
     "victim": ("web", "apt", "ntp", "backup"),
     "service": ("monitor", "inventory"),
-    "windows": ("windows_update", "smb", "web", "dns", "ntp"),
+    "windows": ("windows_update", "web", "dns", "ntp"),
 }
 
 
@@ -330,10 +335,10 @@ def _service_actions(rng: random.Random, day_start: float) -> list[BenignAction]
             params={
                 "guest": service.vmid,
                 "interval": interval,
-                "targets": MONITOR_URLS,
+                "targets": targets,
             },
         )
-        for interval in (15, 30, 60)
+        for interval, targets in MONITOR_TARGETS.items()
     ]
     actions.append(
         _make(
@@ -350,27 +355,12 @@ def _service_actions(rng: random.Random, day_start: float) -> list[BenignAction]
 
 def _windows_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
     windows = LAB_GUESTS["windows"]
-    victim = LAB_GUESTS["victim"]
     service = LAB_GUESTS["service"]
     actions: list[BenignAction] = []
 
     for _ in range(rng.randint(3, 5)):
         actions.append(
             _make(rng, "windows_update", windows, BUSINESS, (60.0, 300.0))
-        )
-
-    for _ in range(rng.randint(4, 7)):
-        actions.append(
-            _make(
-                rng,
-                "smb",
-                windows,
-                BUSINESS,
-                (30.0, 180.0),
-                target=victim.address,
-                share=WINDOWS_SHARE,
-                upload=_upload_name(rng),
-            )
         )
 
     web_pool = WEB_URLS + INTERNAL_WEB_URLS
@@ -444,13 +434,36 @@ def _action_guest(action: BenignAction) -> LabGuest:
     return GUEST_BY_VMID[vmid]
 
 
-def action_argv(action: BenignAction) -> list[str]:
-    """Build the full host argv, prefixing the guest executor."""
+def action_argv(action: BenignAction, *, timeout: float = 600.0) -> list[str]:
+    """Build the full host argv, prefixing the guest executor.
+
+    ``timeout`` bounds the guest-side command. ``qm guest exec`` gets an
+    explicit ``--timeout`` because its 30 s default would cut Windows actions
+    short, and ``pct exec`` gets ``--keep-env 1`` so the password environment
+    variables reach the guest.
+    """
 
     guest = _action_guest(action)
     if guest.executor == "qm":
-        return ["qm", "guest", "exec", str(guest.vmid), "--", *_windows_command(action)]
-    return ["pct", "exec", str(guest.vmid), "--", *_linux_command(action)]
+        return [
+            "qm",
+            "guest",
+            "exec",
+            str(guest.vmid),
+            "--timeout",
+            str(_qm_timeout(timeout)),
+            "--",
+            *_windows_command(action),
+        ]
+    return [
+        "pct",
+        "exec",
+        str(guest.vmid),
+        "--keep-env",
+        "1",
+        "--",
+        *_linux_command(action),
+    ]
 
 
 def _linux_command(action: BenignAction) -> list[str]:
@@ -497,16 +510,6 @@ def _windows_command(action: BenignAction) -> list[str]:
                 "-Command",
                 "(New-Object -ComObject Microsoft.Update.AutoUpdate).DetectNow()",
             ]
-        case "smb":
-            target = str(action.params["target"])
-            share = str(action.params["share"])
-            upload = str(action.params["upload"])
-            script = (
-                f"dir \\\\{target}\\{share} && "
-                f"echo lab-{upload} > \\\\{target}\\{share}\\{upload} && "
-                f"type \\\\{target}\\{share}\\{upload}"
-            )
-            return ["cmd.exe", "/c", script]
         case "web":
             url = str(action.params["url"])
             return [
@@ -531,15 +534,20 @@ def _windows_command(action: BenignAction) -> list[str]:
             raise ValueError(f"unsupported Windows action kind: {action.kind!r}")
 
 
+def _require_env(name: str) -> str:
+    return f': "${{{name}:?}}"'
+
+
 def _ssh_admin_command(action: BenignAction) -> list[str]:
     target = str(action.params["target"])
     user = str(action.params["user"])
     attempts = int(action.params["wrong_password"])
-    lines = [
+    lines = [_require_env(SSH_PASSWORD_ENV)]
+    lines.extend(
         f"sshpass -p {shlex.quote(SSH_WRONG_PASSWORD)} ssh {SSH_OPTIONS} "
         f"{user}@{target} true || true"
         for _ in range(attempts)
-    ]
+    )
     lines.append(
         f'sshpass -p "${SSH_PASSWORD_ENV}" ssh {SSH_OPTIONS} {user}@{target} true'
     )
@@ -564,6 +572,7 @@ def _smb_command(action: BenignAction) -> list[str]:
     upload = str(action.params["upload"])
     account = f'"LAB\\\\{SMB_USER}%${SMB_PASSWORD_ENV}"'
     script = (
+        f"{_require_env(SMB_PASSWORD_ENV)}\n"
         f'smbclient //{server}/{share} -U {account} '
         f'-c "ls; put /etc/hostname {upload}; get {upload} /tmp/{upload}"'
     )
@@ -586,7 +595,9 @@ def _backup_command(action: BenignAction) -> list[str]:
     source = shlex.quote(str(action.params["source"]))
     path = shlex.quote(str(action.params["path"]))
     script = (
+        f"{_require_env(SSH_PASSWORD_ENV)}\n"
         f'sshpass -p "${SSH_PASSWORD_ENV}" rsync -a --timeout=120 '
+        f'-e "ssh {SSH_OPTIONS}" '
         f"{source} {SSH_USER}@{destination}:{path}"
     )
     return ["sh", "-c", script]
@@ -597,14 +608,15 @@ def _monitor_command(action: BenignAction) -> list[str]:
     targets = " ".join(
         shlex.quote(str(target)) for target in action.params["targets"]
     )
-    iterations = max(1, int(action.duration // interval))
-    script = (
-        f"i=0\nwhile [ $i -lt {iterations} ]; do\n"
-        f'  for url in {targets}; do '
-        f'curl -fsS --max-time 5 -o /dev/null "$url" || true; done\n'
-        f"  sleep {interval}\n  i=$((i+1))\ndone"
+    duration = max(1, math.ceil(action.duration))
+    inner = (
+        f"while :; do for url in {targets}; do "
+        f'curl -fsS --max-time 5 -o /dev/null "$url" || true; done; '
+        f"sleep {interval}; done"
     )
-    return ["sh", "-c", script]
+    # The wrapper kills the loop exactly at the planned duration, so this
+    # monitor never overlaps the next day's monitor on the same pair.
+    return ["sh", "-c", f"timeout {duration}s sh -c {shlex.quote(inner)} || true"]
 
 
 def _inventory_command(action: BenignAction) -> list[str]:
@@ -621,14 +633,54 @@ def _inventory_command(action: BenignAction) -> list[str]:
     ]
 
 
+def _qm_timeout(timeout: float) -> int:
+    return max(1, math.ceil(timeout))
+
+
+def _qm_exit_code(stdout: str) -> int:
+    """Return the guest command exit code from ``qm guest exec`` JSON stdout."""
+
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError:
+        return 1
+    if not isinstance(payload, dict):
+        return 1
+    if not payload.get("exited"):
+        return 124
+    try:
+        return int(payload.get("exitcode", 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def run_action(action: BenignAction, *, timeout: float = 600.0) -> int:
     """Run one action on the host and return its exit code.
 
     Non-zero guest command exits are returned, not raised. A command that
-    exceeds ``timeout`` returns 124 (the usual timeout exit code).
+    exceeds ``timeout`` returns 124 (the usual timeout exit code). For the
+    Windows VM, ``qm guest exec`` always exits 0 and reports the guest status
+    as JSON on stdout, so the JSON ``exitcode`` is returned instead (124 when
+    the guest command had not exited).
     """
 
-    argv = action_argv(action)
+    argv = action_argv(action, timeout=timeout)
+    guest = _action_guest(action)
+    if guest.executor == "qm":
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=_qm_timeout(timeout) + QM_TIMEOUT_GRACE,
+            )
+        except subprocess.TimeoutExpired:
+            return 124
+        if completed.returncode != 0:
+            return int(completed.returncode)
+        return _qm_exit_code(completed.stdout or "")
     try:
         completed = subprocess.run(argv, check=False, timeout=timeout)
     except subprocess.TimeoutExpired:

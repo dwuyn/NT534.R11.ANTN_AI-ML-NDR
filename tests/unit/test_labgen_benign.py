@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from urllib.parse import urlparse
 
 import pytest
 
@@ -90,11 +91,26 @@ def test_plan_rejects_unknown_profile():
 def test_action_argv_prefixes_guest_executor():
     client = next(a for a in plan_day("client", day_start=0.0, seed=7) if a.kind == "web")
     client_argv = action_argv(client)
-    assert client_argv[:4] == ["pct", "exec", str(client.params["guest"]), "--"]
+    assert client_argv[:6] == [
+        "pct",
+        "exec",
+        str(client.params["guest"]),
+        "--keep-env",
+        "1",
+        "--",
+    ]
 
     windows = next(a for a in plan_day("windows", day_start=0.0, seed=7) if a.kind == "web")
     windows_argv = action_argv(windows)
-    assert windows_argv[:5] == ["qm", "guest", "exec", "400", "--"]
+    assert windows_argv[:7] == [
+        "qm",
+        "guest",
+        "exec",
+        "400",
+        "--timeout",
+        "600",
+        "--",
+    ]
 
 
 def test_ssh_admin_tries_wrong_passwords_before_env_password():
@@ -102,6 +118,7 @@ def test_ssh_admin_tries_wrong_passwords_before_env_password():
         a for a in plan_day("client", day_start=0.0, seed=7) if a.kind == "ssh_admin"
     )
     script = action_argv(action)[-1]
+    assert script.splitlines()[0] == ': "${NDR_LAB_SSH_PASSWORD:?}"'
     assert script.count("sshpass") == action.params["wrong_password"] + 1
     assert "$NDR_LAB_SSH_PASSWORD" in script
     assert script.index("lab-wrong-password") < script.index("$NDR_LAB_SSH_PASSWORD")
@@ -124,6 +141,7 @@ def test_dns_long_queries_legitimate_names_via_lab_resolver():
 def test_smb_client_reads_and_writes_windows_share():
     action = next(a for a in plan_day("client", day_start=0.0, seed=7) if a.kind == "smb")
     script = action_argv(action)[-1]
+    assert script.splitlines()[0] == ': "${NDR_LAB_SMB_PASSWORD:?}"'
     assert "smbclient //10.77.0.40/share" in script
     assert "put /etc/hostname" in script
     assert "get " in script
@@ -132,9 +150,9 @@ def test_smb_client_reads_and_writes_windows_share():
 def test_windows_profile_uses_windows_commands():
     actions = plan_day("windows", day_start=0.0, seed=7)
     update = next(a for a in actions if a.kind == "windows_update")
-    assert action_argv(update)[5:7] == ["powershell", "-NoProfile"]
+    assert action_argv(update)[7:9] == ["powershell", "-NoProfile"]
     ntp = next(a for a in actions if a.kind == "ntp")
-    assert action_argv(ntp)[5] == "w32tm"
+    assert action_argv(ntp)[7] == "w32tm"
 
 
 def test_run_action_returns_child_exit_code(monkeypatch):
@@ -165,3 +183,85 @@ def test_action_argv_rejects_unknown_guest_and_kind():
         action_argv(BenignAction("web", 0.0, 1.0, {"guest": 999, "url": "http://x/"}))
     with pytest.raises(ValueError):
         action_argv(BenignAction("mystery", 0.0, 1.0, {"guest": 210}))
+
+
+def test_backup_accepts_unknown_host_keys():
+    backup = next(
+        a for a in plan_day("client", day_start=0.0, seed=7) if a.kind == "backup"
+    )
+    script = action_argv(backup)[-1]
+    assert script.splitlines()[0] == ': "${NDR_LAB_SSH_PASSWORD:?}"'
+    assert '-e "ssh ' in script
+    assert "StrictHostKeyChecking=no" in script
+
+
+def test_monitor_targets_are_disjoint_between_intervals():
+    scrape = [a for a in plan_day("service", day_start=0.0, seed=7) if a.kind == "monitor"]
+    interval_by_target: dict[str, int] = {}
+    for action in scrape:
+        for url in action.params["targets"]:
+            target = urlparse(url).netloc
+            previous = interval_by_target.setdefault(target, action.params["interval"])
+            assert previous == action.params["interval"]
+    assert set(interval_by_target.values()) == {15, 30, 60}
+
+
+def test_monitor_loop_is_bounded_by_planned_duration():
+    monitor = next(
+        a for a in plan_day("service", day_start=0.0, seed=7) if a.kind == "monitor"
+    )
+    script = action_argv(monitor)[-1]
+    assert script.startswith(f"timeout {int(monitor.duration)}s sh -c ")
+    assert script.endswith("|| true")
+
+
+def test_smb_hard_negative_is_client_to_windows_only():
+    assert "smb" not in PROFILES["windows"]
+    smb = [
+        action
+        for profile in ("client", "windows")
+        for action in plan_day(profile, day_start=0.0, seed=7)
+        if action.kind == "smb"
+    ]
+    assert smb
+    assert all(action.params["guest"] in {210, 211, 212} for action in smb)
+    assert all(action.params["server"] == "10.77.0.40" for action in smb)
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        '{\n   "exitcode" : 3,\n   "exited" : 1\n}\n',
+        '{"exited": true, "exitcode": 3}',
+    ],
+)
+def test_run_action_parses_qm_guest_json_exit_code(monkeypatch, stdout):
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append((list(argv), dict(kwargs)))
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(benign.subprocess, "run", fake_run)
+    action = next(
+        a for a in plan_day("windows", day_start=0.0, seed=7) if a.kind == "web"
+    )
+    assert run_action(action, timeout=45.0) == 3
+    assert calls[0][0][4:6] == ["--timeout", "45"]
+    assert calls[0][1]["timeout"] == 50.0
+    assert calls[0][1]["capture_output"] is True
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    ['{"exitcode": 0, "exited": 0}', '{"exitcode": 0, "exited": false}'],
+)
+def test_run_action_returns_124_when_qm_guest_has_not_exited(monkeypatch, stdout):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(benign.subprocess, "run", fake_run)
+    action = next(
+        a for a in plan_day("windows", day_start=0.0, seed=7) if a.kind == "web"
+    )
+    assert run_action(action, timeout=5.0) == 124
