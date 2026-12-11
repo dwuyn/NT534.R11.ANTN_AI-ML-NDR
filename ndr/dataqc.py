@@ -345,6 +345,7 @@ def qc_run(
         hop_seconds,
     )
     flags = _flags(logs, dns, coverage, limits)
+    warnings: list[str] = []
     start_ts = run.start_ts.timestamp()
     end_ts = run.end_ts.timestamp()
     for name, stats in sorted(logs.items()):
@@ -354,7 +355,7 @@ def qc_run(
             stats["first_ts"] - start_ts > limits["max_gap_seconds"]
             or end_ts - stats["last_ts"] > limits["max_gap_seconds"]
         ):
-            flags.append(f"log_coverage:{name}")
+            warnings.append(f"log_coverage:{name}")
     if (
         run.kind == "benign"
         and coverage["max_gap_seconds"] > limits["max_gap_seconds"]
@@ -376,6 +377,7 @@ def qc_run(
         "peers": sorted(peers),
         "content_digest": digest.hexdigest(),
         "flags": flags,
+        "warnings": warnings,
     }
 
 
@@ -466,6 +468,7 @@ def _source_report(
             1 for run in runs if "duplicate_capture" in run["flags"]
         ),
         "flags": flags,
+        "warnings": sorted({w for run in runs for w in run.get("warnings", [])}),
     }
 
 

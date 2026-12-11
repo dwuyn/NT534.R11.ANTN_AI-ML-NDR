@@ -164,6 +164,21 @@ def test_recalibrate_refits_calibrator_and_scan_baseline(tmp_path: Path) -> None
     assert metadata.threshold == pytest.approx(calibrator.threshold(50.0))
 
 
+def test_recalibrate_accepts_sparse_auxiliary_logs(tmp_path: Path) -> None:
+    model = _train_scan_model(tmp_path)
+    target = _write_conn_runs(tmp_path / "target", 5)
+    for name in ("smb_files.jsonl", "dce_rpc.jsonl"):
+        (target[0] / name).write_text(
+            '{"ts": 1800000001.0, "uid": "x"}\n', encoding="utf-8"
+        )
+
+    metadata = recalibrate_model(
+        model, target, tmp_path / "out", fp_budget_per_day=50.0
+    )
+
+    assert metadata.training["calibration_source"] == "target"
+
+
 def test_recalibrate_d2_needs_two_target_benign_runs(tmp_path: Path) -> None:
     model = _train_scan_model(tmp_path)
     target = _write_conn_runs(tmp_path / "one-target", 1)

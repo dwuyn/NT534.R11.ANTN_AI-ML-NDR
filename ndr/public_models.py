@@ -35,6 +35,7 @@ from ndr.evaluation import (
     _alert_other_destination_overlaps,
     alert_matches_run,
     evaluate,
+    poisson_rate_interval,
 )
 from ndr.features.calibration import InsufficientBenignWindows
 from ndr.lateral.train import train_lateral
@@ -574,14 +575,26 @@ def _evaluate(
         }
         for source in sources:
             fp_by_source[source] = fp_by_source.get(source, 0) + 1
-    metrics["benign_fp_by_source"] = {
-        source: {
+    per_source: dict[str, dict] = {}
+    for source, runs in sorted(benign_runs.items()):
+        days = observed_days(runs)
+        count = fp_by_source.get(source, 0)
+        low, high = poisson_rate_interval(count, days) if days > 0 else (0.0, 0.0)
+        per_source[source] = {
             "alerts": count,
-            "days": observed_days(benign_runs[source]),
-            "per_day": count / observed_days(benign_runs[source]),
+            "days": days,
+            "per_day": count / days if days > 0 else 0.0,
+            "ci_low": low,
+            "ci_high": high,
         }
-        for source, count in sorted(fp_by_source.items())
-    }
+    if per_source:
+        metrics["benign_fp_by_source"] = per_source
+    if len(per_source) > 1:
+        metrics["alert_fp_per_day"]["per_source_authoritative"] = True
+        metrics["alert_fp_per_day"]["note"] = (
+            "multi-source report split; use benign_fp_by_source, the blended "
+            "rate is not for use"
+        )
     metrics.update(
         {
             "model": metadata.model_name,
@@ -717,9 +730,16 @@ def _write_card(
     by_source = metrics.get("benign_fp_by_source") or {}
     if by_source:
         for source, payload in sorted(by_source.items()):
+            low = payload.get("ci_low")
+            high = payload.get("ci_high")
+            interval = (
+                f" (95% CI {low:.3f}–{high:.3f})"
+                if low is not None and high is not None
+                else ""
+            )
             lines.append(
                 f"- Alert FP/ngày ({source}): {payload['alerts']} alert over "
-                f"{payload['days']:.4f} ngày = {payload['per_day']:.3f}"
+                f"{payload['days']:.4f} ngày = {payload['per_day']:.3f}{interval}"
             )
     else:
         lines.extend(

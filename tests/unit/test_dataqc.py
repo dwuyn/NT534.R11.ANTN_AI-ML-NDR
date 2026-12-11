@@ -124,7 +124,8 @@ def test_qc_run_flags_a_log_that_stops_before_the_run_bounds(
     )
     report = qc_run(run_dir)
 
-    assert "log_coverage:http" in report["flags"]
+    assert "log_coverage:http" in report["warnings"]
+    assert "log_coverage:http" not in report["flags"]
 
 
 def test_qc_run_flags_collapsed_timestamps(tmp_path: Path) -> None:
