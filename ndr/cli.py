@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import subprocess
 import sys
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -26,6 +28,14 @@ from ndr.lab import (
     prepare_lab_runs,
     run_lab_eval,
     train_lab_models,
+)
+from ndr.labgen.replay import (
+    SURICATA_IMAGE,
+    ZEEK_VERSION,
+    prepare_lab_v3,
+    replay_capture,
+    resolve_image_digest,
+    write_replay_manifest,
 )
 from ndr.llm.eval import build_eval_alerts, evaluate_triage
 from ndr.llm.provider import MockProvider, OpenAICompatibleProvider
@@ -500,6 +510,51 @@ def _cmd_lab_prep(args: argparse.Namespace) -> int:
         [Path(path) for path in args.raw], runs, Path(args.out)
     )
     print(f"prepared {len(paths)} lab runs in {args.out}")
+    return 0
+
+
+def _site_commit(site_dir: Path) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(site_dir), "rev-parse", "HEAD"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
+def _cmd_labgen_replay(args: argparse.Namespace) -> int:
+    out = Path(args.out)
+    raw_out = out / "raw"
+    replay_capture(
+        Path(args.pcap),
+        raw_out,
+        site_dir=Path(args.site),
+        docker=args.docker,
+    )
+    write_replay_manifest(
+        raw_out,
+        zeek_version=ZEEK_VERSION,
+        site_commit=_site_commit(Path(args.site)),
+        suricata_image=resolve_image_digest(SURICATA_IMAGE, docker=args.docker),
+    )
+
+    # prepare_lab_runs needs an empty output root, but raw logs stay under
+    # ``out/raw`` for relabelling; stage the runs and move them into place.
+    staging = out / ".runs"
+    paths: list[Path] = []
+    try:
+        paths = prepare_lab_v3([raw_out], Path(args.labels), staging)
+        collisions = [out / path.name for path in paths if (out / path.name).exists()]
+        if collisions:
+            raise ValueError(f"{collisions[0]}: run directory already exists")
+        for path in paths:
+            path.rename(out / path.name)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(f"prepared {len(paths)} lab-v3 runs in {out}")
     return 0
 
 
@@ -1226,6 +1281,20 @@ def _build_parser() -> argparse.ArgumentParser:
     lab_eval.add_argument("--workdir", default="data/lab/eval")
     lab_eval.add_argument("--enrichment", default=None)
     lab_eval.set_defaults(func=_cmd_lab_eval)
+
+    labgen = subparsers.add_parser(
+        "labgen", help="build the lab-v3 corpus from pcap captures"
+    )
+    labgen_sub = labgen.add_subparsers(dest="labgen_command", required=True)
+    labgen_replay = labgen_sub.add_parser(
+        "replay", help="replay a pcap with pinned Zeek and Suricata"
+    )
+    labgen_replay.add_argument("--pcap", required=True)
+    labgen_replay.add_argument("--labels", required=True)
+    labgen_replay.add_argument("--out", required=True)
+    labgen_replay.add_argument("--site", required=True)
+    labgen_replay.add_argument("--docker", default="docker")
+    labgen_replay.set_defaults(func=_cmd_labgen_replay)
 
     elk_export = subparsers.add_parser(
         "elk-export", help="write fused alerts to Elasticsearch"

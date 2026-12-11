@@ -50,6 +50,8 @@ LAB_LOG_TYPES = (
     "smb_mapping",
     "smb_files",
     "dce_rpc",
+    "notice",
+    "eve",
 )
 LAB_LOG_FILENAMES = {
     "conn": ("conn.log", "conn.log.gz"),
@@ -63,6 +65,8 @@ LAB_LOG_FILENAMES = {
     "smb_mapping": ("smb_mapping.log", "smb_mapping.log.gz"),
     "smb_files": ("smb_files.log", "smb_files.log.gz"),
     "dce_rpc": ("dce_rpc.log", "dce_rpc.log.gz"),
+    "notice": ("notice.log", "notice.log.gz"),
+    "eve": ("eve.json", "eve.json.gz"),
 }
 LAB_ATTACK_SCENARIOS = frozenset(
     {"port_scan", "brute_force", "c2_beaconing", "dns_tunneling"}
@@ -153,13 +157,32 @@ def _ensure_empty_directory(path: Path, label: str) -> None:
         raise ValueError(f"{path}: {label} must be empty")
 
 
-def _parse_raw_event(path: Path, lineno: int, line: str) -> dict:
+def _eve_timestamp(path: Path, lineno: int, event: dict) -> float:
+    """Suricata eve lines carry an ISO ``timestamp`` but no numeric ``ts``."""
+
+    raw = event.get("timestamp")
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"{path}:{lineno}: missing or invalid timestamp")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"{path}:{lineno}: invalid timestamp: {raw}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+def _parse_raw_event(
+    path: Path, lineno: int, line: str, log_type: str = ""
+) -> dict:
     try:
         event = json.loads(line)
     except json.JSONDecodeError as exc:
         raise ValueError(f"{path}:{lineno}: invalid JSON: {exc.msg}") from exc
     if not isinstance(event, dict):
         raise ValueError(f"{path}:{lineno}: expected a JSON object")
+    if log_type == "eve":
+        event["ts"] = _eve_timestamp(path, lineno, event)
     timestamp = event.get("ts")
     if (
         isinstance(timestamp, bool)
@@ -253,7 +276,7 @@ def prepare_lab_runs(
                         for lineno, line in enumerate(handle, start=1):
                             if not line.strip():
                                 continue
-                            event = _parse_raw_event(path, lineno, line)
+                            event = _parse_raw_event(path, lineno, line, log_type)
                             timestamp = float(event["ts"])
                             serialized = json.dumps(event, sort_keys=True)
                             digest = hashlib.blake2b(
