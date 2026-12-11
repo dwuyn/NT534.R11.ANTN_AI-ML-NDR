@@ -2,20 +2,24 @@
 
 A 300 s scan window sees a ``-T1`` probe as one or two connections, and a
 600 s-jitter beacon disappears under the 900 s D5 window's noise floor. The
-spec's answer is a second, longer view of the same source host: 1800 s,
-3600 s and 21600 s (6 h) aggregates attached to every detector snapshot.
+spec's answer is a second, longer view: 1800 s, 3600 s and 21600 s (6 h)
+aggregates attached to every detector snapshot, plus entity-level 6 h
+aggregates for the D5 host pair and the D7 (source, domain) entity.
 
 The builders emit thousands of overlapping windows per host, so a snapshot
-never rescans the capture. :class:`LongWindowIndex` groups the records once,
-sorts each host's timestamps and answers every ``(host, end_ts, horizon)``
-query with two bisects plus prefix sums; the two non-prefix aggregates (the
-range maximum quiet gap and the DNS range-distinct name count) use a sparse
-table and a block-sorted index, both linear in the records.
+never rescans the capture. The index classes group the records once, sort
+each entity's timestamps and answer every ``(entity, end_ts)`` query with two
+bisects plus prefix sums; range-distinct destination/name counts and the range
+maximum quiet gap use block indices, both linear in the records.
 
-Horizons longer than the available capture are computed over what exists --
-the feature never pads missing history with zeros -- and ``lw_coverage_sec``
-reports how many seconds of history the window really had, capped at 6 h, so
-a model can tell a cold start from six hours of quiet.
+Every window aggregate is computed only from the records inside the window:
+``lw{h}_new_dsts`` is the number of distinct destinations in
+``(end_ts - h, end_ts]`` and a "first contact" is a destination's first
+occurrence inside that window. Nothing depends on how much history the
+caller happened to load, so training and serving agree. ``lw_coverage_sec``
+reports how long the loaded capture has been running before ``end_ts``
+(measured from the capture start, capped at 6 h), so a model can tell a cold
+start from six hours of quiet.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ from array import array
 from bisect import bisect_left, bisect_right
 from collections.abc import Collection, Iterable, Sequence
 from functools import lru_cache
-from statistics import fmean, pstdev
+from statistics import fmean, median, pstdev
 
 from ndr.features.conn import is_failed_conn
 from ndr.zeek import ConnRecord, DnsRecord
@@ -35,6 +39,11 @@ LONG_WINDOW_VERSION = "0.1.0"
 DEFAULT_CONN_HORIZONS: tuple[int, ...] = (1800, 3600, 21600)
 DEFAULT_DNS_HORIZONS: tuple[int, ...] = (3600, 21600)
 MAX_COVERAGE_SECONDS = 21600.0
+#: Entity-level context window (D5 pair, D7 source+domain): the same 6 h
+#: state horizon the stream worker rebuilds.
+ENTITY_WINDOW_SECONDS = 21600.0
+#: ``*_insufficient`` is 1.0 below three intervals (four contacts).
+ENTITY_MIN_INTERVALS = 3
 
 #: Service classes carried by ``lw{h}_port_classes``. Everything else is the
 #: ``other`` class: the feature measures how many service families a source
@@ -43,9 +52,24 @@ PORT_CLASSES: tuple[int, ...] = (22, 53, 80, 139, 443, 445, 123, 3389)
 _PORT_CLASS_INDEX = {port: index for index, port in enumerate(PORT_CLASSES)}
 _OTHER_CLASS = len(PORT_CLASSES)
 
-#: A DNS label at least this long is tunnel-sized. The lab's evasive DNS
-#: variant uses 24-character labels; ordinary names rarely reach 20.
-LONG_LABEL_MIN = 24
+#: D5 host-pair 6 h aggregates (same window end as the snapshot).
+LONG_WINDOW_PAIR_FEATURES: tuple[str, ...] = (
+    "lwp_count",
+    "lwp_interval_cv",
+    "lwp_interval_median",
+    "lwp_interval_mad_ratio",
+    "lwp_insufficient",
+)
+
+#: D7 (source, parent domain) 6 h aggregates.
+LONG_WINDOW_DNS_ENTITY_FEATURES: tuple[str, ...] = (
+    "lwd_count",
+    "lwd_unique_names",
+    "lwd_label_len_mean",
+    "lwd_label_entropy_mean",
+    "lwd_interval_cv",
+    "lwd_insufficient",
+)
 
 _BLOCK = 256
 
@@ -61,7 +85,7 @@ def _conn_suffixes() -> tuple[str, ...]:
 
 
 def _dns_suffixes() -> tuple[str, ...]:
-    return ("unique_names", "long_label_ratio", "entropy_mean")
+    return ("unique_names", "label_len_mean", "entropy_mean")
 
 
 def long_window_conn_feature_names(
@@ -98,10 +122,16 @@ LONG_WINDOW_CONN_FEATURES: tuple[str, ...] = long_window_conn_feature_names()
 LONG_WINDOW_DNS_FEATURES: tuple[str, ...] = long_window_dns_feature_names()
 
 
-def _coverage(ts: Sequence[float], end_ts: float) -> float:
-    if not ts or ts[0] > end_ts:
+def _coverage(data_start: float | None, end_ts: float) -> float:
+    if data_start is None or data_start > end_ts:
         return 0.0
-    return min(MAX_COVERAGE_SECONDS, end_ts - ts[0])
+    return min(MAX_COVERAGE_SECONDS, end_ts - data_start)
+
+
+def _entity_bounds(ts: Sequence[float], end_ts: float) -> tuple[int, int]:
+    return bisect_right(ts, end_ts - ENTITY_WINDOW_SECONDS), bisect_right(
+        ts, end_ts
+    )
 
 
 class _SparseMax:
@@ -124,10 +154,7 @@ class _SparseMax:
                 array(
                     "d",
                     (
-                        max(
-                            previous[index],
-                            previous[index + half],
-                        )
+                        max(previous[index], previous[index + half])
                         for index in range(len(block_max) - (width << 1) + 1)
                     ),
                 )
@@ -158,52 +185,108 @@ class _SparseMax:
         return result
 
 
-class _RangeLess:
-    """Count of ``values[i] < threshold`` for ``i`` in ``[start, end)``.
+class _DistinctIndex:
+    """Distinct values in ``[start, end)`` and their first positions.
 
-    Used for the DNS range-distinct count: a query name occurs in a window
-    iff its previous occurrence is before the window start. Blocks of sorted
-    values keep the query at a few hundred bisects (plus one 256-item scan at
-    each edge) instead of a full subarray scan per snapshot.
+    For a value occurring at position ``i``, ``previous[i]`` is its previous
+    occurrence (or -1). It is distinct in a window iff ``previous[i] < start``,
+    which is independent of how much history was loaded. Blocks sorted by
+    ``previous`` answer counts with a handful of bisects; the first-occurrence
+    positions are enumerated only when a caller needs their timestamps.
+
+    Used for destinations (``lw{h}_new_dsts``) and DNS names.
     """
 
-    __slots__ = ("values", "blocks")
+    __slots__ = ("previous", "block_previous", "block_positions")
 
-    def __init__(self, values: Sequence[int]) -> None:
-        self.values = values
-        self.blocks = [
-            sorted(values[index : index + _BLOCK])
-            for index in range(0, len(values), _BLOCK)
-        ]
+    def __init__(self, previous: Sequence[int]) -> None:
+        self.previous = previous
+        block_previous: list[list[int]] = []
+        block_positions: list[list[int]] = []
+        for start in range(0, len(previous), _BLOCK):
+            entries = sorted(
+                (value, start + offset)
+                for offset, value in enumerate(previous[start : start + _BLOCK])
+            )
+            block_previous.append([entry[0] for entry in entries])
+            block_positions.append([entry[1] for entry in entries])
+        self.block_previous = block_previous
+        self.block_positions = block_positions
 
     def count(self, start: int, end: int, threshold: int) -> int:
         if start >= end:
             return 0
-        values = self.values
+        previous = self.previous
         first_block = start // _BLOCK
         last_block = (end - 1) // _BLOCK
         if first_block == last_block:
-            return sum(1 for value in values[start:end] if value < threshold)
+            return sum(1 for value in previous[start:end] if value < threshold)
         count = sum(
-            1 for value in values[start : (first_block + 1) * _BLOCK]
+            1
+            for value in previous[start : (first_block + 1) * _BLOCK]
             if value < threshold
         )
         count += sum(
-            1 for value in values[last_block * _BLOCK : end] if value < threshold
+            1 for value in previous[last_block * _BLOCK : end] if value < threshold
         )
         for block in range(first_block + 1, last_block):
-            count += bisect_left(self.blocks[block], threshold)
+            count += bisect_left(self.block_previous[block], threshold)
         return count
+
+    def positions(self, start: int, end: int, threshold: int) -> list[int]:
+        """Positions in time order whose previous occurrence is below ``start``."""
+
+        if start >= end:
+            return []
+        previous = self.previous
+        first_block = start // _BLOCK
+        last_block = (end - 1) // _BLOCK
+        positions: list[int] = []
+        if first_block == last_block:
+            for position in range(start, end):
+                if previous[position] < threshold:
+                    positions.append(position)
+            return positions
+        for position in range(start, (first_block + 1) * _BLOCK):
+            if previous[position] < threshold:
+                positions.append(position)
+        for position in range(last_block * _BLOCK, end):
+            if previous[position] < threshold:
+                positions.append(position)
+        for block in range(first_block + 1, last_block):
+            stop = bisect_left(self.block_previous[block], threshold)
+            positions.extend(self.block_positions[block][:stop])
+        positions.sort()
+        return positions
+
+
+def _interval_stats(ts: Sequence[float]) -> tuple[float, float, float, bool]:
+    """``(cv, median, mad_ratio, insufficient)`` for an ordered timestamp list."""
+
+    intervals = [
+        later - earlier for earlier, later in zip(ts, ts[1:])
+    ]
+    if len(intervals) < ENTITY_MIN_INTERVALS:
+        return 0.0, 0.0, 0.0, True
+    mean = fmean(intervals)
+    cv = pstdev(intervals) / mean if mean > 0.0 else 0.0
+    center = float(median(intervals))
+    if center > 0.0:
+        mad_ratio = float(
+            median(abs(interval - center) for interval in intervals) / center
+        )
+    else:
+        mad_ratio = 0.0
+    return float(cv), center, mad_ratio, False
 
 
 class _ConnSlot:
     __slots__ = (
         "ts",
-        "unique_prefix",
         "fail_prefix",
         "second_prefix",
         "class_prefix",
-        "first_positions",
+        "distinct_dsts",
         "gap_max",
     )
 
@@ -211,19 +294,13 @@ class _ConnSlot:
         ordered = sorted(records, key=lambda record: (record.ts, record.uid))
         count = len(ordered)
         ts = [record.ts for record in ordered]
-        unique_prefix = [0] * (count + 1)
         fail_prefix = [0] * (count + 1)
         second_prefix = [0] * (count + 1)
-        first_positions: list[int] = []
-        seen: set[str] = set()
         previous_second: int | None = None
         class_ids: list[int] = []
+        last_dst: dict[str, int] = {}
+        previous_dst: list[int] = []
         for index, record in enumerate(ordered):
-            unique_prefix[index + 1] = unique_prefix[index]
-            if record.resp_h not in seen:
-                seen.add(record.resp_h)
-                unique_prefix[index + 1] += 1
-                first_positions.append(index)
             fail_prefix[index + 1] = fail_prefix[index] + (
                 1 if is_failed_conn(record) else 0
             )
@@ -233,6 +310,8 @@ class _ConnSlot:
             )
             previous_second = second
             class_ids.append(_PORT_CLASS_INDEX.get(record.resp_p, _OTHER_CLASS))
+            previous_dst.append(last_dst.get(record.resp_h, -1))
+            last_dst[record.resp_h] = index
 
         class_prefix: list[list[int]] = []
         for class_id in range(_OTHER_CLASS + 1):
@@ -249,15 +328,17 @@ class _ConnSlot:
             gaps[index] = ts[index] - ts[index - 1]
 
         self.ts = ts
-        self.unique_prefix = unique_prefix
         self.fail_prefix = fail_prefix
         self.second_prefix = second_prefix
         self.class_prefix = class_prefix
-        self.first_positions = first_positions
+        self.distinct_dsts = _DistinctIndex(previous_dst)
         self.gap_max = _SparseMax(gaps)
 
     def features(
-        self, end_ts: float, horizons: Sequence[int]
+        self,
+        end_ts: float,
+        horizons: Sequence[int],
+        data_start: float | None,
     ) -> dict[str, float]:
         ts = self.ts
         result: dict[str, float] = {}
@@ -267,7 +348,7 @@ class _ConnSlot:
             count = high - low
             result[f"lw{horizon}_conns"] = float(count)
             result[f"lw{horizon}_new_dsts"] = float(
-                self.unique_prefix[high] - self.unique_prefix[low]
+                self.distinct_dsts.count(low, high, low)
             )
             result[f"lw{horizon}_fail_ratio"] = (
                 (self.fail_prefix[high] - self.fail_prefix[low]) / count
@@ -295,16 +376,11 @@ class _ConnSlot:
         if 21600 in horizons:
             low_6h = bisect_right(ts, end_ts - 21600)
             high_6h = bisect_right(ts, end_ts)
-            first_low = bisect_left(self.first_positions, low_6h)
-            first_high = bisect_left(self.first_positions, high_6h)
-            if first_high - first_low >= 3:
-                # The first-contact timestamps are already in time order
-                # (``first_positions`` ascends with ``ts``), so their interval
-                # CV is computed without sorting the slice per snapshot.
-                first_contacts = [
-                    ts[self.first_positions[index]]
-                    for index in range(first_low, first_high)
-                ]
+            first_positions = self.distinct_dsts.positions(
+                low_6h, high_6h, low_6h
+            )
+            if len(first_positions) >= 3:
+                first_contacts = [ts[position] for position in first_positions]
                 intervals = [
                     later - earlier
                     for earlier, later in zip(
@@ -324,47 +400,54 @@ class _ConnSlot:
             )
             result["lw21600_first_contact_cv"] = float(first_contact_cv)
             result["lw21600_max_gap_ratio"] = float(gap / 21600.0)
-        result["lw_coverage_sec"] = _coverage(ts, end_ts)
+        result["lw_coverage_sec"] = _coverage(data_start, end_ts)
         return result
 
 
 @lru_cache(maxsize=100_000)
 def _dns_metrics(query: str) -> tuple[int, float]:
-    """``(label length, character entropy)`` under the query's eTLD+1."""
+    """``(leftmost label length, leftmost label entropy)`` for one query."""
 
-    from ndr.features.dns import char_entropy, lexical_text
+    from ndr.features.dns import char_entropy, query_labels
 
-    text = lexical_text(query)
-    return len(text), float(char_entropy(text))
+    labels = query_labels(query)
+    label = labels[0] if labels else ""
+    return len(label), float(char_entropy(label))
 
 
 class _DnsSlot:
-    __slots__ = ("ts", "distinct_names", "long_prefix", "entropy_prefix")
+    __slots__ = (
+        "ts",
+        "distinct_names",
+        "label_prefix",
+        "entropy_prefix",
+    )
 
     def __init__(self, records: Iterable[DnsRecord]) -> None:
         ordered = sorted(records, key=lambda record: (record.ts, record.uid))
         ts = [record.ts for record in ordered]
         count = len(ordered)
-        previous: dict[str, int] = {}
-        previous_positions: list[int] = []
-        long_prefix = [0] * (count + 1)
+        last_name: dict[str, int] = {}
+        previous_name: list[int] = []
+        label_prefix = [0] * (count + 1)
         entropy_prefix = [0.0] * (count + 1)
         for index, record in enumerate(ordered):
             name = record.query
-            previous_positions.append(previous.get(name, -1))
-            previous[name] = index
+            previous_name.append(last_name.get(name, -1))
+            last_name[name] = index
             length, entropy = _dns_metrics(name)
-            long_prefix[index + 1] = long_prefix[index] + (
-                1 if length >= LONG_LABEL_MIN else 0
-            )
+            label_prefix[index + 1] = label_prefix[index] + length
             entropy_prefix[index + 1] = entropy_prefix[index] + entropy
         self.ts = ts
-        self.distinct_names = _RangeLess(previous_positions)
-        self.long_prefix = long_prefix
+        self.distinct_names = _DistinctIndex(previous_name)
+        self.label_prefix = label_prefix
         self.entropy_prefix = entropy_prefix
 
     def features(
-        self, end_ts: float, horizons: Sequence[int]
+        self,
+        end_ts: float,
+        horizons: Sequence[int],
+        data_start: float | None,
     ) -> dict[str, float]:
         ts = self.ts
         result: dict[str, float] = {}
@@ -375,8 +458,8 @@ class _DnsSlot:
             result[f"lw{horizon}_unique_names"] = float(
                 self.distinct_names.count(low, high, low)
             )
-            result[f"lw{horizon}_long_label_ratio"] = (
-                (self.long_prefix[high] - self.long_prefix[low]) / count
+            result[f"lw{horizon}_label_len_mean"] = (
+                (self.label_prefix[high] - self.label_prefix[low]) / count
                 if count
                 else 0.0
             )
@@ -385,32 +468,123 @@ class _DnsSlot:
                 if count
                 else 0.0
             )
-        result["lw_coverage_sec"] = _coverage(ts, end_ts)
+        result["lw_coverage_sec"] = _coverage(data_start, end_ts)
         return result
 
 
+class _PairSlot:
+    __slots__ = ("ts",)
+
+    def __init__(self, records: Iterable[ConnRecord]) -> None:
+        self.ts = sorted(record.ts for record in records)
+
+    def count(self, end_ts: float) -> int:
+        low, high = _entity_bounds(self.ts, end_ts)
+        return high - low
+
+    def features(self, end_ts: float) -> dict[str, float]:
+        low, high = _entity_bounds(self.ts, end_ts)
+        cv, center, mad_ratio, insufficient = _interval_stats(
+            self.ts[low:high]
+        )
+        return {
+            "lwp_count": float(high - low),
+            "lwp_interval_cv": cv,
+            "lwp_interval_median": center,
+            "lwp_interval_mad_ratio": mad_ratio,
+            "lwp_insufficient": 1.0 if insufficient else 0.0,
+        }
+
+
+class _DnsEntitySlot:
+    __slots__ = (
+        "ts",
+        "distinct_names",
+        "label_prefix",
+        "entropy_prefix",
+    )
+
+    def __init__(self, records: Iterable[DnsRecord]) -> None:
+        ordered = sorted(records, key=lambda record: (record.ts, record.uid))
+        ts = [record.ts for record in ordered]
+        count = len(ordered)
+        last_name: dict[str, int] = {}
+        previous_name: list[int] = []
+        label_prefix = [0] * (count + 1)
+        entropy_prefix = [0.0] * (count + 1)
+        for index, record in enumerate(ordered):
+            name = record.query
+            previous_name.append(last_name.get(name, -1))
+            last_name[name] = index
+            length, entropy = _dns_metrics(name)
+            label_prefix[index + 1] = label_prefix[index] + length
+            entropy_prefix[index + 1] = entropy_prefix[index] + entropy
+        self.ts = ts
+        self.distinct_names = _DistinctIndex(previous_name)
+        self.label_prefix = label_prefix
+        self.entropy_prefix = entropy_prefix
+
+    def count(self, end_ts: float) -> int:
+        low, high = _entity_bounds(self.ts, end_ts)
+        return high - low
+
+    def features(self, end_ts: float) -> dict[str, float]:
+        low, high = _entity_bounds(self.ts, end_ts)
+        count = high - low
+        cv, _center, _mad_ratio, insufficient = _interval_stats(self.ts[low:high])
+        return {
+            "lwd_count": float(count),
+            "lwd_unique_names": float(
+                self.distinct_names.count(low, high, low)
+            ),
+            "lwd_label_len_mean": (
+                (self.label_prefix[high] - self.label_prefix[low]) / count
+                if count
+                else 0.0
+            ),
+            "lwd_label_entropy_mean": (
+                (self.entropy_prefix[high] - self.entropy_prefix[low]) / count
+                if count
+                else 0.0
+            ),
+            "lwd_interval_cv": cv,
+            "lwd_insufficient": 1.0 if insufficient else 0.0,
+        }
+
+
 def _empty_conn_features(horizons: Sequence[int]) -> dict[str, float]:
-    result = {name: 0.0 for name in long_window_conn_feature_names(horizons)}
-    return result
+    return {name: 0.0 for name in long_window_conn_feature_names(horizons)}
 
 
 def _empty_dns_features(horizons: Sequence[int]) -> dict[str, float]:
     return {name: 0.0 for name in long_window_dns_feature_names(horizons)}
 
 
+def _empty_pair_features() -> dict[str, float]:
+    return {name: 0.0 for name in LONG_WINDOW_PAIR_FEATURES}
+
+
+def _empty_dns_entity_features() -> dict[str, float]:
+    return {name: 0.0 for name in LONG_WINDOW_DNS_ENTITY_FEATURES}
+
+
 class LongWindowIndex:
     """Pre-sorted per-source connection history for repeated window queries."""
 
-    __slots__ = ("_slots",)
+    __slots__ = ("_slots", "_data_start")
 
     def __init__(self, records: Iterable[ConnRecord]) -> None:
         grouped: dict[str, list[ConnRecord]] = {}
+        data_start: float | None = None
         for record in records:
+            if data_start is None or record.ts < data_start:
+                data_start = record.ts
             grouped.setdefault(record.orig_h, []).append(record)
         self._slots = {
             src_ip: _ConnSlot(host_records)
             for src_ip, host_records in grouped.items()
         }
+        self._data_start = data_start
 
     def features(
         self,
@@ -422,13 +596,13 @@ class LongWindowIndex:
         slot = self._slots.get(src_ip)
         if slot is None:
             return _empty_conn_features(horizons)
-        return slot.features(end_ts, horizons)
+        return slot.features(end_ts, horizons, self._data_start)
 
 
 class LongWindowDnsIndex:
     """Pre-sorted per-source DNS history for repeated window queries."""
 
-    __slots__ = ("_slots",)
+    __slots__ = ("_slots", "_data_start")
 
     def __init__(
         self,
@@ -438,7 +612,10 @@ class LongWindowDnsIndex:
     ) -> None:
         excluded = set(exclude_hosts)
         grouped: dict[str, list[DnsRecord]] = {}
+        data_start: float | None = None
         for record in records:
+            if data_start is None or record.ts < data_start:
+                data_start = record.ts
             if record.resp_p != 53 or record.orig_h in excluded:
                 continue
             grouped.setdefault(record.orig_h, []).append(record)
@@ -446,6 +623,7 @@ class LongWindowDnsIndex:
             src_ip: _DnsSlot(host_records)
             for src_ip, host_records in grouped.items()
         }
+        self._data_start = data_start
 
     def features(
         self,
@@ -457,7 +635,73 @@ class LongWindowDnsIndex:
         slot = self._slots.get(src_ip)
         if slot is None:
             return _empty_dns_features(horizons)
-        return slot.features(end_ts, horizons)
+        return slot.features(end_ts, horizons, self._data_start)
+
+
+class LongWindowPairIndex:
+    """6 h aggregates per D5 host pair ``(src, dst, dst_port, proto)``."""
+
+    __slots__ = ("_slots",)
+
+    def __init__(self, records: Iterable[ConnRecord]) -> None:
+        grouped: dict[tuple[str, str, int, str], list[ConnRecord]] = {}
+        for record in records:
+            key = (record.orig_h, record.resp_h, record.resp_p, record.proto)
+            grouped.setdefault(key, []).append(record)
+        self._slots = {
+            key: _PairSlot(pair_records)
+            for key, pair_records in grouped.items()
+        }
+
+    def count(
+        self, src_ip: str, dst_ip: str, dst_port: int, proto: str, *, end_ts: float
+    ) -> int:
+        slot = self._slots.get((src_ip, dst_ip, dst_port, proto))
+        return 0 if slot is None else slot.count(end_ts)
+
+    def features(
+        self,
+        src_ip: str,
+        dst_ip: str,
+        dst_port: int,
+        proto: str,
+        *,
+        end_ts: float,
+    ) -> dict[str, float]:
+        slot = self._slots.get((src_ip, dst_ip, dst_port, proto))
+        if slot is None:
+            return _empty_pair_features()
+        return slot.features(end_ts)
+
+
+class LongWindowDnsEntityIndex:
+    """6 h aggregates per D7 ``(source, parent domain)`` entity."""
+
+    __slots__ = ("_slots",)
+
+    def __init__(self, records: Iterable[DnsRecord]) -> None:
+        from ndr.features.dns import parent_domain
+
+        grouped: dict[tuple[str, str], list[DnsRecord]] = {}
+        for record in records:
+            key = (record.orig_h, parent_domain(record.query))
+            grouped.setdefault(key, []).append(record)
+        self._slots = {
+            key: _DnsEntitySlot(entity_records)
+            for key, entity_records in grouped.items()
+        }
+
+    def count(self, src_ip: str, domain: str, *, end_ts: float) -> int:
+        slot = self._slots.get((src_ip, domain))
+        return 0 if slot is None else slot.count(end_ts)
+
+    def features(
+        self, src_ip: str, domain: str, *, end_ts: float
+    ) -> dict[str, float]:
+        slot = self._slots.get((src_ip, domain))
+        if slot is None:
+            return _empty_dns_entity_features()
+        return slot.features(end_ts)
 
 
 def long_window_features(
@@ -475,7 +719,8 @@ def long_window_features(
 
     if not records:
         return _empty_conn_features(horizons)
-    return _ConnSlot(records).features(end_ts, horizons)
+    data_start = min(record.ts for record in records)
+    return _ConnSlot(records).features(end_ts, horizons, data_start)
 
 
 def long_window_dns_features(
@@ -492,6 +737,7 @@ def long_window_dns_features(
     """
 
     excluded = set(exclude_hosts)
+    data_start = min((record.ts for record in records), default=None)
     filtered = [
         record
         for record in records
@@ -499,4 +745,4 @@ def long_window_dns_features(
     ]
     if not filtered:
         return _empty_dns_features(horizons)
-    return _DnsSlot(filtered).features(end_ts, horizons)
+    return _DnsSlot(filtered).features(end_ts, horizons, data_start)

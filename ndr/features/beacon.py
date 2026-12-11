@@ -14,7 +14,9 @@ from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.baseline import BaselineProfile
 from ndr.features.long_window import (
     LONG_WINDOW_CONN_FEATURES,
+    LONG_WINDOW_PAIR_FEATURES,
     LongWindowIndex,
+    LongWindowPairIndex,
 )
 from ndr.features.windows import (
     BEACON_MIN_EVENTS,
@@ -113,7 +115,7 @@ BEACON_FEATURE_NAMES: tuple[str, ...] = (
     "coverage",
     "periodic_service",
     "dst_source_fanout",
-) + LONG_WINDOW_CONN_FEATURES
+) + LONG_WINDOW_CONN_FEATURES + LONG_WINDOW_PAIR_FEATURES
 
 
 def autocorr_lag1(values: Sequence[float]) -> float:
@@ -420,13 +422,18 @@ def build_beacon_snapshots(
     snapshots: list[FeatureSnapshot] = []
     all_records = list(records)
     long_window = LongWindowIndex(all_records)
+    pair_long_window = LongWindowPairIndex(all_records)
     long_window_cache: dict[tuple[str, float], dict[str, float]] = {}
+    pair_long_window_cache: dict[
+        tuple[str, str, int, str, float], dict[str, float]
+    ] = {}
     pairs, total = select_window_pairs(
         group_host_pair_windows(
             all_records,
             window_sec=window_sec,
             hop_sec=hop_sec,
             min_events=min_events,
+            entity_min_events=min_events,
         ),
         limit,
         seed,
@@ -461,6 +468,24 @@ def build_beacon_snapshots(
             cached = long_window.features(key.src_ip, end_ts=end_ts)
             long_window_cache[(key.src_ip, end_ts)] = cached
         features.update(cached)
+        pair_key = (
+            key.src_ip,
+            key.dst_ip,
+            key.dst_port,
+            key.proto,
+            end_ts,
+        )
+        pair_cached = pair_long_window_cache.get(pair_key)
+        if pair_cached is None:
+            pair_cached = pair_long_window.features(
+                key.src_ip,
+                key.dst_ip,
+                key.dst_port,
+                key.proto,
+                end_ts=end_ts,
+            )
+            pair_long_window_cache[pair_key] = pair_cached
+        features.update(pair_cached)
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(

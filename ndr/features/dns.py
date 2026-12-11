@@ -15,7 +15,9 @@ from publicsuffix2 import PublicSuffixList
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
 from ndr.features.long_window import (
+    LONG_WINDOW_DNS_ENTITY_FEATURES,
     LONG_WINDOW_DNS_FEATURES,
+    LongWindowDnsEntityIndex,
     LongWindowDnsIndex,
 )
 from ndr.features.windows import (
@@ -64,7 +66,7 @@ DNS_FEATURE_NAMES: tuple[str, ...] = (
     "subdomain_rarity_mean",
     "dga_like_score_mean",
     "tunnel_score",
-) + LONG_WINDOW_DNS_FEATURES
+) + LONG_WINDOW_DNS_FEATURES + LONG_WINDOW_DNS_ENTITY_FEATURES
 
 VOWELS = frozenset("aeiou")
 NON_TUNNEL_SUFFIXES = frozenset({"arpa", "local"})
@@ -373,16 +375,18 @@ def build_dns_snapshots(
         )
     )
     long_window = LongWindowDnsIndex(candidates, exclude_hosts=excluded)
+    entity_long_window = LongWindowDnsEntityIndex(candidates)
     long_window_cache: dict[tuple[str, float], dict[str, float]] = {}
+    entity_long_window_cache: dict[
+        tuple[str, str, float], dict[str, float]
+    ] = {}
     pairs, total = select_window_pairs(
-        (
-            pair
-            for pair in group_dns_windows(
-                candidates,
-                window_sec=window_sec,
-                hop_sec=hop_sec,
-            )
-            if len(pair[1]) >= min_events
+        group_dns_windows(
+            candidates,
+            window_sec=window_sec,
+            hop_sec=hop_sec,
+            min_events=min_events,
+            entity_min_events=min_events,
         ),
         limit,
         seed,
@@ -399,6 +403,14 @@ def build_dns_snapshots(
             cached = long_window.features(key.src_ip, end_ts=end_ts)
             long_window_cache[(key.src_ip, end_ts)] = cached
         features.update(cached)
+        entity_key = (key.src_ip, key.parent_domain, end_ts)
+        entity_cached = entity_long_window_cache.get(entity_key)
+        if entity_cached is None:
+            entity_cached = entity_long_window.features(
+                key.src_ip, key.parent_domain, end_ts=end_ts
+            )
+            entity_long_window_cache[entity_key] = entity_cached
+        features.update(entity_cached)
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(

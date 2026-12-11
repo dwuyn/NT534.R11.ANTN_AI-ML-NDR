@@ -5,12 +5,18 @@ import time
 import pytest
 
 from ndr.features.baseline import BaselineProfile
-from ndr.features.dns import DNS_FEATURE_NAMES, build_dns_snapshots
+from ndr.features.beacon import build_beacon_snapshots
+from ndr.features.dns import (
+    DNS_FEATURE_NAMES,
+    build_dns_snapshots,
+)
 from ndr.features.dns_baseline import DnsBaselineProfile
 from ndr.features.long_window import (
     DEFAULT_CONN_HORIZONS,
     LONG_WINDOW_CONN_FEATURES,
+    LONG_WINDOW_DNS_ENTITY_FEATURES,
     LONG_WINDOW_DNS_FEATURES,
+    LONG_WINDOW_PAIR_FEATURES,
     LongWindowDnsIndex,
     LongWindowIndex,
     long_window_dns_features,
@@ -20,27 +26,67 @@ from ndr.features.scan import SCAN_FEATURE_NAMES, build_scan_snapshots
 from ndr.zeek import ConnRecord, DnsRecord
 
 
-def _conns(interval: float, count: int, *, src="10.77.0.11", dst="10.88.0.20", port=443):
+def _conn(
+    ts: float,
+    uid: str,
+    *,
+    src="10.77.0.11",
+    dst="10.88.0.20",
+    port=443,
+    failed=False,
+) -> ConnRecord:
+    return ConnRecord(
+        ts=ts,
+        uid=uid,
+        orig_h=src,
+        orig_p=40000,
+        resp_h=dst,
+        resp_p=port,
+        proto="tcp",
+        service=None,
+        duration=0.1,
+        orig_bytes=0 if failed else 100,
+        resp_bytes=0 if failed else 200,
+        orig_pkts=3,
+        resp_pkts=4,
+        conn_state="S0" if failed else "SF",
+        history=None,
+    )
+
+
+def _conns(
+    interval: float,
+    count: int,
+    *,
+    src="10.77.0.11",
+    dst="10.88.0.20",
+    port=443,
+):
     return [
-        ConnRecord(
-            ts=1000.0 + index * interval,
-            uid=f"C{index}",
-            orig_h=src,
-            orig_p=40000 + index,
-            resp_h=dst,
-            resp_p=port,
-            proto="tcp",
-            service=None,
-            duration=0.1,
-            orig_bytes=100,
-            resp_bytes=200,
-            orig_pkts=3,
-            resp_pkts=4,
-            conn_state="SF",
-            history="ShADadFf",
-        )
+        _conn(1000.0 + index * interval, f"C{index}", src=src, dst=dst, port=port)
         for index in range(count)
     ]
+
+
+JITTER = (1.0, 0.55, 1.45, 0.7, 1.3, 0.6, 1.4, 0.75, 1.25, 0.55, 1.45, 1.0)
+
+
+def _jittered_beacon(period: float, count: int, *, seed_ts=1000.0):
+    records: list[ConnRecord] = []
+    ts = seed_ts
+    for index in range(count):
+        records.append(_conn(ts, f"B{index}"))
+        ts += period * JITTER[index % len(JITTER)]
+    return records
+
+
+def _irregular_pair(dst: str, port: int, intervals, *, src="10.77.0.12"):
+    records = [_conn(1000.0, "I0", src=src, dst=dst, port=port)]
+    ts = 1000.0
+    for index, interval in enumerate(intervals, start=1):
+        ts += interval
+        records.append(_conn(ts, f"I{index}", src=src, dst=dst, port=port))
+    return records
 
 
 def _dns(ts: float, uid: str, *, src="10.77.0.11", query="abcdefghij.example.com"):
@@ -58,7 +104,7 @@ def _dns(ts: float, uid: str, *, src="10.77.0.11", query="abcdefghij.example.com
     )
 
 
-def _scan_baseline() -> BaselineProfile:
+def _baseline() -> BaselineProfile:
     return BaselineProfile(
         feature_set_version="v0.7.0",
         port_counts={443: 100},
@@ -91,7 +137,7 @@ def test_new_destinations_counted_once_per_destination():
     assert features["lw1800_new_dsts"] == 2
 
 
-def test_dns_excludes_resolver_and_counts_long_labels():
+def test_dns_excludes_resolver_and_measures_labels():
     records = [
         DnsRecord(
             ts=1000.0,
@@ -120,7 +166,8 @@ def test_dns_excludes_resolver_and_counts_long_labels():
     ]
     features = long_window_dns_features(records, end_ts=1100.0, exclude_hosts={"10.77.0.30"})
     assert features["lw3600_unique_names"] == 1
-    assert features["lw3600_long_label_ratio"] == 1.0
+    assert features["lw3600_label_len_mean"] > 20
+    assert features["lw3600_entropy_mean"] > 0.0
 
 
 def test_partial_history_is_not_padded_and_coverage_reports_the_gap():
@@ -138,6 +185,18 @@ def test_coverage_is_capped_at_the_six_hour_horizon():
     assert features["lw_coverage_sec"] == pytest.approx(21600.0)
 
 
+def test_coverage_is_measured_from_the_builder_data_start():
+    records = _conns(60, 100, src="10.77.0.99") + [
+        _conn(5000.0 + index * 60.0, f"Late{index}", src="10.77.0.11")
+        for index in range(40)
+    ]
+    index = LongWindowIndex(records)
+    features = index.features("10.77.0.11", end_ts=9000.0)
+    # The host's own first record is at 5000 s, but the capture started at
+    # 1000 s; coverage reports the capture history, not the host's.
+    assert features["lw_coverage_sec"] == pytest.approx(8000.0)
+
+
 def test_empty_entity_returns_the_full_zero_vector():
     features = LongWindowIndex([]).features("10.0.0.1", end_ts=100.0)
     assert tuple(features) == LONG_WINDOW_CONN_FEATURES
@@ -149,23 +208,7 @@ def test_empty_entity_returns_the_full_zero_vector():
 
 def test_fail_ratio_port_classes_and_active_seconds():
     records = [
-        ConnRecord(
-            ts=1000.0 + index,
-            uid=f"F{index}",
-            orig_h="10.77.0.11",
-            orig_p=40000 + index,
-            resp_h="10.88.0.20",
-            resp_p=port,
-            proto="tcp",
-            service=None,
-            duration=None,
-            orig_bytes=0 if failed else 10,
-            resp_bytes=0,
-            orig_pkts=0,
-            resp_pkts=0,
-            conn_state="S0" if failed else "SF",
-            history=None,
-        )
+        _conn(1000.0 + index, f"F{index}", port=port, failed=failed)
         for index, (port, failed) in enumerate(
             ((22, False), (443, False), (445, False), (8080, True))
         )
@@ -184,31 +227,35 @@ def test_dns_unique_names_counts_distinct_queries_once():
     ]
     features = long_window_dns_features(records, end_ts=1100.0)
     assert features["lw3600_unique_names"] == 2.0
-    assert features["lw3600_long_label_ratio"] == 0.0
+    assert features["lw3600_label_len_mean"] == pytest.approx(3.0)
+
+
+def test_new_dsts_is_independent_of_loaded_history():
+    records = [
+        _conn(
+            1000.0 + index * 60.0,
+            f"H{index}",
+            dst=f"10.88.0.{1 + index % 4}",
+        )
+        for index in range(30 * 60)
+    ]
+    end_ts = records[-1].ts
+    full = LongWindowIndex(records).features("10.77.0.11", end_ts=end_ts)
+    recent = [
+        record for record in records if record.ts >= end_ts - 22200.0
+    ]
+    cut = LongWindowIndex(recent).features("10.77.0.11", end_ts=end_ts)
+    for horizon in DEFAULT_CONN_HORIZONS:
+        assert full[f"lw{horizon}_new_dsts"] == cut[f"lw{horizon}_new_dsts"]
+    assert full["lw3600_new_dsts"] == 4.0
 
 
 def test_scan_snapshots_carry_the_long_window_block():
     records = [
-        ConnRecord(
-            ts=900.0 + index * 10.0,
-            uid=f"S{index}",
-            orig_h="10.77.0.11",
-            orig_p=50000 + index,
-            resp_h="10.88.0.20",
-            resp_p=443,
-            proto="tcp",
-            service="ssl",
-            duration=0.1,
-            orig_bytes=100,
-            resp_bytes=200,
-            orig_pkts=1,
-            resp_pkts=1,
-            conn_state="SF",
-            history="ShADadFf",
-        )
+        _conn(900.0 + index * 10.0, f"S{index}", dst="10.88.0.20", port=443)
         for index in range(40)
     ]
-    snapshots = build_scan_snapshots(records, _scan_baseline(), min_events=10)
+    snapshots = build_scan_snapshots(records, _baseline(), min_events=10)
     assert snapshots
     assert tuple(snapshots[0].features) == SCAN_FEATURE_NAMES
     assert snapshots[-1].features["lw3600_conns"] > 0.0
@@ -230,7 +277,84 @@ def test_dns_snapshots_drop_resolver_sources_entirely():
     assert snapshots
     assert all(snapshot.entity.src_ip != "10.77.0.30" for snapshot in snapshots)
     assert {snapshot.entity.src_ip for snapshot in snapshots} == {"10.77.0.11"}
-    assert tuple(snapshots[0].features) == DNS_FEATURE_NAMES
+    assert tuple(snapshots[0].features) == (
+        DNS_FEATURE_NAMES
+    )
+
+
+@pytest.mark.parametrize("period", (600.0, 900.0))
+def test_slow_jittered_beacon_emits_confirmed_windows(period: float):
+    records = _jittered_beacon(period, 12)
+    snapshots = build_beacon_snapshots(
+        records, _baseline(), min_events=8, window_sec=3600, hop_sec=300
+    )
+    assert snapshots
+    assert {snapshot.window.size_sec for snapshot in snapshots} == {3600}
+    features = snapshots[-1].features
+    assert features["lwp_count"] >= 8
+    assert features["lwp_insufficient"] == 0.0
+    assert features["lwp_interval_cv"] < 0.4
+
+
+def test_pair_aggregates_separate_beacon_from_benign_browsing():
+    beacon = _jittered_beacon(600.0, 12)
+    benign_a = _irregular_pair(
+        "10.88.0.31", 443, [1.0, 5000.0, 1.0, 5000.0, 1.0, 5000.0, 1.0]
+    )
+    benign_b = _irregular_pair(
+        "10.88.0.32", 80, [2.0, 4800.0, 3.0, 5200.0, 1.0, 4600.0, 2.0]
+    )
+    snapshots = build_beacon_snapshots(
+        beacon + benign_a + benign_b,
+        _baseline(),
+        min_events=8,
+        window_sec=3600,
+        hop_sec=300,
+    )
+
+    def last_pair(dst: str, port: int) -> dict[str, float]:
+        candidates = [
+            snapshot
+            for snapshot in snapshots
+            if snapshot.entity.dst_ip == dst
+            and snapshot.entity.dst_port == port
+        ]
+        assert candidates
+        return max(candidates, key=lambda item: item.window.end).features
+
+    beacon_features = last_pair("10.88.0.20", 443)
+    assert beacon_features["lwp_insufficient"] == 0.0
+    assert beacon_features["lwp_interval_cv"] < 0.4
+    assert beacon_features["lwp_interval_median"] == pytest.approx(600.0, rel=0.5)
+    for dst, port in (("10.88.0.31", 443), ("10.88.0.32", 80)):
+        features = last_pair(dst, port)
+        assert (
+            features["lwp_insufficient"] == 1.0
+            or features["lwp_interval_cv"] > 1.0
+        )
+
+
+def test_benign_host_without_a_repeated_pair_has_no_snapshots():
+    records = [
+        _conn(1000.0 + index * 5.0, f"N{index}", dst=f"10.88.0.{index + 1}")
+        for index in range(40)
+    ]
+    assert build_beacon_snapshots(records, _baseline(), min_events=8) == []
+
+
+def test_slow_dns_exfil_emits_windows_through_the_entity_gate():
+    records = [
+        _dns(1000.0 + index * 60.0, f"E{index}", query=f"x{index}.exfil.lab")
+        for index in range(24)
+    ]
+    snapshots = build_dns_snapshots(records, _dns_baseline(), min_events=10)
+    assert snapshots
+    assert {snapshot.window.size_sec for snapshot in snapshots} == {300}
+    features = snapshots[-1].features
+    assert features["lwd_count"] == 24.0
+    assert features["lwd_insufficient"] == 0.0
+    assert features["lwd_unique_names"] == 24.0
+    assert features["lwd_interval_cv"] == pytest.approx(0.0)
 
 
 def test_index_answers_two_thousand_snapshots_over_fifty_thousand_records():
@@ -265,3 +389,8 @@ def test_index_answers_two_thousand_snapshots_over_fifty_thousand_records():
     elapsed = time.perf_counter() - started
     assert elapsed < 5.0, f"{elapsed:.2f}s for 2000 snapshots"
     assert len(DEFAULT_CONN_HORIZONS) == 3
+
+
+def test_entity_feature_name_blocks_are_declared():
+    assert "lwp_interval_cv" in LONG_WINDOW_PAIR_FEATURES
+    assert "lwd_unique_names" in LONG_WINDOW_DNS_ENTITY_FEATURES
