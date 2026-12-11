@@ -164,7 +164,9 @@
     "iot-23/iot23-ctu-iot-malware-capture-60-1-ddos-1568946000",
     "iot-23/iot23-ctu-iot-malware-capture-60-1-ddos-1568950800",
     "iot-23/iot23-ctu-iot-malware-capture-60-1-ddos-1568956800",
-    "iot-23/iot23-ctu-iot-malware-capture-60-1-ddos-1569023400"
+    "iot-23/iot23-ctu-iot-malware-capture-60-1-ddos-1569023400",
+    "iot-23/iot23-ctu-iot-malware-capture-49-1-c_c-1551383400",
+    "iot-23/iot23-ctu-iot-malware-capture-60-1-ddos-1569018000"
   ],
   "calibration": [
     "d1/cic-benign-07",
@@ -317,9 +319,7 @@
     "ctu-13/ctu13-qvod-1313497466",
     "ctu-13/ctu13-rbot-1313675270",
     "ctu-13/ctu13-rbot-dos-1313403239",
-    "ctu-13/ctu13-sogou-1313495784",
-    "iot-23/iot23-ctu-iot-malware-capture-49-1-c_c-1551383400",
-    "iot-23/iot23-ctu-iot-malware-capture-60-1-ddos-1569018000"
+    "ctu-13/ctu13-sogou-1313495784"
   ],
-  "notes": "D1 is corroboration-only (no heuristic arm). Benign roles as for D2 (CIC/UWF/university/IoT), split 6/3/3, 20/10/10, 1/1/2 h. Feature set v0.3.0 is scale-free (per-connection ratios, normalized diversity): absolute volume/rate would fail the §6.4 environment probe for any public-trained model because the target environment's scale is unknown at inference. Report attacks are held out sources/families: all CTU-13 botnet captures (D1) and the two large IoT-23 captures (49-1 c_c, 60-1 ddos); dev evidence used the small IoT-23 C&C/DDoS/scan captures. Budget 5/day matches the lab D1 default; public calibration windows must satisfy |B| >= 2/alpha (recorded in the audit). Attack runs in train/calibration are evidence only (iforest is unsupervised)."
+  "notes": "D1 is corroboration-only (no heuristic arm). Benign roles as for D2 (CIC/UWF/university/IoT), split 6/3/3, 20/10/10, 1/1/2 h. Feature set v0.3.0 is scale-free (per-connection ratios, normalized diversity): absolute volume/rate would fail the §6.4 environment probe for any public-trained model because the target environment's scale is unknown at inference. Report attacks are the 11 CTU-13 botnet captures, disjoint in family and cv_group from the IoT-23 dev evidence that sits in train (Muhstik 3-1, Mirai 34/35/44, Hakai 8-1, Gagfyt 60-1); the IoT-23 49-1 c_c and 60-1 ddos slices share family/cv_group with that evidence, so they moved to train as evidence rather than report. Dev evidence used the small IoT-23 C&C/DDoS/scan captures. Budget 5/day matches the lab D1 default; public calibration windows must satisfy |B| >= 2/alpha (recorded in the audit). Attack runs in train/calibration are evidence only (iforest is unsupervised)."
 }

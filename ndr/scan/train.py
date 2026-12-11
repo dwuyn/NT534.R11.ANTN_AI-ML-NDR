@@ -48,7 +48,9 @@ def raw_scores(snapshots: list) -> np.ndarray:
 def _snapshots_for_run(
     conn_path: Path, baseline
 ) -> list:
-    return build_scan_snapshots(list(iter_conn_jsonl(conn_path)), baseline)
+    # build_scan_snapshots streams the records; materialising the list would
+    # keep every ConnRecord alive on top of the window buckets.
+    return build_scan_snapshots(iter_conn_jsonl(conn_path), baseline)
 
 
 def train_scan(
@@ -75,6 +77,9 @@ def train_scan(
         raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
 
     profile = build_raw_profile(records)
+    # The per-run snapshot pass re-reads every capture; keeping the training
+    # records alive doubles peak memory on multi-million-connection days.
+    del records
     profile.feature_set_version = SCAN_FEATURE_SET_VERSION
     train_snapshots = []
     for _, conn_path in benign_train:

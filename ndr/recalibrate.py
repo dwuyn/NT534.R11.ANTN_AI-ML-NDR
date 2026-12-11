@@ -267,34 +267,86 @@ def _recalibrate_d2(
     out_dir: Path, runs: Sequence[tuple[GroundTruthRun, Path]], metadata: ModelMetadata,
     budget: float,
 ) -> tuple[ModelMetadata, int]:
-    from ndr.features.baseline import load_profile
+    from ndr.features.baseline import (
+        build_raw_profile,
+        finalize_profile,
+        save_profile,
+    )
     from ndr.features.heuristics import raw_score, scan_contributions
-    from ndr.features.scan import build_scan_snapshots
+    from ndr.features.scan import (
+        SCAN_FEATURE_SET_VERSION,
+        build_scan_snapshots,
+    )
     from ndr.zeek import iter_conn_jsonl
 
-    profile = load_profile(out_dir / "baseline.json")
+    conn_paths = [run_dir / "conn.jsonl" for _, run_dir in runs]
+    # TRW's theta0 and the known-destination novelty set are environment
+    # parameters, but fitting them on the same windows that calibrate the
+    # threshold would zero every novelty/TRW term (every destination known,
+    # every first contact seeded).  Mirror train_scan: build the profile from
+    # an earlier slice and calibrate on the held-out rest.
+    if len(runs) < 2:
+        raise ValueError(
+            "recalibrate D2 needs >= 2 target benign runs: one slice builds "
+            "the first-contact/rarity profile, the other is held out for "
+            "calibration"
+        )
+    split_at = max(1, len(runs) // 3)
+    profile_paths = conn_paths[:split_at]
+    calibration_paths = conn_paths[split_at:]
+    profile = build_raw_profile(
+        record for path in profile_paths for record in iter_conn_jsonl(path)
+    )
+    profile.feature_set_version = SCAN_FEATURE_SET_VERSION
     window = int(metadata.training.get("window_seconds", 300))
     min_events = int(metadata.training.get("min_events", 10))
-    snapshots = []
-    for _, run_dir in runs:
-        snapshots.extend(
+    profile_snapshots = []
+    for path in profile_paths:
+        profile_snapshots.extend(
             build_scan_snapshots(
-                list(iter_conn_jsonl(run_dir / "conn.jsonl")),
+                iter_conn_jsonl(path),
                 profile,
                 min_events=min_events,
                 window_sec=window,
             )
         )
+    if not profile_snapshots:
+        raise InsufficientBenignWindows("D2", zero_window_floor(), 0)
+    profile = finalize_profile(profile, profile_snapshots)
+    snapshots = []
+    for path in calibration_paths:
+        snapshots.extend(
+            build_scan_snapshots(
+                iter_conn_jsonl(path),
+                profile,
+                min_events=min_events,
+                window_sec=window,
+            )
+        )
+    if not snapshots:
+        raise InsufficientBenignWindows("D2", zero_window_floor(), 0)
+    save_profile(profile, out_dir / "baseline.json")
+
     raw = np.asarray(
         [raw_score(scan_contributions(snapshot.features)) for snapshot in snapshots],
         dtype=float,
     )
-    calibrator, threshold = _fit("D2", raw, [run for run, _ in runs], budget)
+    calibrator, threshold = _fit(
+        "D2", raw, [run for run, _ in runs[split_at:]], budget
+    )
     calibrator.save(out_dir / "calibration.npz")
+    training = dict(metadata.training)
+    training["theta0"] = float(profile.first_contact_success())
+    training["known_destinations"] = len(profile.dst_host_counts)
+    training["profile_runs"] = [run.run_id for run, _ in runs[:split_at]]
+    training["calibration_slice_runs"] = [
+        run.run_id for run, _ in runs[split_at:]
+    ]
     metadata = metadata.model_copy(
         update={
             "threshold": float(threshold),
             "calibration": calibrator.summary(budget),
+            "training": training,
         }
     )
     return metadata, len(snapshots)

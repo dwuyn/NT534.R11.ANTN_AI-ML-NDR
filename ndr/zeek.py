@@ -25,6 +25,10 @@ class ConnRecord:
     orig_pkts: int
     resp_pkts: int
     conn_state: str | None
+    #: Zeek connection history flags (e.g. ``ShADadFf``); the scan walk uses
+    #: the leading ``S`` to tell a SYN-initiated half-open connection from a
+    #: mid-stream teardown that happened to end in state ``SH``.
+    history: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +135,7 @@ def parse_conn_obj(obj: dict, where: str = "<obj>") -> ConnRecord:
         orig_pkts=_as_int(obj.get("orig_pkts"), where, "orig_pkts"),
         resp_pkts=_as_int(obj.get("resp_pkts"), where, "resp_pkts"),
         conn_state=_as_optional_str(obj.get("conn_state")),
+        history=_as_optional_str(obj.get("history")),
     )
 
 

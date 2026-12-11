@@ -43,7 +43,7 @@ def _records() -> list[ConnRecord]:
 
 def _baseline() -> BaselineProfile:
     return BaselineProfile(
-        feature_set_version="v0.3.0",
+        feature_set_version="v0.3.1",
         port_counts={80: 10, 443: 10},
         total_conns=20,
         num_ports=2,
@@ -161,7 +161,7 @@ def test_build_snapshots_min_events_and_sliding_windows() -> None:
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 5
     for snapshot in snapshots:
         assert isinstance(snapshot, FeatureSnapshot)
-        assert snapshot.feature_set_version == "v0.3.0"
+        assert snapshot.feature_set_version == "v0.3.1"
         assert snapshot.entity.src_ip == "10.0.0.1"
         assert snapshot.window.size_sec == 300
         assert snapshot.context["conn_count"] == 20

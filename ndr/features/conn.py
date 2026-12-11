@@ -20,7 +20,7 @@ from ndr.features.windows import (
 )
 from ndr.zeek import ConnRecord
 
-FEATURE_SET_VERSION = "v0.3.0"
+FEATURE_SET_VERSION = "v0.3.1"
 
 FEATURE_NAMES: tuple[str, ...] = (
     "dst_host_diversity",
@@ -52,6 +52,37 @@ def is_failed_conn(record: ConnRecord) -> bool:
         record.conn_state in RST_STATES
         and record.orig_bytes + record.resp_bytes == 0
     )
+
+
+#: ``RSTOS0`` (originator reset before a responder SYN-ACK) is a TRW failure.
+#: ``SH`` is ambiguous: Zeek documents it as "originator closed, responder
+#: inactive" and it often describes a mid-stream FIN teardown with history
+#: ``F`` (no SYN ever captured), so it is failure evidence only when the
+#: history shows the connection started with a SYN.
+TRW_NO_RESPONSE_STATES = frozenset({"RSTOS0"})
+#: Mid-stream captures (no SYN at all) carry no first-contact evidence.
+TRW_UNKNOWN_STATES = frozenset({"OTH"})
+
+
+def scan_first_contact_outcome(record: ConnRecord) -> bool | None:
+    """TRW evidence for one first contact: success, failure, or unknown.
+
+    ``None`` means the connection state cannot tell whether the scanner got a
+    response: mid-stream ``OTH`` records, and ``SH`` records whose Zeek
+    history does not start with ``S`` (a FIN teardown captured after the
+    handshake, common in benign traffic).  Skipping them avoids counting a
+    spurious success or a spurious failure.
+    """
+
+    state = record.conn_state
+    if state in TRW_UNKNOWN_STATES:
+        return None
+    if state in TRW_NO_RESPONSE_STATES:
+        return False
+    if state == "SH":
+        history = record.history or ""
+        return False if history.startswith("S") else None
+    return not is_failed_conn(record)
 
 
 def port_entropy(ports: Sequence[int | str]) -> float:

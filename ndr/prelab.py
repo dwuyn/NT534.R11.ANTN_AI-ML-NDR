@@ -47,8 +47,9 @@ from ndr.synth.scan import generate_scan_corpus
 TARGET_FP_PER_DAY = 10.0
 D1_FP_PER_DAY = 5.0
 
-# The synthetic demo corpora are short: D2's calibration quarter spans 1 h
-# and needs F >= 48 (and >= 200 benign windows), so the demo uses F = 50.
+# The synthetic demo corpora are short: D2's calibration quarter spans 1.5 h
+# (753 windows), so the window floor 2/alpha = 2*W_day/F admits F >= 32; the
+# shared F = 50 leaves the demo benign FP/day at 0 (prelab gate <= 10).
 # D3 needs 18 benign runs to put >= 200 auth windows in its calibration
 # quarter (the http-only benign scenario has no auth events); D4 needs 20
 # benign runs, D6 needs 140 (sliding 10-minute windows yield enough benign
