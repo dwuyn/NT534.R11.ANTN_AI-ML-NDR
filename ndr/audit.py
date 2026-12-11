@@ -419,6 +419,7 @@ DETECTORS: dict[str, DetectorSpec] = {
         volume_features=(
             "auth_conn_count",
             "auth_fail_count",
+            "auth_fails_before_success",
             "auth_bytes_per_attempt",
         ),
         heuristic=lambda f: raw_score(brute_contributions(f)),
@@ -426,6 +427,7 @@ DETECTORS: dict[str, DetectorSpec] = {
         build=_build_brute,
         baseline=_brute_baseline,
         empty_baseline=lambda: build_raw_brute_profile([]),
+        learned="lgbm",
         default_fp_budget_per_day=1.0,
     ),
     "D4": DetectorSpec(
@@ -582,6 +584,9 @@ DETECTORS: dict[str, DetectorSpec] = {
             "unique_subdomain_ratio",
             "answer_count_mean",
             "ttl_mean",
+            "resolved_ratio",
+            "empty_answer_ratio",
+            "answer_ip_entropy",
             "interval_cv",
             "parent_rarity",
             "subdomain_rarity_mean",
@@ -615,6 +620,7 @@ DETECTORS: dict[str, DetectorSpec] = {
             "txt_ratio",
             "null_ratio",
             "nxdomain_ratio",
+            "non_ip_type_ratio",
         ),
         default_fp_budget_per_day=1.0,
     ),

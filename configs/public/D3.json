@@ -1,0 +1,28 @@
+{
+  "detector": "D3",
+  "scorer": "heuristic",
+  "fp_budget_per_day": 24.0,
+  "train": [
+    "d3/cic-benign-01",
+    "d3/cic-benign-02",
+    "d3/cic-benign-03",
+    "d3/cic-benign-04",
+    "d3/cic-benign-05",
+    "d3/cic-benign-06"
+  ],
+  "calibration": [
+    "d3/cic-benign-07",
+    "d3/cic-benign-08",
+    "d3/cic-benign-09"
+  ],
+  "report": [
+    "d3/cic-benign-10",
+    "d3/cic-benign-11",
+    "d3/cic-benign-12",
+    "d3/cic-ssh-patator-1",
+    "d3/cic-ftp-patator-1",
+    "cse-cic-ids2018/cse-cic-ids2018-ssh-bruteforce-20180214"
+  ],
+  "min_events": 1,
+  "notes": "CIC-IDS-2017 is the only QC-passing benign environment for D3 (cse-cic-ids2018 is attack-only; the Friday capture is duplicate_capture-flagged). Chronological 6/3/3 split. min_events=1 because at the detector default of 5 auth records no CIC benign window exists, so the public calibration sample would be empty; the guard (>=5 failed attempts) still gates every alert. Calibration floor at F=24/day: |B|=908 windows over 3.08 h, W_day=7066/day, alpha=0.00340, floor=max(2,1)/alpha=589 <= 908. Recalibrate on target benign before deployment."
+}

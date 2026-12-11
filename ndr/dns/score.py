@@ -22,7 +22,11 @@ from ndr.features.dns import (
     build_dns_snapshots,
 )
 from ndr.features.dns_baseline import load_dns_profile
-from ndr.features.heuristics import dns_guard
+from ndr.features.heuristics import (
+    contribution_vector,
+    dns_contributions,
+    dns_guard,
+)
 from ndr.features.lgbm import raw_scores
 from ndr.features.windows import DNS_MIN_EVENTS
 from ndr.zeek import iter_dns_jsonl
@@ -43,13 +47,20 @@ def score_dns(
         raise ValueError("model feature order does not match DNS_FEATURE_NAMES")
 
     baseline = load_dns_profile(model_dir / "dns_baseline.json")
-    lgbm = joblib.load(model_dir / "lgbm.joblib")
-    calibrator_lgbm = BenignCalibrator.load(
-        model_dir / "calibration_lgbm.npz"
-    )
-    calibrator_heuristic = BenignCalibrator.load(
-        model_dir / "calibration_heuristic.npz"
-    )
+    heuristic_only = metadata.scorer == "heuristic"
+    if heuristic_only:
+        calibrator_heuristic = BenignCalibrator.load(
+            model_dir / "calibration_heuristic.npz"
+        )
+        lgbm = calibrator_lgbm = None
+    else:
+        lgbm = joblib.load(model_dir / "lgbm.joblib")
+        calibrator_lgbm = BenignCalibrator.load(
+            model_dir / "calibration_lgbm.npz"
+        )
+        calibrator_heuristic = BenignCalibrator.load(
+            model_dir / "calibration_heuristic.npz"
+        )
     min_events = int(metadata.training.get("min_events", DNS_MIN_EVENTS))
 
     events: list[DetectionEvent] = []
@@ -61,27 +72,42 @@ def score_dns(
         )
         if not snapshots:
             continue
-        matrix = np.asarray(
-            [
-                [snapshot.features[name] for name in DNS_FEATURE_NAMES]
-                for snapshot in snapshots
-            ],
-            dtype=float,
-        )
         ids = [snapshot.snapshot_id for snapshot in snapshots]
-        p_values, beyond_benign_range = combined_component_p_values(
-            (calibrator_lgbm, calibrator_heuristic),
-            (raw_scores(lgbm, matrix), heuristic_raw_scores(snapshots)),
-            ids,
-        )
-        rows = score_rows(
-            calibrator_lgbm,
-            p_values,
-            metadata.threshold,
-            [dns_guard(snapshot.features) for snapshot in snapshots],
-            beyond_benign_range,
-        )
-        contributions = shap_matrix(lgbm, matrix)
+        if heuristic_only:
+            raw = heuristic_raw_scores(snapshots)
+            rows = score_rows(
+                calibrator_heuristic,
+                calibrator_heuristic.p_values(raw, ids),
+                metadata.threshold,
+                [dns_guard(snapshot.features) for snapshot in snapshots],
+            )
+            contributions = [
+                contribution_vector(
+                    dns_contributions(snapshot.features), DNS_FEATURE_NAMES
+                )
+                for snapshot in snapshots
+            ]
+        else:
+            matrix = np.asarray(
+                [
+                    [snapshot.features[name] for name in DNS_FEATURE_NAMES]
+                    for snapshot in snapshots
+                ],
+                dtype=float,
+            )
+            p_values, beyond_benign_range = combined_component_p_values(
+                (calibrator_lgbm, calibrator_heuristic),
+                (raw_scores(lgbm, matrix), heuristic_raw_scores(snapshots)),
+                ids,
+            )
+            rows = score_rows(
+                calibrator_lgbm,
+                p_values,
+                metadata.threshold,
+                [dns_guard(snapshot.features) for snapshot in snapshots],
+                beyond_benign_range,
+            )
+            contributions = shap_matrix(lgbm, matrix)
 
         for snapshot, row, contribution in zip(snapshots, rows, contributions):
             events.append(

@@ -45,7 +45,7 @@ def test_brute_contributions_values() -> None:
         "auth_fail_count": 99,
         "auth_fail_ratio": 0.5,
         "auth_interval_cv": 0.2,
-        "auth_success_after_fail": 1.0,
+        "auth_success_after_burst": 1.0,
     }
     assert raw_score(brute_contributions(f)) == pytest.approx(
         math.log(100) + 1.0 + 1.0 + 2.0

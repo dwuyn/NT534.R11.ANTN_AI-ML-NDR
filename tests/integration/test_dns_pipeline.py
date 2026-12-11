@@ -135,3 +135,28 @@ def test_dns_pipeline_end_to_end(tmp_path: Path) -> None:
     assert "D7 DNS tunneling report" in report_text
     assert "attack_dns_slow" in report_text
     assert "FP/day" in report_text
+
+
+def test_dns_heuristic_only_model_scores_without_lgbm(tmp_path: Path) -> None:
+    from ndr.dns.train import train_dns_heuristic
+    from ndr.synth.dns import generate_dns_corpus
+
+    corpus = tmp_path / "s"
+    model = tmp_path / "m"
+    generate_dns_corpus(corpus, seed=7, benign_runs=8, attack_runs=5)
+
+    meta = train_dns_heuristic(
+        ordered_split(corpus), model, fp_budget_per_day=500.0
+    )
+
+    assert meta.scorer == "heuristic"
+    assert not (model / "lgbm.joblib").exists()
+    assert not (model / "calibration_lgbm.npz").exists()
+    assert (model / "calibration_heuristic.npz").is_file()
+
+    events = score_dns(corpus, model, tmp_path / "d7.jsonl")
+    assert events
+    assert all(event.top_features for event in events)
+    assert all(
+        event.top_features[0].shap is not None for event in events if event.is_alert
+    )

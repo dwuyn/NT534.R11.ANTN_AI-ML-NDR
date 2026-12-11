@@ -42,6 +42,7 @@ MODEL_NAMES = {
     "beaconing_heuristic_iforest": "D5",
     "lateral_lgbm": "D6",
     "dns_tunnel_lgbm": "D7",
+    "dns_tunnel_heuristic": "D7",
 }
 SUPPORTED = ", ".join(f"{name} ({detector})" for name, detector in MODEL_NAMES.items())
 MANIFEST = "run.json"
@@ -507,7 +508,8 @@ def _recalibrate_d7(
     from ndr.zeek import iter_dns_jsonl
 
     profile = load_dns_profile(out_dir / "dns_baseline.json")
-    lgbm = joblib.load(out_dir / "lgbm.joblib")
+    heuristic_only = metadata.scorer == "heuristic"
+    lgbm = None if heuristic_only else joblib.load(out_dir / "lgbm.joblib")
     min_events = int(metadata.training.get("min_events", 10))
     snapshots = []
     for _, run_dir in runs:
@@ -519,33 +521,47 @@ def _recalibrate_d7(
             )
         )
     records = [run for run, _ in runs]
-    calibrator_lgbm, threshold = _fit(
-        "D7-lgbm",
-        raw_scores(lgbm, _matrix(snapshots, DNS_FEATURE_NAMES)),
-        records,
-        budget,
-        components=COMPONENTS,
-    )
-    calibrator_heuristic, _ = _fit(
-        "D7-heuristic",
-        heuristic_raw_scores(snapshots),
-        records,
-        budget,
-        components=COMPONENTS,
-    )
-    calibrator_lgbm.save(out_dir / "calibration_lgbm.npz")
-    calibrator_heuristic.save(out_dir / "calibration_heuristic.npz")
-    calibration = {
-        f"lgbm_{key}": float(value)
-        for key, value in calibrator_lgbm.summary(budget).items()
-    }
-    calibration.update(
-        {
+    if heuristic_only:
+        calibrator_heuristic, threshold = _fit(
+            "D7-heuristic",
+            heuristic_raw_scores(snapshots),
+            records,
+            budget,
+        )
+        calibrator_heuristic.save(out_dir / "calibration_heuristic.npz")
+        calibration = {
             f"heuristic_{key}": float(value)
             for key, value in calibrator_heuristic.summary(budget).items()
         }
-    )
-    calibration["threshold"] = float(threshold)
+        calibration["threshold"] = float(threshold)
+    else:
+        calibrator_lgbm, threshold = _fit(
+            "D7-lgbm",
+            raw_scores(lgbm, _matrix(snapshots, DNS_FEATURE_NAMES)),
+            records,
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_heuristic, _ = _fit(
+            "D7-heuristic",
+            heuristic_raw_scores(snapshots),
+            records,
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_lgbm.save(out_dir / "calibration_lgbm.npz")
+        calibrator_heuristic.save(out_dir / "calibration_heuristic.npz")
+        calibration = {
+            f"lgbm_{key}": float(value)
+            for key, value in calibrator_lgbm.summary(budget).items()
+        }
+        calibration.update(
+            {
+                f"heuristic_{key}": float(value)
+                for key, value in calibrator_heuristic.summary(budget).items()
+            }
+        )
+        calibration["threshold"] = float(threshold)
     metadata = metadata.model_copy(
         update={
             "threshold": float(threshold),

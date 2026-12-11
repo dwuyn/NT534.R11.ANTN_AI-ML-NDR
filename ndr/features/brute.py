@@ -20,7 +20,7 @@ from ndr.zeek import iter_conn_jsonl, iter_ftp_jsonl, iter_ssh_jsonl
 BRUTE_WINDOW_SECONDS = 300
 BRUTE_WINDOW_HOP_SECONDS = 60
 BRUTE_MIN_EVENTS = 5
-BRUTE_FEATURE_SET_VERSION = "v0.6.0"
+BRUTE_FEATURE_SET_VERSION = "v0.7.0"
 
 BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "auth_fail_count",
@@ -31,11 +31,15 @@ BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "auth_bytes_per_attempt",
     "ssh_client_banner_rarity",
     "ftp_530_ratio",
-    "auth_success_after_fail",
+    "auth_fails_before_success",
+    "auth_success_after_burst",
 )
 
 SSH_SERVICE = "ssh"
 FTP_SERVICE = "ftp"
+FTP_AUTH_COMMANDS = frozenset({"USER", "PASS"})
+SUCCESS_BURST_FAILURES = 3
+SUCCESS_LOOKBACK_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,19 @@ class AuthRecord:
     client: str | None
     reply_code: int | None
     orig_bytes: int
+    command: str | None = None
+
+    @property
+    def failed_attempts(self) -> float:
+        """Failed authentication attempts carried by this record.
+
+        Zeek reports ``auth_attempts`` per *connection*: one SSH connection can
+        carry many password guesses. Counting a failed connection as one
+        attempt undercounts guessing by orders of magnitude, so the failed
+        attempts are ``attempts`` minus the one that succeeded (if any).
+        """
+
+        return float(max(0, self.attempts - (1 if self.success else 0)))
 
 
 def load_auth_records(run_dir: Path) -> list[AuthRecord]:
@@ -71,6 +88,10 @@ def load_auth_records(run_dir: Path) -> list[AuthRecord]:
     ssh_path = run_dir / "ssh.jsonl"
     if ssh_path.is_file():
         for record in iter_ssh_jsonl(ssh_path):
+            if record.auth_attempts <= 0:
+                # A connection that closed before authenticating is not an
+                # auth attempt; counting it inflates the benign failure rate.
+                continue
             records.append(
                 AuthRecord(
                     ts=record.ts,
@@ -91,6 +112,10 @@ def load_auth_records(run_dir: Path) -> list[AuthRecord]:
     ftp_path = run_dir / "ftp.jsonl"
     if ftp_path.is_file():
         for record in iter_ftp_jsonl(ftp_path):
+            command = (record.command or "").upper() or None
+            if command not in FTP_AUTH_COMMANDS:
+                # PASV/STOR/SYST/... are not authentication attempts.
+                continue
             records.append(
                 AuthRecord(
                     ts=record.ts,
@@ -105,6 +130,7 @@ def load_auth_records(run_dir: Path) -> list[AuthRecord]:
                     client=None,
                     reply_code=record.reply_code,
                     orig_bytes=conn_bytes.get(record.uid, 0),
+                    command=command,
                 )
             )
 
@@ -147,7 +173,7 @@ def compute_brute_features(
         raise ValueError("cannot compute features for an empty auth window")
 
     count = float(len(records))
-    failed = sum(1 for record in records if record.failed)
+    failed_attempts = sum(record.failed_attempts for record in records)
     total_attempts = sum(max(0, record.attempts) for record in records)
     total_bytes = sum(max(0, record.orig_bytes) for record in records)
     ssh_records = [record for record in records if record.service == SSH_SERVICE]
@@ -163,29 +189,42 @@ def compute_brute_features(
     else:
         rarity = 0.0
 
-    seen_failure = False
-    success_after_failure = 0.0
-    for record in sorted(records, key=lambda item: (item.ts, item.uid)):
-        if record.failed:
-            seen_failure = True
-        elif record.success and seen_failure:
-            success_after_failure = 1.0
-            break
+    ordered = sorted(records, key=lambda item: (item.ts, item.uid))
+    by_dst: dict[str, list[AuthRecord]] = {}
+    for record in ordered:
+        by_dst.setdefault(record.dst_ip, []).append(record)
 
+    fails_before_success = 0.0
+    for record in ordered:
+        if not record.success:
+            continue
+        burst = sum(
+            other.failed_attempts
+            for other in by_dst[record.dst_ip]
+            if record.ts - SUCCESS_LOOKBACK_SECONDS <= other.ts <= record.ts
+        )
+        fails_before_success = max(fails_before_success, burst)
+
+    ftp_attempts = sum(max(0, record.attempts) for record in ftp_records)
     return {
-        "auth_fail_count": float(failed),
-        "auth_fail_ratio": failed / count,
+        "auth_fail_count": float(failed_attempts),
+        "auth_fail_ratio": (
+            failed_attempts / total_attempts if total_attempts > 0 else 0.0
+        ),
         "auth_conn_count": count,
         "auth_unique_dst": float(len({record.dst_ip for record in records})),
         "auth_interval_cv": interval_cv([record.ts for record in records]),
         "auth_bytes_per_attempt": total_bytes / max(1, total_attempts),
         "ssh_client_banner_rarity": float(rarity),
         "ftp_530_ratio": (
-            sum(1 for record in ftp_records if record.failed) / len(ftp_records)
-            if ftp_records
+            sum(record.failed_attempts for record in ftp_records) / ftp_attempts
+            if ftp_attempts
             else 0.0
         ),
-        "auth_success_after_fail": success_after_failure,
+        "auth_fails_before_success": float(fails_before_success),
+        "auth_success_after_burst": (
+            1.0 if fails_before_success >= SUCCESS_BURST_FAILURES else 0.0
+        ),
     }
 
 

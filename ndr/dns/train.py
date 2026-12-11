@@ -35,6 +35,7 @@ from ndr.zeek import iter_dns_jsonl
 
 DNS_MODEL_VERSION = "0.1.0"
 DNS_MODEL_NAME = "dns_tunnel_lgbm"
+DNS_HEURISTIC_MODEL_NAME = "dns_tunnel_heuristic"
 CALIBRATOR_NAME = "D7"
 COMPONENTS = 2
 DEFAULT_FP_BUDGET_PER_DAY = 1.0
@@ -226,6 +227,105 @@ def train_dns(
     joblib.dump(lgbm, out_dir / "lgbm.joblib")
     calibrator_lgbm.save(out_dir / "calibration_lgbm.npz")
     calibrator_heuristic.save(out_dir / "calibration_heuristic.npz")
+    save_dns_profile(baseline, out_dir / "dns_baseline.json")
+    (out_dir / "metadata.json").write_text(
+        metadata.model_dump_json(indent=2), encoding="utf-8"
+    )
+    return metadata
+
+def train_dns_heuristic(
+    split: RunSplit,
+    out_dir: Path,
+    fp_budget_per_day: float = DEFAULT_FP_BUDGET_PER_DAY,
+    min_events: int = DNS_MIN_EVENTS,
+) -> ModelMetadata:
+    """Fit only the D7 heuristic (public-data decision: no learned scorer).
+
+    The heuristic is ``log1p(unique_subdomains) × entropy_mean`` with the
+    ``unique_subdomains >= 10`` guard; it is calibrated on the benign windows
+    of ``split.calibration`` with a single component (no Bonferroni factor).
+    """
+
+    train_runs = load_runs(split.train, "dns.jsonl")
+    benign_train = benign_runs(train_runs, "train", attacks_allowed=True)
+    baseline_records = []
+    for _, dns_path in benign_train:
+        baseline_records.extend(iter_dns_jsonl(dns_path))
+    if not baseline_records:
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
+
+    baseline = build_raw_dns_profile(baseline_records)
+    baseline.feature_set_version = DNS_FEATURE_SET_VERSION
+
+    train_snapshots = []
+    for run, dns_path in benign_train:
+        train_snapshots.extend(
+            _snapshots_for_run(run, dns_path, baseline, min_events=min_events)
+        )
+    if not train_snapshots:
+        raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
+    baseline = finalize_dns_profile(baseline, train_snapshots)
+
+    calibration_runs = benign_runs(
+        load_runs(split.calibration, "dns.jsonl"), "calibration"
+    )
+    calibration_snapshots = []
+    for run, dns_path in calibration_runs:
+        calibration_snapshots.extend(
+            _snapshots_for_run(run, dns_path, baseline, min_events=min_events)
+        )
+    if not calibration_snapshots:
+        raise InsufficientBenignWindows(
+            CALIBRATOR_NAME, zero_window_floor(), 0
+        )
+    raw_calibration = heuristic_raw_scores(calibration_snapshots)
+    run_records = [run for run, _ in calibration_runs]
+    calibrator, threshold = calibrate_benign(
+        raw_calibration,
+        run_records,
+        CALIBRATOR_NAME,
+        fp_budget_per_day,
+    )
+
+    train_ids = [snapshot.snapshot_id for snapshot in train_snapshots]
+    train_raw = heuristic_raw_scores(train_snapshots)
+    train_rows = score_rows(
+        calibrator,
+        calibrator.p_values(train_raw, train_ids),
+        threshold,
+        [dns_guard(snapshot.features) for snapshot in train_snapshots],
+    )
+
+    metadata = ModelMetadata(
+        model_name=DNS_HEURISTIC_MODEL_NAME,
+        version=DNS_MODEL_VERSION,
+        created_at=datetime.now(timezone.utc),
+        stage="staging",
+        feature_set_version=DNS_FEATURE_SET_VERSION,
+        features=list(DNS_FEATURE_NAMES),
+        threshold=threshold,
+        normalization={},
+        scorer="heuristic",
+        calibration=calibrator.summary(fp_budget_per_day),
+        training={
+            "runs": [run.run_id for run, _ in benign_train],
+            "windows": len(train_snapshots),
+            "calibration_runs": [run.run_id for run, _ in calibration_runs],
+            "calibration_windows": len(calibration_snapshots),
+            "window_seconds": DNS_WINDOW_SECONDS,
+            "min_events": min_events,
+            "fp_budget_per_day": fp_budget_per_day,
+            "run_filename": "dns.jsonl",
+        },
+        metrics={
+            "train_alert_rate": sum(1 for row in train_rows if row.is_alert)
+            / len(train_rows)
+        },
+        owner="team-ndr",
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    calibrator.save(out_dir / "calibration_heuristic.npz")
     save_dns_profile(baseline, out_dir / "dns_baseline.json")
     (out_dir / "metadata.json").write_text(
         metadata.model_dump_json(indent=2), encoding="utf-8"

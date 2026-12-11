@@ -37,12 +37,18 @@ def scan_contributions(f: Mapping[str, float]) -> dict[str, float]:
 
 
 def brute_contributions(f: Mapping[str, float]) -> dict[str, float]:
-    """D3 terms: ``log1p(fail_count) + 2·fail_ratio + regular + 2·success_after``."""
+    """D3 terms: ``log1p(fail_count) + 2·fail_ratio + regular + 2·success_after_burst``.
+
+    ``auth_fail_count`` counts failed *attempts* (Zeek ``auth_attempts``), not
+    failed connections; ``auth_success_after_burst`` requires at least
+    :data:`ndr.features.brute.SUCCESS_BURST_FAILURES` failures in the preceding
+    minute, so a typo followed by the correct password does not fire it.
+    """
     return {
         "auth_fail_count": math.log1p(f["auth_fail_count"]),
         "auth_fail_ratio": 2.0 * f["auth_fail_ratio"],
         "auth_interval_cv": 1.0 if f["auth_interval_cv"] < 0.3 else 0.0,
-        "auth_success_after_fail": 2.0 * f["auth_success_after_fail"],
+        "auth_success_after_burst": 2.0 * f["auth_success_after_burst"],
     }
 
 
