@@ -28,12 +28,15 @@ class BaselineProfile:
     )
 
     def dst_source_fanout(self, host: str) -> int:
-        """Distinct sources that contacted ``host`` in the baseline.
+        """Distinct originators that contacted ``host`` in the baseline.
 
-        Derived lazily from ``host_pairs`` so the serialized profile keeps its
-        shape. C2 destinations are typically contacted by one internal host;
-        infrastructure contacted by many hosts (NTP, updates, monitoring) is a
-        benign periodic-service candidate.
+        Counts the ``orig_h`` values on baseline connections, including
+        external originators on inbound connection records; it is not a count
+        of internal assets. Derived lazily from ``host_pairs`` so the
+        serialized profile keeps its shape. C2 destinations are typically
+        contacted by one originator; shared infrastructure (NTP, updates,
+        monitoring, CDNs) is contacted by many and is a benign periodic-service
+        candidate.
         """
 
         if self._dst_source_index is None:

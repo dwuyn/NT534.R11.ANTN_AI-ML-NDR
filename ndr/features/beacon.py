@@ -238,7 +238,16 @@ def compute_beacon_features(
     baseline: BaselineProfile,
     start_ts: float,
     window_sec: int = BEACON_WINDOW_SECONDS,
+    popularity_baseline: BaselineProfile | None = None,
 ) -> dict[str, float]:
+    """Compute one beacon window.
+
+    ``baseline`` provides rarity/novelty terms. ``popularity_baseline``, when
+    set, provides the destination source-fanout used by the periodic-service
+    allowlist; recalibration passes the target benign baseline there while
+    keeping the public rarity baseline unchanged.
+    """
+
     if not records:
         raise ValueError("cannot compute beacon features for an empty window")
 
@@ -304,7 +313,10 @@ def compute_beacon_features(
         for record in records
         if (record.proto, record.resp_p) in BEACON_PERIODIC_SERVICES
     ) / count
-    dst_source_fanout = float(baseline.dst_source_fanout(records[0].resp_h))
+    popularity = popularity_baseline or baseline
+    dst_source_fanout = float(
+        popularity.dst_source_fanout(records[0].resp_h)
+    )
 
     acf_peak, acf_multi, n_periods, coverage, n_bins = acf_features(
         timestamps, sizes, start_ts, window_sec, interval_median
@@ -399,6 +411,7 @@ def build_beacon_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    popularity_baseline: BaselineProfile | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
     pairs, total = select_window_pairs(
@@ -449,7 +462,11 @@ def build_beacon_snapshots(
                     proto=key.proto,
                 ),
                 features=compute_beacon_features(
-                    window_records, baseline, key.start_ts, window_sec
+                    window_records,
+                    baseline,
+                    key.start_ts,
+                    window_sec,
+                    popularity_baseline=popularity_baseline,
                 ),
                 context=context,
             )

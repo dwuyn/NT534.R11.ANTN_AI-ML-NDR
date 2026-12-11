@@ -5,7 +5,9 @@ target environment. A model trained on public data therefore ships with a
 public calibration and must be recalibrated before deployment: this module
 copies the scorer artifacts unchanged, rebuilds the calibration windows with
 the model's saved baseline and window defaults, refits the conformal calibrator
-arrays, and records ``calibration_source = "target"`` in the metadata.
+arrays, and records ``calibration_source = "target"`` in the metadata. D5 also
+rebuilds the destination-popularity allowlist baseline from the target benign
+runs (``popularity.json``) so deployment does not keep the public IP list.
 
 It refuses, rather than silently produces a wrong threshold, when the model's
 feature version/order differs from the code that would score it, when a target
@@ -205,6 +207,12 @@ def _write_metadata(
     training["fp_budget_per_day"] = float(budget)
     training["recalibrated_from"] = str(old_model)
     training["recalibrated_at"] = datetime.now(UTC).isoformat()
+    allowlist = training.get("allowlist")
+    if isinstance(allowlist, dict):
+        allowlist = dict(allowlist)
+        allowlist["popularity_source"] = "target"
+        allowlist["popularity_runs"] = [run.run_id for run in runs]
+        training["allowlist"] = allowlist
     updated = ModelMetadata.model_validate(
         metadata.model_copy(
             update={"training": training, "created_at": datetime.now(UTC)}
@@ -369,13 +377,27 @@ def _recalibrate_d5(
         iforest_matrix,
         novelty_raw_scores,
     )
-    from ndr.features.baseline import load_profile
+    from ndr.features.baseline import (
+        build_raw_profile,
+        load_profile,
+        save_profile,
+    )
     from ndr.features.beacon import build_beacon_snapshots
     from ndr.zeek import iter_conn_jsonl
 
     scorecard = metadata.scorer == BEACON_SCORER_SCORECARD
     components = COMPONENTS if scorecard else 1
     profile = load_profile(out_dir / "baseline.json")
+    # The destination-popularity allowlist must follow the deployment
+    # environment: rebuild it from the target benign runs instead of keeping
+    # the public training baseline's addresses. Rarity/novelty stay on the
+    # public profile (only the calibrator is refit).
+    popularity = build_raw_profile(
+        record
+        for _, run_dir in runs
+        for record in iter_conn_jsonl(run_dir / "conn.jsonl")
+    )
+    save_profile(popularity, out_dir / "popularity.json")
     iforest = (
         joblib.load(out_dir / "iforest.joblib") if scorecard else None
     )
@@ -401,6 +423,7 @@ def _recalibrate_d5(
                     window_sec=window_sec,
                     hop_sec=hop_sec,
                     level=level,
+                    popularity_baseline=popularity,
                 )
             )
         if not snapshots:

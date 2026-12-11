@@ -385,10 +385,11 @@ def train_beacon(
                     for proto, port in BEACON_PERIODIC_SERVICES
                 ),
                 "score_multiplier": BEACON_ALLOWLIST_MULTIPLIER,
+                "popularity_source": "train",
                 "source": (
                     "spec §5.3 allowlist (NTP/NetBIOS/DNS/mDNS/SSDP/LLMNR); "
-                    "destination fanout counts distinct internal sources in "
-                    "the train baseline (BAYWATCH-style popularity)"
+                    "destination fanout counts distinct originators in the "
+                    "train baseline (BAYWATCH-style popularity)"
                 ),
             },
             "seed": seed,

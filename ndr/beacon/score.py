@@ -61,6 +61,13 @@ def score_beacon(
         raise ValueError("model feature order does not match BEACON_FEATURE_NAMES")
 
     baseline = load_profile(model_dir / "baseline.json")
+    # Recalibration writes the target benign baseline here so the
+    # destination-popularity allowlist follows the deployment environment;
+    # models trained but not recalibrated use their public baseline.
+    popularity_path = model_dir / "popularity.json"
+    popularity = (
+        load_profile(popularity_path) if popularity_path.is_file() else None
+    )
     scorecard = metadata.scorer == BEACON_SCORER_SCORECARD
     if metadata.scorer not in {
         BEACON_SCORER_SCORECARD,
@@ -118,6 +125,7 @@ def score_beacon(
                 window_sec=window_sec,
                 hop_sec=hop_sec,
                 level=level,
+                popularity_baseline=popularity,
             )
             if not snapshots:
                 continue

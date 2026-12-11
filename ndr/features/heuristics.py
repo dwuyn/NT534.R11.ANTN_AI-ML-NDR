@@ -72,7 +72,7 @@ def beacon_allowlist_factor(f: Mapping[str, float]) -> float:
 
     ``periodic_service`` is the share of the window's connections on an
     allowlisted service port (NTP, NetBIOS, DNS, mDNS, SSDP, LLMNR);
-    ``dst_source_fanout`` is the number of distinct internal sources that
+    ``dst_source_fanout`` is the number of distinct originators that
     contacted the destination in the benign baseline.
     """
 
