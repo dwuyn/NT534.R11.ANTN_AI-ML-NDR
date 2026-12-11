@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from time import perf_counter
 
 import pytest
 
+import ndr.features.layer0 as layer0_module
 from ndr.features.beacon import BEACON_FEATURE_NAMES, build_beacon_snapshots
 from ndr.features.baseline import BaselineProfile
 from ndr.features.brute import (
@@ -558,18 +558,41 @@ def test_l0_heuristic_is_independent_of_layer0_data() -> None:
         )
 
 
-def test_index_answers_two_thousand_queries_over_fifty_thousand_notices() -> None:
+def test_index_queries_have_a_constant_bisect_work_bound(monkeypatch) -> None:
     notices = [
-        NoticeRecord(
-            ts=float(index % 21600),
-            src=f"10.77.0.{index % 50}",
-            note="NDR::Port_Scan",
-            sub="",
-        )
+        NoticeRecord(float(index), "10.77.0.7", "NDR::Port_Scan", "")
         for index in range(50_000)
     ]
     index = Layer0Index(notices, [])
-    started = perf_counter()
-    for end_ts in range(2_000):
-        index.features("10.77.0.7", start=float(end_ts), end=float(end_ts + 300))
-    assert perf_counter() - started < 1.0
+    calls = {"left": 0, "right": 0, "group": 0}
+    real_left = layer0_module.bisect_left
+    real_right = layer0_module.bisect_right
+    real_group = layer0_module._group
+
+    def left(values, value):
+        calls["left"] += 1
+        return real_left(values, value)
+
+    def right(values, value):
+        calls["right"] += 1
+        return real_right(values, value)
+
+    def group(values):
+        calls["group"] += 1
+        return real_group(values)
+
+    monkeypatch.setattr(layer0_module, "bisect_left", left)
+    monkeypatch.setattr(layer0_module, "bisect_right", right)
+    monkeypatch.setattr(layer0_module, "_group", group)
+
+    queries = 2_000
+    for end_ts in range(queries):
+        index.features(
+            "10.77.0.7", start=float(end_ts), end=float(end_ts + 300)
+        )
+
+    # Only port_scan is non-empty: two O(log n) bisects per query. The group
+    # count stays zero because the 50 000 timestamps are indexed once, not
+    # rescanned or re-grouped per query.
+    assert calls["left"] == calls["right"] == queries
+    assert calls["group"] == 0

@@ -78,6 +78,7 @@ from ndr.features.conn import build_snapshots
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
     DNS_FEATURE_SET_VERSION,
+    DNS_LGBM_FEATURES,
     build_dns_snapshots,
 )
 from ndr.features.dns_baseline import (
@@ -604,6 +605,7 @@ DETECTORS: dict[str, DetectorSpec] = {
         baseline=_dns_baseline,
         empty_baseline=lambda: build_raw_dns_profile([]),
         learned="lgbm",
+        learned_features=DNS_LGBM_FEATURES,
         behavioral_features=(
             "query_len_mean",
             "query_len_max",

@@ -76,13 +76,13 @@ DNS_FEATURE_NAMES: tuple[str, ...] = (
 ) + LONG_WINDOW_DNS_FEATURES + LONG_WINDOW_DNS_ENTITY_FEATURES + LAYER0_ALL_FEATURES
 
 #: D7's learned-arm input. ``l0_heuristic`` is exactly the DNS heuristic score
-#: the separate heuristic component consumes, so feeding it to the LGBM would
-#: make the two Bonferroni-combined p-values depend on the same evidence
-#: (double counting; it also widened the benign false-positive tail, 14 vs 11
-#: alerts on the synthetic pre-lab corpus). The layer-0 log counts stay in the
-#: matrix so a lab capture with the notice/suricata policies can use them.
-#: Snapshots still carry every ``DNS_FEATURE_NAMES`` key and Task 7's
-#: supervised lab models consume ``l0_heuristic`` directly.
+#: the separate heuristic component consumes, and it is derivable from the
+#: ``unique_subdomains`` and ``entropy_mean`` columns already in the matrix, so
+#: feeding it to the LGBM would make the two Bonferroni-combined p-values
+#: depend on the same evidence. The layer-0 log counts stay in the matrix so a
+#: lab capture with the notice/suricata policies can use them. Snapshots still
+#: carry every ``DNS_FEATURE_NAMES`` key and Task 7's supervised lab models
+#: consume ``l0_heuristic`` directly.
 DNS_LGBM_FEATURES: tuple[str, ...] = tuple(
     name for name in DNS_FEATURE_NAMES if name != LAYER0_HEURISTIC_FEATURE
 )

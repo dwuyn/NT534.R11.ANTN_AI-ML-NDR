@@ -80,6 +80,7 @@ def score_dns(
         if not snapshots:
             continue
         ids = [snapshot.snapshot_id for snapshot in snapshots]
+        top_names = DNS_FEATURE_NAMES if heuristic_only else DNS_LGBM_FEATURES
         if heuristic_only:
             raw = heuristic_raw_scores(snapshots)
             rows = score_rows(
@@ -137,7 +138,7 @@ def score_dns(
                         snapshot,
                         baseline,
                         contribution,
-                        DNS_FEATURE_NAMES,
+                        top_names,
                     ),
                     entity=snapshot.entity,
                     window=snapshot.window,

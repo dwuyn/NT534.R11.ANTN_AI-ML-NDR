@@ -125,6 +125,10 @@ def test_dns_pipeline_end_to_end(tmp_path: Path) -> None:
         for event in alerts
         for feature in event.top_features
     )
+    for event in events:
+        features = features_of[event.snapshot_id]
+        for feature in event.top_features:
+            assert feature.value == pytest.approx(features[feature.name])
 
     summary = build_report(
         detections_path,
