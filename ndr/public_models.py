@@ -31,7 +31,11 @@ from ndr.beacon.train import train_beacon
 from ndr.brute.train import train_brute
 from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.dns.train import train_dns, train_dns_heuristic
-from ndr.evaluation import evaluate
+from ndr.evaluation import (
+    _alert_other_destination_overlaps,
+    alert_matches_run,
+    evaluate,
+)
 from ndr.features.calibration import InsufficientBenignWindows
 from ndr.lateral.train import train_lateral
 from ndr.malware.train import train_malware
@@ -42,7 +46,7 @@ from ndr.runtime import (
     DETECTOR_SCORERS,
 )
 from ndr.scan.train import train_scan
-from ndr.splits import SECTIONS, RunSplit, load_runs
+from ndr.splits import SECTIONS, RunSplit, load_runs, observed_days
 
 DETECTOR_LOGS = {
     "D1": "conn.jsonl",
@@ -516,7 +520,7 @@ def _evaluate(
     detections_dir.mkdir(parents=True, exist_ok=True)
     records = load_runs(split.report, DETECTOR_LOGS[detector])
     events = []
-    origins: dict[str, set[str]] = {}
+    origins: dict[str, set[tuple[str, str]]] = {}
     seen: set[str] = set()
     for run, log_path in records:
         run_dir = log_path.parent
@@ -532,12 +536,51 @@ def _evaluate(
             out_path=detections_dir / f"{detector}-{run.run_id}.jsonl",
         )
         events.extend(run_events)
+        source = run.source or "unknown"
         for event in run_events:
-            origins.setdefault(event.snapshot_id, set()).add(run.kind)
+            origins.setdefault(event.snapshot_id, set()).add((run.kind, source))
     alerts = build_alerts(events, {})
+    kinds = {
+        snapshot_id: {kind for kind, _ in values}
+        for snapshot_id, values in origins.items()
+    }
     metrics = evaluate(
-        alerts, events, [run for run, _ in records], detection_run_kinds=origins
+        alerts, events, [run for run, _ in records], detection_run_kinds=kinds
     )
+    benign_runs: dict[str, list[GroundTruthRun]] = {}
+    for run, _ in records:
+        if run.kind == "benign":
+            benign_runs.setdefault(run.source or "unknown", []).append(run)
+    attack_run = [run for run, _ in records if run.kind == "attack"]
+    fp_by_source: dict[str, int] = {}
+    for alert in alerts:
+        candidates = [
+            run
+            for run in attack_run
+            if run.attacker_ip == alert.entities.get("src_ip")
+        ]
+        if any(
+            alert_matches_run(alert, run)
+            or _alert_other_destination_overlaps(alert, run)
+            for run in candidates
+        ):
+            continue
+        sources = {
+            source
+            for snapshot_id in alert.evidence.get("detections") or []
+            for kind, source in origins.get(snapshot_id, ())
+            if kind == "benign"
+        }
+        for source in sources:
+            fp_by_source[source] = fp_by_source.get(source, 0) + 1
+    metrics["benign_fp_by_source"] = {
+        source: {
+            "alerts": count,
+            "days": observed_days(benign_runs[source]),
+            "per_day": count / observed_days(benign_runs[source]),
+        }
+        for source, count in sorted(fp_by_source.items())
+    }
     metrics.update(
         {
             "model": metadata.model_name,

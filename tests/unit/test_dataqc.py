@@ -112,6 +112,21 @@ def test_qc_run_reports_invalid_utf8_path_and_line(tmp_path: Path) -> None:
         qc_run(run_dir)
 
 
+def test_qc_run_flags_a_log_that_stops_before_the_run_bounds(
+    tmp_path: Path,
+) -> None:
+    run_dir = _write_run(
+        tmp_path, "short-http", 3600, _conn(BASE_TS, BASE_TS + 3600)
+    )
+    _write_jsonl(
+        run_dir / "http.jsonl",
+        [{"ts": BASE_TS + index, "uid": f"h{index}"} for index in range(300)],
+    )
+    report = qc_run(run_dir)
+
+    assert "log_coverage:http" in report["flags"]
+
+
 def test_qc_run_flags_collapsed_timestamps(tmp_path: Path) -> None:
     dns = [
         {

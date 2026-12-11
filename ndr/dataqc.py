@@ -253,6 +253,8 @@ def _log_stats(
         "exact_duplicate_ratio": duplicates / rows if rows else 0.0,
         "digest": digest.hexdigest(),
         "sha256": file_sha256.hexdigest(),
+        "first_ts": min(timestamps) if timestamps else None,
+        "last_ts": max(timestamps) if timestamps else None,
     }
     return stats, dns_keys, observed, peers
 
@@ -343,6 +345,16 @@ def qc_run(
         hop_seconds,
     )
     flags = _flags(logs, dns, coverage, limits)
+    start_ts = run.start_ts.timestamp()
+    end_ts = run.end_ts.timestamp()
+    for name, stats in sorted(logs.items()):
+        if not stats["rows"]:
+            continue
+        if (
+            stats["first_ts"] - start_ts > limits["max_gap_seconds"]
+            or end_ts - stats["last_ts"] > limits["max_gap_seconds"]
+        ):
+            flags.append(f"log_coverage:{name}")
     if (
         run.kind == "benign"
         and coverage["max_gap_seconds"] > limits["max_gap_seconds"]
