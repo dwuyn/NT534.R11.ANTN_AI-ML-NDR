@@ -320,19 +320,8 @@ if ! qm status 400 >/dev/null 2>&1; then
     fi
 
     log "building unattended Windows answer ISO"
-    build="$LAB_ROOT/windows/answer"
-    rm -rf "$build"
-    install -d -m 0755 "$build"
-    sed -e "s|@@ADMIN_PASSWORD@@|${NDR_LAB_WIN_ADMIN_PASSWORD}|g" \
-        "$SELF_DIR/windows/autounattend.xml" > "$build/autounattend.xml"
-    sed -e "s|@@SMB_PASSWORD@@|${NDR_LAB_SMB_PASSWORD}|g" \
-        "$SELF_DIR/windows/ndr-setup.ps1" > "$build/ndr-setup.ps1"
-    cp "$SELF_DIR/windows/ndr-setup.cmd" "$build/ndr-setup.cmd"
-    if [ ! -s "$build/windows_exporter.msi" ]; then
-        curl -fsSL -o "$build/windows_exporter.msi" \
-            https://github.com/prometheus-community/windows_exporter/releases/download/v0.32.2/windows_exporter-0.32.2-amd64.msi
-    fi
-    genisoimage -quiet -J -R -V NDRUNATTEND -o "$ANS_ISO_SRC" "$build"
+    bash "$SELF_DIR/windows/build-answer-iso.sh" \
+        "$LAB_ROOT/windows/answer" "$ANS_ISO_SRC" /etc/ndr-lab/secrets.env
 
     log "creating VM 400 ndr-win"
     qm create 400 --name ndr-win --memory 4096 --cores 2 --sockets 1 --cpu host \

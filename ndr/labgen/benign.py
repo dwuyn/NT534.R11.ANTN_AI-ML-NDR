@@ -597,9 +597,11 @@ def _ftp_command(action: BenignAction) -> list[str]:
     server = str(action.params["server"])
     upload = str(action.params["upload"])
     url = f"ftp://{server}/{upload}"
+    account = f'"{SSH_USER}:${{{SSH_PASSWORD_ENV}}}"'
     script = (
-        f"curl -sS --max-time 60 --user anonymous:anonymous -T /etc/hostname {url}\n"
-        f"curl -sS --max-time 60 --user anonymous:anonymous -o /dev/null {url}"
+        f"{_require_env(SSH_PASSWORD_ENV)}\n"
+        f"curl -sS --max-time 60 --user {account} -T /etc/hostname {url}\n"
+        f"curl -sS --max-time 60 --user {account} -o /dev/null {url}"
     )
     return ["sh", "-c", script]
 

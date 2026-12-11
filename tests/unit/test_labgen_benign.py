@@ -10,6 +10,8 @@ import pytest
 from ndr.labgen import benign
 from ndr.labgen.benign import (
     LAB_GATEWAY,
+    SSH_PASSWORD_ENV,
+    SSH_USER,
     LAB_GUESTS,
     PROFILES,
     BenignAction,
@@ -226,6 +228,21 @@ def test_smb_hard_negative_is_client_to_windows_only():
     assert smb
     assert all(action.params["guest"] in {210, 211, 212} for action in smb)
     assert all(action.params["server"] == "10.77.0.40" for action in smb)
+
+
+def test_ftp_hard_negative_uses_labadmin_with_env_guard():
+    ftp = [
+        action
+        for action in plan_day("client", day_start=0.0, seed=7)
+        if action.kind == "ftp"
+    ]
+    assert ftp
+    for action in ftp:
+        script = action_argv(action)[-1]
+        assert "${NDR_LAB_SSH_PASSWORD:?}" in script
+        assert f'{SSH_USER}:${{{SSH_PASSWORD_ENV}}}' in script
+        assert "anonymous" not in script
+        assert action.params["server"] == "10.77.0.10"
 
 
 @pytest.mark.parametrize(

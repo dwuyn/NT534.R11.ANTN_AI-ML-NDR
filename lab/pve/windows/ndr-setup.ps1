@@ -27,6 +27,18 @@ $answer = Find-Cd 'windows_exporter.msi'
 Log "virtio CD: $virtio; answer CD: $answer"
 if (-not $virtio) { Log 'ERROR: virtio CD not found' }
 
+# Only the storage driver is injected in Windows PE (boot-critical). Install
+# the remaining virtio drivers (NetKVM, vioserial, balloon, ...) here, before
+# configuring the adapter.
+if ($virtio -and (Test-Path "$($virtio):\virtio-win-gt-x64.msi")) {
+    Start-Process msiexec.exe -ArgumentList "/i `"$($virtio):\virtio-win-gt-x64.msi`" /qn /norestart" -Wait
+    Log 'virtio-win guest tools installed'
+    for ($i = 0; $i -lt 60; $i++) {
+        if (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' }) { break }
+        Start-Sleep -Seconds 2
+    }
+}
+
 # Static /32 address on vmbr1 with the host as on-link gateway.
 $adapter = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
 if ($adapter) {
