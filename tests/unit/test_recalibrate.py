@@ -53,6 +53,7 @@ def _write_conn_runs(
         timestamp = start
         index_row = 0
         while timestamp < start + seconds:
+            failed = index_row % 12 == 0 or 60 <= index_row < 80
             rows.append(
                 {
                     "ts": timestamp,
@@ -60,17 +61,18 @@ def _write_conn_runs(
                     "id": {
                         "orig_h": f"10.1.0.{index + 1}",
                         "orig_p": 40000 + index_row,
-                        "resp_h": f"198.18.0.{index_row % 7 + 1}",
+                        "resp_h": f"198.18.{index}.{index_row}",
                         "resp_p": (80, 443, 53, 8080)[index_row % 4],
                     },
                     "proto": "tcp",
                     "service": "http",
-                    "duration": 0.2,
-                    "orig_bytes": 100,
-                    "resp_bytes": 200,
-                    "orig_pkts": 1,
-                    "resp_pkts": 1,
-                    "conn_state": "SF",
+                    "duration": None if failed else 0.2,
+                    "orig_bytes": 0 if failed else 100,
+                    "resp_bytes": 0 if failed else 200,
+                    "orig_pkts": 0 if failed else 1,
+                    "resp_pkts": 0 if failed else 1,
+                    "conn_state": "S0" if failed else "SF",
+                    "history": "S" if failed else "ShADadFf",
                 }
             )
             timestamp += step
@@ -97,6 +99,8 @@ def _train_scan_model(tmp_path: Path) -> Path:
 
 def test_recalibrate_refits_calibrator_and_scan_baseline(tmp_path: Path) -> None:
     from ndr.features.baseline import load_profile
+    from ndr.features.scan import build_scan_snapshots
+    from ndr.zeek import iter_conn_jsonl
 
     model = _train_scan_model(tmp_path)
     before_baseline = (model / "baseline.json").read_bytes()
@@ -108,28 +112,55 @@ def test_recalibrate_refits_calibrator_and_scan_baseline(tmp_path: Path) -> None
 
     metadata = recalibrate_model(model, target_runs, out, fp_budget_per_day=50.0)
 
-    # theta0 and the known-destination set are target-environment parameters:
-    # recalibration rebuilds them instead of shipping the public baseline.
+    # theta0 and the known-destination set are target-environment parameters.
+    # The profile is built from the first third of the target runs, so the
+    # calibration windows are scored out-of-sample (novelty/TRW non-zero).
     assert (out / "baseline.json").read_bytes() != before_baseline
     profile = load_profile(out / "baseline.json")
     assert profile.feature_set_version == before.feature_set_version
     assert set(profile.dst_host_counts) == {
-        f"198.18.0.{index}" for index in range(1, 8)
+        f"198.18.0.{index}" for index in range(360)
     }
-    assert sum(profile.dst_host_counts.values()) == 5 * 360
-    assert profile.first_contact_success() == pytest.approx(0.95)
-    assert metadata.training["theta0"] == pytest.approx(0.95)
-    assert metadata.training["known_destinations"] == 7
+    assert sum(profile.dst_host_counts.values()) == 360
+    assert profile.first_contact_success() == pytest.approx(1 - 48 / 360)
+    assert metadata.training["theta0"] == pytest.approx(1 - 48 / 360)
+    assert metadata.training["known_destinations"] == 360
+
+    calibration_snapshots = []
+    for run_dir in target_runs[1:]:
+        calibration_snapshots.extend(
+            build_scan_snapshots(
+                iter_conn_jsonl(run_dir / "conn.jsonl"), profile
+            )
+        )
+    assert calibration_snapshots
+    assert any(
+        snapshot.features["scan_novel_dst_ratio"] > 0.0
+        for snapshot in calibration_snapshots
+    )
+    assert any(
+        snapshot.features["scan_trw_alert"] > 0.0
+        for snapshot in calibration_snapshots
+    )
 
     assert (out / "calibration.npz").is_file()
     assert (out / "metadata.json").is_file()
     assert metadata.feature_set_version == before.feature_set_version
     assert metadata.features == before.features
     assert metadata.training["calibration_source"] == "target"
-    assert metadata.training["calibration_runs"] == [path.name for path in target_runs]
+    assert metadata.training["profile_runs"] == ["target-0"]
+    assert metadata.training["calibration_slice_runs"] == [
+        "target-1",
+        "target-2",
+        "target-3",
+        "target-4",
+    ]
+    assert metadata.training["calibration_runs"] == [
+        path.name for path in target_runs
+    ]
     assert metadata.calibration["fp_budget_per_day"] == 50.0
     calibrator = BenignCalibrator.load(out / "calibration.npz")
-    assert calibrator.days == pytest.approx(5 * HOUR / 86400.0)
+    assert calibrator.days == pytest.approx(4 * HOUR / 86400.0)
     assert metadata.threshold == pytest.approx(calibrator.threshold(50.0))
 
 
@@ -182,8 +213,8 @@ def test_recalibrate_refuses_qc_failed_target(tmp_path: Path) -> None:
 def test_recalibrate_refuses_insufficient_benign_windows(tmp_path: Path) -> None:
     model = _train_scan_model(tmp_path)
     # An hour of one event per minute passes coverage QC but never reaches the
-    # D2 min_events floor, so there is nothing to calibrate on.
-    runs = _write_conn_runs(tmp_path / "target", 1, step=60.0)
+    # D2 min_events floor, so the profile slice has nothing to calibrate on.
+    runs = _write_conn_runs(tmp_path / "target", 2, step=60.0)
     with pytest.raises(ValueError, match="window"):
         recalibrate_model(model, runs, tmp_path / "out")
 
