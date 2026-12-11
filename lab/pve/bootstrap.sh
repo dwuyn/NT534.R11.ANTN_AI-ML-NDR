@@ -119,7 +119,7 @@ stop_collection() {
     if pct config 101 | grep -q '^lock:'; then
         pct unlock 101 >/dev/null 2>&1 || true
     fi
-    pct stop 101 --forceStop 1 --timeout 60 >/dev/null 2>&1 || true
+    pct stop 101 >/dev/null 2>&1 || true
 }
 
 restore_collection() {

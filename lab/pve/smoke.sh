@@ -46,6 +46,12 @@ sleep 2
 # Seed an HTTPS flow so ssl.log is covered even though the plain D5 beacon is
 # HTTP; the 30-minute benign verification covers SSL from normal browsing too.
 pct exec 210 -- curl -fsS --max-time 60 -o /dev/null https://www.wikipedia.org/ || true
+# Seed a complete SMB2 tree-connect/upload so smb_mapping/smb_files are covered
+# even when the D6 impacket run is refused by SVCManager (non-admin labuser).
+pct exec 210 --keep-env 1 -- sh -c 'smbclient //10.77.0.40/share \
+    -U "labuser%$NDR_LAB_SMB_PASSWORD" \
+    -c "ls; put /etc/hostname smoke-upload.txt; get smoke-upload.txt /tmp/smoke-upload.txt" \
+    >/dev/null 2>&1 || true'
 
 echo "==> running one plain variant per family (${SECONDS_PER_RUN}s each)"
 NDR_LAB_ATTACK_OUT="$ATTACKS" "$UV" run --project "$REPO" python - \
