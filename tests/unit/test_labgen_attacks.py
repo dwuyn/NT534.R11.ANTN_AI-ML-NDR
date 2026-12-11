@@ -278,7 +278,10 @@ def test_beacon_jitter_command_reaches_wan_c2(monkeypatch, tmp_path):
     assert "--interval 600" in script
     assert "--jitter 300" in script
     assert "ss -ltnu" in script
+    assert "probe_out=$(pct exec" in script
     assert "exit 75" in script
+    assert "exit 76" in script
+    assert script.index("NDR_ATTACK_START") < script.index("c2_listener.py")
     assert ground_truth.notes.startswith("evasive=true")
     run_json = json.loads(
         (tmp_path / ground_truth.run_id / "run.json").read_text(encoding="utf-8")
@@ -351,6 +354,44 @@ def test_run_attack_measures_actual_window(monkeypatch, tmp_path):
     assert ground_truth.start_ts == datetime.fromtimestamp(1000.0, UTC)
     assert ground_truth.end_ts == datetime.fromtimestamp(1005.0, UTC)
     assert ground_truth.start_ts != run.start_ts
+
+
+@pytest.mark.parametrize("exit_code", [attacks.PORT_BUSY_EXIT, attacks.PROBE_FAILED_EXIT])
+def test_run_attack_aborts_without_label_when_listener_cannot_start(
+    exit_code, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(attacks, "_execute", lambda run, out: exit_code)
+    monkeypatch.setattr(attacks, "ATTACK_ROOT", tmp_path)
+    run = next(
+        run
+        for run in plan_attacks(split="train", day_start=0.0, seed=5)
+        if run.detector == "D5"
+    )
+    run_id = f"lab-{run.detector.lower()}-{run.variant_id}-{int(run.start_ts)}"
+    with pytest.raises(attacks.LabRunAborted):
+        run_attack(run)
+    assert not (tmp_path / run_id / "run.json").exists()
+
+
+def test_run_attack_uses_the_script_start_marker(monkeypatch, tmp_path):
+    def fake_execute(run, out):
+        (out / "runner.log").write_text(
+            "NDR_ATTACK_START 1111.5\n", encoding="utf-8"
+        )
+        return 0
+
+    times = iter([1000.0, 2000.0])
+    monkeypatch.setattr(attacks, "_execute", fake_execute)
+    monkeypatch.setattr(attacks.time, "time", lambda: next(times))
+    monkeypatch.setattr(attacks, "ATTACK_ROOT", tmp_path)
+    run = next(
+        run
+        for run in plan_attacks(split="train", day_start=0.0, seed=5)
+        if run.detector == "D5"
+    )
+    ground_truth = run_attack(run)
+    assert ground_truth.start_ts == datetime.fromtimestamp(1111.5, UTC)
+    assert ground_truth.end_ts == datetime.fromtimestamp(2000.0, UTC)
 
 
 def test_run_attack_refuses_non_lab_targets_before_executing(monkeypatch):

@@ -46,6 +46,8 @@ SERVER_GAP = 30.0
 PORT_WAIT_ATTEMPTS = 12
 PORT_WAIT_SEC = 5
 PORT_BUSY_EXIT = 75
+PROBE_FAILED_EXIT = 76
+ABORT_EXITS = frozenset({PORT_BUSY_EXIT, PROBE_FAILED_EXIT})
 SMB_DOMAIN = "LAB"
 
 SIM_DIR = "/opt/ndr-sim"
@@ -161,6 +163,10 @@ VARIANTS: dict[str, tuple[Variant, ...]] = {
         _variant("D7", "dnscat2", False),
     ),
 }
+
+
+class LabRunAborted(RuntimeError):
+    """The CT 201 listener could not start, so no label may be written."""
 
 
 @dataclass(frozen=True)
@@ -693,7 +699,14 @@ def _execute_tunnel(run: AttackRun, out: Path) -> int:
         [
             "ready=0",
             f"for _ in $(seq 1 {PORT_WAIT_ATTEMPTS}); do",
-            f"  if ! {probe} | grep -qE '[:.]{port}[[:space:]]'; then",
+            f"  probe_out=$({probe})",
+            "  probe_rc=$?",
+            '  if [ "$probe_rc" -ne 0 ]; then',
+            f'    echo "CT 201 port {port} probe failed (rc=$probe_rc)" >&2',
+            f"    exit {PROBE_FAILED_EXIT}",
+            "  fi",
+            "  if ! printf '%s\\n' \"$probe_out\" | "
+            f"grep -qE '[:.]{port}[[:space:]]'; then",
             "    ready=1; break",
             "  fi",
             f"  sleep {PORT_WAIT_SEC}",
@@ -703,6 +716,7 @@ def _execute_tunnel(run: AttackRun, out: Path) -> int:
             f'{PORT_WAIT_ATTEMPTS * PORT_WAIT_SEC}s" >&2',
             f"  exit {PORT_BUSY_EXIT}",
             "fi",
+            'echo "NDR_ATTACK_START $(date +%s.%N)"',
             f"{shlex.join(server_argv)} > {shlex.quote(str(out / 'server.log'))} "
             "2>&1 &",
             "server_pid=$!",
@@ -737,6 +751,22 @@ def _run_dir(run_id: str) -> Path:
     return Path(ATTACK_ROOT) / run_id
 
 
+def _attack_start_marker(out: Path) -> float | None:
+    """Return the ``NDR_ATTACK_START`` epoch the tunnel script printed."""
+
+    try:
+        text = (out / "runner.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("NDR_ATTACK_START "):
+            try:
+                return float(line.split(None, 1)[1])
+            except ValueError:
+                return None
+    return None
+
+
 def _utc(timestamp: float) -> datetime:
     return datetime.fromtimestamp(timestamp, UTC)
 
@@ -762,9 +792,15 @@ def run_attack(run: AttackRun, *, dry_run: bool = False) -> GroundTruthRun:
         out.mkdir(parents=True, exist_ok=True)
         started = time.time()
         exit_code = _execute(run, out)
+        if exit_code in ABORT_EXITS:
+            raise LabRunAborted(
+                f"{run.detector}/{run.variant_id}: CT 201 listener did not "
+                f"start (exit {exit_code}); see {out / 'runner.log'}"
+            )
         ended = time.time()
-        start_ts = started
-        end_ts = max(ended, started + 0.000_001)
+        marker = _attack_start_marker(out)
+        start_ts = marker if marker is not None else started
+        end_ts = max(ended, start_ts + 0.000_001)
 
     notes = f"evasive={'true' if run.evasive else 'false'}"
     if exit_code is not None:
