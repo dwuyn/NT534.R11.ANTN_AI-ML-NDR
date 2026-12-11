@@ -267,6 +267,41 @@ def _utc(timestamp: float) -> datetime:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
+
+def _snapshot_for_window(
+    key,
+    window_records: list[ConnRecord],
+    llr: float,
+    novel: float,
+    baseline: BaselineProfile,
+    window_sec: int,
+    hop_sec: int,
+) -> FeatureSnapshot:
+    start = key.start_ts
+    return FeatureSnapshot(
+        snapshot_id=f"fs-scan-{int(start)}-{window_sec}-{key.src_ip}",
+        feature_set_version=SCAN_FEATURE_SET_VERSION,
+        window=Window(
+            start=_utc(start),
+            end=_utc(start + window_sec),
+            size_sec=window_sec,
+            type=window_type(window_sec, hop_sec),
+        ),
+        entity=Entity(src_ip=key.src_ip),
+        features=compute_scan_features(
+            window_records,
+            baseline,
+            window_sec,
+            trw_llr=llr,
+            novel_dst_ratio=novel,
+        ),
+        context={
+            "conn_count": len(window_records),
+            "uids": sorted({record.uid for record in window_records})[:100],
+        },
+    )
+
+
 def build_scan_snapshots(
     records: Iterable[ConnRecord],
     baseline: BaselineProfile,
@@ -278,43 +313,32 @@ def build_scan_snapshots(
     stats: dict | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
-    pairs, total = select_window_pairs(
-        _tracked_pairs(
-            records,
-            baseline,
-            min_events,
-            window_sec,
-            hop_sec,
-        ),
-        limit,
-        seed,
+    pairs = _tracked_pairs(
+        records,
+        baseline,
+        min_events,
+        window_sec,
+        hop_sec,
     )
+    if limit is None or limit <= 0:
+        # Build snapshots as windows stream by; a caller scoring a multi-
+        # million-row capture must not hold every overlapping bucket at once.
+        total = 0
+        for key, window_records, llr, novel in pairs:
+            total += 1
+            snapshots.append(
+                _snapshot_for_window(
+                    key, window_records, llr, novel, baseline, window_sec, hop_sec
+                )
+            )
+    else:
+        sampled, total = select_window_pairs(pairs, limit, seed)
+        snapshots.extend(
+            _snapshot_for_window(
+                key, window_records, llr, novel, baseline, window_sec, hop_sec
+            )
+            for key, window_records, llr, novel in sampled
+        )
     if stats is not None:
         stats["total_windows"] = total
-    for key, window_records, llr, novel in pairs:
-        start = key.start_ts
-        snapshots.append(
-            FeatureSnapshot(
-                snapshot_id=f"fs-scan-{int(start)}-{window_sec}-{key.src_ip}",
-                feature_set_version=SCAN_FEATURE_SET_VERSION,
-                window=Window(
-                    start=_utc(start),
-                    end=_utc(start + window_sec),
-                    size_sec=window_sec,
-                    type=window_type(window_sec, hop_sec),
-                ),
-                entity=Entity(src_ip=key.src_ip),
-                features=compute_scan_features(
-                    window_records,
-                    baseline,
-                    window_sec,
-                    trw_llr=llr,
-                    novel_dst_ratio=novel,
-                ),
-                context={
-                    "conn_count": len(window_records),
-                    "uids": sorted({record.uid for record in window_records})[:100],
-                },
-            )
-        )
     return snapshots

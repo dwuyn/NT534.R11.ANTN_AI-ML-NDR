@@ -60,7 +60,10 @@ def group_windows(
             buckets.setdefault(key, []).append(record)
 
     for key in sorted(buckets, key=lambda item: (item.start_ts, item.src_ip)):
-        yield key, sorted(buckets[key], key=lambda record: (record.ts, record.uid))
+        # Pop the bucket so a caller that consumes windows lazily can release
+        # each window's records; a multi-million-row capture otherwise keeps
+        # every overlapping bucket alive until the sweep ends.
+        yield key, sorted(buckets.pop(key), key=lambda record: (record.ts, record.uid))
 
 
 BEACON_WINDOW_SECONDS = 900

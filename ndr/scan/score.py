@@ -44,9 +44,7 @@ def score_scan(
 
     events: list[DetectionEvent] = []
     for _, conn_path in discover_runs(input_dir):
-        snapshots = build_scan_snapshots(
-            list(iter_conn_jsonl(conn_path)), baseline
-        )
+        snapshots = build_scan_snapshots(iter_conn_jsonl(conn_path), baseline)
         if not snapshots:
             continue
         contributions = [
