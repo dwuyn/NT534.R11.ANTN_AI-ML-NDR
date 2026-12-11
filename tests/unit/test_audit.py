@@ -875,3 +875,21 @@ def test_audit_excludes_benign_runs_with_no_windows(tmp_path: Path) -> None:
         "alpha-empty-benign" in warning and "no window" in warning
         for warning in report["warnings"]
     )
+
+
+def test_decision_gate_uses_learned_probe_feature_set() -> None:
+    from ndr.audit import _decision
+
+    decision = _decision(
+        DETECTORS["D5"],
+        {
+            "available": True,
+            "sets": {"raw": {"pass": True}, "learned": {"pass": False}},
+        },
+        {},
+        {},
+        {},
+    )
+    # §6.4 gates the learned scorer on its own feature set, not on the raw set.
+    assert decision["environment_probe_pass"] is False
+    assert decision["recommendation"] == "heuristic"
