@@ -361,6 +361,7 @@ def _recalibrate_d5(
     budget: float,
 ) -> tuple[ModelMetadata, int]:
     from ndr.beacon.train import (
+        BEACON_SCORER_SCORECARD,
         COMPONENTS,
         LEVEL_ORDER,
         heuristic_raw_scores,
@@ -371,8 +372,12 @@ def _recalibrate_d5(
     from ndr.features.beacon import build_beacon_snapshots
     from ndr.zeek import iter_conn_jsonl
 
+    scorecard = metadata.scorer == BEACON_SCORER_SCORECARD
+    components = COMPONENTS if scorecard else 1
     profile = load_profile(out_dir / "baseline.json")
-    iforest = joblib.load(out_dir / "iforest.joblib")
+    iforest = (
+        joblib.load(out_dir / "iforest.joblib") if scorecard else None
+    )
     records = [run for run, _ in runs]
     levels_info = metadata.training.get("levels", {})
     levels: dict[str, dict] = {}
@@ -399,36 +404,19 @@ def _recalibrate_d5(
             )
         if not snapshots:
             raise InsufficientBenignWindows(
-                f"D5-{level}", zero_window_floor(COMPONENTS), 0
+                f"D5-{level}", zero_window_floor(components), 0
             )
         windows += len(snapshots)
-        matrix = iforest_matrix(snapshots)
         calibrator_heuristic, threshold = _fit(
             f"D5-{level}-heuristic",
             heuristic_raw_scores(snapshots),
             records,
             budget,
-            components=COMPONENTS,
-        )
-        calibrator_iforest, _ = _fit(
-            f"D5-{level}-iforest",
-            anomaly_raw(iforest, matrix),
-            records,
-            budget,
-            components=COMPONENTS,
-        )
-        calibrator_novelty, _ = _fit(
-            f"D5-{level}-novelty",
-            novelty_raw_scores(snapshots),
-            records,
-            budget,
-            components=COMPONENTS,
+            components=components,
         )
         calibrator_heuristic.save(
             out_dir / f"calibration_{level}_heuristic.npz"
         )
-        calibrator_iforest.save(out_dir / f"calibration_{level}_iforest.npz")
-        calibrator_novelty.save(out_dir / f"calibration_{level}_novelty.npz")
         levels[level] = {
             "window_seconds": window_sec,
             "hop_seconds": hop_sec,
@@ -436,19 +424,42 @@ def _recalibrate_d5(
             "threshold": float(threshold),
             "fp_budget_per_day": float(budget),
             "calibration_windows": len(snapshots),
+            "components": components,
             "heuristic": calibrator_heuristic.summary(budget),
-            "iforest": calibrator_iforest.summary(budget),
-            "novelty": calibrator_novelty.summary(budget),
         }
         calibration[f"{level}_threshold"] = float(threshold)
         calibration[f"{level}_window_seconds"] = float(window_sec)
         calibration[f"{level}_hop_seconds"] = float(hop_sec)
         for key, value in calibrator_heuristic.summary(budget).items():
             calibration[f"{level}_heuristic_{key}"] = value
-        for key, value in calibrator_iforest.summary(budget).items():
-            calibration[f"{level}_iforest_{key}"] = value
-        for key, value in calibrator_novelty.summary(budget).items():
-            calibration[f"{level}_novelty_{key}"] = value
+        if iforest is not None:
+            matrix = iforest_matrix(snapshots)
+            calibrator_iforest, _ = _fit(
+                f"D5-{level}-iforest",
+                anomaly_raw(iforest, matrix),
+                records,
+                budget,
+                components=components,
+            )
+            calibrator_novelty, _ = _fit(
+                f"D5-{level}-novelty",
+                novelty_raw_scores(snapshots),
+                records,
+                budget,
+                components=components,
+            )
+            calibrator_iforest.save(
+                out_dir / f"calibration_{level}_iforest.npz"
+            )
+            calibrator_novelty.save(
+                out_dir / f"calibration_{level}_novelty.npz"
+            )
+            levels[level]["iforest"] = calibrator_iforest.summary(budget)
+            levels[level]["novelty"] = calibrator_novelty.summary(budget)
+            for key, value in calibrator_iforest.summary(budget).items():
+                calibration[f"{level}_iforest_{key}"] = value
+            for key, value in calibrator_novelty.summary(budget).items():
+                calibration[f"{level}_novelty_{key}"] = value
 
     training = dict(metadata.training)
     training["levels"] = levels

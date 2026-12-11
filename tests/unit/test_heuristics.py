@@ -48,10 +48,18 @@ def test_brute_contributions_values() -> None:
 
 
 def test_beacon_contributions_weights() -> None:
-    f = {"ts_skew": 1.0, "ts_madm": 1.0, "ts_conn": 1.0, "ds_skew": 1.0, "ds_madm": 1.0}
+    f = {
+        "ts_skew": 1.0,
+        "ts_madm": 1.0,
+        "ts_conn": 1.0,
+        "ds_skew": 1.0,
+        "ds_madm": 1.0,
+        "ds_smallness": 1.0,
+    }
     assert raw_score(beacon_contributions(f)) == pytest.approx(1.0)
     assert beacon_contributions(f)["ts_skew"] == pytest.approx(0.7 / 3)
-    assert beacon_contributions(f)["ds_madm"] == pytest.approx(0.3 / 2)
+    assert beacon_contributions(f)["ds_madm"] == pytest.approx(0.3 / 3)
+    assert beacon_contributions(f)["ds_smallness"] == pytest.approx(0.3 / 3)
 
 
 def test_beacon_novelty_sums_environment_rarity() -> None:

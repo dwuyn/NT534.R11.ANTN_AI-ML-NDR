@@ -897,6 +897,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         max_windows_per_run=(
             None if args.max_windows_per_run == 0 else args.max_windows_per_run
         ),
+        level=args.level,
     )
     print(
         json.dumps(
@@ -1278,6 +1279,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     audit.add_argument("--runs", nargs="+", required=True)
     audit.add_argument("--out", required=True)
+    audit.add_argument(
+        "--level",
+        choices=["suspicion", "confirmed"],
+        default=None,
+        help="D5 window level to audit (default: the detector's own spec)",
+    )
     audit.add_argument("--folds", type=int, default=5)
     audit.add_argument("--seed", type=int, default=42)
     audit.add_argument("--fp-budget", type=float, default=None)

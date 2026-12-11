@@ -81,31 +81,54 @@ def group_host_pair_windows(
     records: Iterable[ConnRecord],
     window_sec: int = BEACON_WINDOW_SECONDS,
     hop_sec: int | None = None,
+    min_events: int = 1,
 ) -> Iterator[tuple[HostPairKey, list[ConnRecord]]]:
-    buckets: dict[HostPairKey, list[ConnRecord]] = {}
-    for record in records:
-        for start in record_window_starts(record.ts, window_sec, hop_sec):
-            key = HostPairKey(
-                src_ip=record.orig_h,
-                dst_ip=record.resp_h,
-                dst_port=record.resp_p,
-                proto=record.proto,
-                start_ts=start,
-            )
-            buckets.setdefault(key, []).append(record)
+    """Group records into sliding host-pair windows, lowest memory first.
 
-    for key in sorted(
-        buckets,
-        key=lambda item: (
-            item.start_ts,
-            item.src_ip,
-            item.dst_ip,
-            item.dst_port,
-            item.proto,
-        ),
-    ):
-        yield key, sorted(
-            buckets[key], key=lambda record: (record.ts, record.uid)
+    Grouping by ``(pair, start)`` materialises one bucket per overlapping
+    window, so a scan-like capture creates ~``W / H`` buckets per record before
+    ``min_events`` can drop them; a 1.9 GB confirmed-level run reached 12 GB
+    RSS that way. Grouping by pair first keeps one list per pair, prunes
+    windows below ``min_events`` before they exist, and sorts only the
+    surviving windows. Output order, record order inside a window, and the
+    reservoir sample drawn downstream are identical to sweeping every
+    ``(pair, start)`` bucket.
+    """
+
+    if min_events < 1:
+        raise ValueError(f"min_events must be >= 1, got {min_events}")
+    pairs: dict[tuple[str, str, int, str], list[ConnRecord]] = {}
+    for record in records:
+        pair = (record.orig_h, record.resp_h, record.resp_p, record.proto)
+        pairs.setdefault(pair, []).append(record)
+
+    windows: list[
+        tuple[float, str, str, int, str, list[ConnRecord]]
+    ] = []
+    for (src_ip, dst_ip, dst_port, proto), pair_records in pairs.items():
+        by_start: dict[float, list[ConnRecord]] = {}
+        for record in pair_records:
+            for start in record_window_starts(
+                record.ts, window_sec, hop_sec
+            ):
+                by_start.setdefault(start, []).append(record)
+        for start, window_records in by_start.items():
+            if len(window_records) >= min_events:
+                windows.append(
+                    (start, src_ip, dst_ip, dst_port, proto, window_records)
+                )
+    windows.sort(key=lambda item: item[:5])
+
+    for start, src_ip, dst_ip, dst_port, proto, window_records in windows:
+        yield (
+            HostPairKey(
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                dst_port=dst_port,
+                proto=proto,
+                start_ts=start,
+            ),
+            sorted(window_records, key=lambda record: (record.ts, record.uid)),
         )
 
 

@@ -12,6 +12,8 @@ from ndr.beacon.model import (
     top_features,
 )
 from ndr.beacon.train import (
+    BEACON_SCORER_HEURISTIC,
+    BEACON_SCORER_SCORECARD,
     LEVEL_ORDER,
     heuristic_raw_scores,
     iforest_matrix,
@@ -59,7 +61,13 @@ def score_beacon(
         raise ValueError("model feature order does not match BEACON_FEATURE_NAMES")
 
     baseline = load_profile(model_dir / "baseline.json")
-    iforest = joblib.load(model_dir / "iforest.joblib")
+    scorecard = metadata.scorer == BEACON_SCORER_SCORECARD
+    if metadata.scorer not in {
+        BEACON_SCORER_SCORECARD,
+        BEACON_SCORER_HEURISTIC,
+    }:
+        raise ValueError(f"unknown D5 scorer {metadata.scorer!r}")
+    iforest = joblib.load(model_dir / "iforest.joblib") if scorecard else None
     if "levels" not in metadata.training:
         raise ValueError(
             "model metadata has no per-level calibration; retrain D5"
@@ -71,15 +79,23 @@ def score_beacon(
         )
     calibrators = {
         level: (
-            BenignCalibrator.load(
-                model_dir / f"calibration_{level}_heuristic.npz"
-            ),
-            BenignCalibrator.load(
-                model_dir / f"calibration_{level}_iforest.npz"
-            ),
-            BenignCalibrator.load(
-                model_dir / f"calibration_{level}_novelty.npz"
-            ),
+            (
+                BenignCalibrator.load(
+                    model_dir / f"calibration_{level}_heuristic.npz"
+                ),
+                BenignCalibrator.load(
+                    model_dir / f"calibration_{level}_iforest.npz"
+                ),
+                BenignCalibrator.load(
+                    model_dir / f"calibration_{level}_novelty.npz"
+                ),
+            )
+            if scorecard
+            else (
+                BenignCalibrator.load(
+                    model_dir / f"calibration_{level}_heuristic.npz"
+                ),
+            )
         )
         for level in LEVEL_ORDER
     }
@@ -105,19 +121,26 @@ def score_beacon(
             )
             if not snapshots:
                 continue
-            matrix = iforest_matrix(snapshots)
             ids = [snapshot.snapshot_id for snapshot in snapshots]
             calibrator_heuristic = calibrators[level][0]
-            calibrator_novelty = calibrators[level][2]
-            p_values, beyond_benign_range = combined_component_p_values(
-                calibrators[level],
-                (
-                    heuristic_raw_scores(snapshots),
-                    anomaly_raw(iforest, matrix),
-                    novelty_raw_scores(snapshots),
-                ),
-                ids,
-            )
+            if scorecard:
+                matrix = iforest_matrix(snapshots)
+                calibrator_novelty = calibrators[level][2]
+                p_values, beyond_benign_range = combined_component_p_values(
+                    calibrators[level],
+                    (
+                        heuristic_raw_scores(snapshots),
+                        anomaly_raw(iforest, matrix),
+                        novelty_raw_scores(snapshots),
+                    ),
+                    ids,
+                )
+            else:
+                calibrator_novelty = None
+                p_values = calibrator_heuristic.p_values(
+                    heuristic_raw_scores(snapshots), ids
+                )
+                beyond_benign_range = None
             rows = score_rows(
                 calibrator_heuristic,
                 p_values,
@@ -127,21 +150,17 @@ def score_beacon(
             )
 
             for snapshot, row in zip(snapshots, rows):
+                components = {
+                    "heuristic": beacon_contributions(snapshot.features)
+                }
+                ranges = {"heuristic": calibrator_heuristic.raw_range}
+                if calibrator_novelty is not None:
+                    components["novelty"] = beacon_novelty_contributions(
+                        snapshot.features
+                    )
+                    ranges["novelty"] = calibrator_novelty.raw_range
                 contribution = contribution_vector(
-                    component_contributions(
-                        {
-                            "heuristic": beacon_contributions(
-                                snapshot.features
-                            ),
-                            "novelty": beacon_novelty_contributions(
-                                snapshot.features
-                            ),
-                        },
-                        {
-                            "heuristic": calibrator_heuristic.raw_range,
-                            "novelty": calibrator_novelty.raw_range,
-                        },
-                    ),
+                    component_contributions(components, ranges),
                     BEACON_FEATURE_NAMES,
                 )
                 events.append(

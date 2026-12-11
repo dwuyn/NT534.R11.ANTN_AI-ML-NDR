@@ -138,7 +138,7 @@ def test_build_beacon_snapshots_entity_and_min_events() -> None:
     assert entity.dst_ip == "10.0.0.2"
     assert entity.dst_port == 443
     assert entity.proto == "tcp"
-    assert snapshots[0].feature_set_version == "v0.3.0"
+    assert snapshots[0].feature_set_version == "v0.4.0"
     assert snapshots[0].window.size_sec == 900
 
 
@@ -188,7 +188,10 @@ def test_perfect_beacon_scores_one(baseline: BaselineProfile) -> None:
     )
     assert f["ts_skew"] == pytest.approx(1.0) and f["ts_madm"] == pytest.approx(1.0)
     assert f["ts_conn"] == pytest.approx(1.0) and f["ds_madm"] == pytest.approx(1.0)
-    assert raw_score(beacon_contributions(f)) == pytest.approx(1.0)
+    assert f["ds_smallness"] == pytest.approx(1.0 - 512 / 65535)
+    assert raw_score(beacon_contributions(f)) == pytest.approx(
+        0.7 + 0.3 * (1.0 + 1.0 + (1.0 - 512 / 65535)) / 3.0
+    )
 
 
 def test_jittered_beacon_below_perfect(baseline: BaselineProfile) -> None:
@@ -196,3 +199,52 @@ def test_jittered_beacon_below_perfect(baseline: BaselineProfile) -> None:
         records_jitter(60.0, 0.5, n=60, seed=1), baseline, 0.0, window_sec=3600
     )
     assert 0.3 < raw_score(beacon_contributions(f)) < 1.0
+
+
+def test_ds_uses_both_directions_and_smallness(
+    baseline: BaselineProfile,
+) -> None:
+    records = [
+        _conn(
+            index * 60.0,
+            f"R{index}",
+            100,
+            resp_bytes=2000 if index % 2 else 800,
+        )
+        for index in range(10)
+    ]
+    features = compute_beacon_features(records, baseline, 0.0, window_sec=900)
+    sizes = sorted(100 + (2000 if index % 2 else 800) for index in range(10))
+    center = (sizes[4] + sizes[5]) / 2.0
+    mad = sorted(abs(size - center) for size in sizes)
+    expected_mad = (mad[4] + mad[5]) / 2.0
+    assert features["ds_madm"] == pytest.approx(
+        1.0 - min(1.0, expected_mad / 32.0)
+    )
+    assert features["ds_smallness"] == pytest.approx(
+        1.0 - min(1.0, center / 65535.0)
+    )
+    expected_share = sum(
+        100 / (100 + (2000 if index % 2 else 800)) for index in range(10)
+    ) / 10.0
+    assert features["orig_share"] == pytest.approx(expected_share)
+
+
+def test_acf_peak_survives_jitter(baseline: BaselineProfile) -> None:
+    features = compute_beacon_features(
+        records_jitter(60.0, 0.1, n=50, seed=3),
+        baseline,
+        0.0,
+        window_sec=3600,
+    )
+    assert features["n_periods"] >= 40
+    assert features["acf_peak"] >= 0.35
+    assert features["acf_multi"] >= 1
+
+
+def test_ts_conn_requires_window_coverage(baseline: BaselineProfile) -> None:
+    records = [_conn(index * 10.0, f"B{index}", 100) for index in range(8)]
+    features = compute_beacon_features(records, baseline, 0.0, window_sec=900)
+    expected_coverage = 70.0 / (900.0 - 10.0)
+    assert features["coverage"] == pytest.approx(expected_coverage)
+    assert features["ts_conn"] == pytest.approx(expected_coverage)

@@ -265,3 +265,34 @@ def test_recalibrate_d5_round_trip_loads_every_level_calibrator(
             BenignCalibrator.load(
                 tmp_path / "d5-out" / f"calibration_{level}_{component}.npz"
             )
+
+
+def test_recalibrate_d5_heuristic_only_round_trip(tmp_path: Path) -> None:
+    from ndr.beacon.train import train_beacon
+    from ndr.splits import ordered_split
+    from ndr.synth.beacon import generate_beacon_corpus
+
+    corpus = tmp_path / "beacon"
+    model = tmp_path / "model-d5-heuristic"
+    generate_beacon_corpus(corpus, seed=7, benign_runs=10, attack_runs=6)
+    train_beacon(
+        ordered_split(corpus),
+        model,
+        fp_budget_per_day=1000.0,
+        scorer="heuristic",
+    )
+    target = _target_dirs(corpus)
+
+    metadata = recalibrate_model(
+        model, target, tmp_path / "d5-heuristic-out", fp_budget_per_day=1000.0
+    )
+
+    assert metadata.scorer == "heuristic"
+    assert not (tmp_path / "d5-heuristic-out" / "iforest.joblib").exists()
+    for level in ("suspicion", "confirmed"):
+        BenignCalibrator.load(
+            tmp_path / "d5-heuristic-out" / f"calibration_{level}_heuristic.npz"
+        )
+        assert not (
+            tmp_path / "d5-heuristic-out" / f"calibration_{level}_iforest.npz"
+        ).exists()

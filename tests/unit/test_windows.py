@@ -9,7 +9,12 @@ from ndr.features.beacon import build_beacon_snapshots
 from ndr.features.brute import AuthRecord, group_auth_windows
 from ndr.features.conn import build_snapshots, compute_conn_features
 from ndr.features.scan import build_scan_snapshots, compute_scan_features
-from ndr.features.windows import group_windows, window_starts
+from ndr.features.windows import (
+    group_host_pair_windows,
+    group_windows,
+    record_window_starts,
+    window_starts,
+)
 from ndr.zeek import ConnRecord
 
 BASE_TS = 1_700_000_000.0
@@ -196,3 +201,62 @@ def test_conn_default_min_events_is_one_and_features_are_finite(
     )
     features = compute_conn_features(single, baseline)
     assert all(math.isfinite(value) for value in features.values())
+
+
+def _reference_host_pair_windows(
+    records: list[ConnRecord], window_sec: int, hop_sec: int, min_events: int
+):
+    buckets: dict[tuple, list[ConnRecord]] = {}
+    for record in records:
+        for start in record_window_starts(record.ts, window_sec, hop_sec):
+            key = (start, record.orig_h, record.resp_h, record.resp_p, record.proto)
+            buckets.setdefault(key, []).append(record)
+    for key in sorted(buckets):
+        if len(buckets[key]) < min_events:
+            continue
+        yield key, sorted(buckets[key], key=lambda record: (record.ts, record.uid))
+
+
+def test_group_host_pair_windows_matches_full_bucketing_after_pruning() -> None:
+    """Bounded pair grouping must reproduce the swept buckets exactly.
+
+    Scanning traffic creates one (pair, start) bucket per record; the old
+    implementation materialised all of them before dropping the buckets below
+    ``min_events``. Grouping by pair first must yield the same windows, with
+    the same records and order, so D5 features and reservoir samples do not
+    change.
+    """
+
+    records: list[ConnRecord] = []
+    for index in range(40):  # scan-like: a fresh destination per record
+        records.append(
+            _conn(
+                BASE_TS + index * 20.0,
+                f"S{index}",
+                dst=f"10.9.0.{index}",
+                port=23,
+            )
+        )
+    for index in range(20):  # two busy host pairs with sliding windows
+        records.append(
+            _conn(BASE_TS + index * 30.0, f"A{index}", dst="10.0.0.5", port=443)
+        )
+        records.append(
+            _conn(BASE_TS + index * 45.0, f"B{index}", dst="10.0.0.6", port=8080)
+        )
+
+    expected = list(
+        _reference_host_pair_windows(records, 900, 300, 8)
+    )
+    actual = list(group_host_pair_windows(records, 900, 300, min_events=8))
+
+    assert len(actual) < len(
+        list(_reference_host_pair_windows(records, 900, 300, 1))
+    )
+    assert [
+        (key.start_ts, key.src_ip, key.dst_ip, key.dst_port, key.proto)
+        for key, _ in actual
+    ] == [key for key, _ in expected]
+    assert [[record.uid for record in bucket] for _, bucket in actual] == [
+        [record.uid for record in bucket] for _, bucket in expected
+    ]

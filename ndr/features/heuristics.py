@@ -42,13 +42,19 @@ def brute_contributions(f: Mapping[str, float]) -> dict[str, float]:
 
 
 def beacon_contributions(f: Mapping[str, float]) -> dict[str, float]:
-    """D5 terms: timing features weight 0.7/3 each, size features 0.3/2 each."""
+    """D5 terms: timing features weight 0.7/3 each, size features 0.3/3 each.
+
+    The size triad completes RITA's data-size score: ``ds_smallness``
+    separates small C2 check-ins from large backup/update flows, while
+    ``ds_skew`` and ``ds_madm`` measure payload regularity.
+    """
     return {
         "ts_skew": (BEACON_TIME_WEIGHT / 3.0) * f["ts_skew"],
         "ts_madm": (BEACON_TIME_WEIGHT / 3.0) * f["ts_madm"],
         "ts_conn": (BEACON_TIME_WEIGHT / 3.0) * f["ts_conn"],
-        "ds_skew": (BEACON_SIZE_WEIGHT / 2.0) * f["ds_skew"],
-        "ds_madm": (BEACON_SIZE_WEIGHT / 2.0) * f["ds_madm"],
+        "ds_skew": (BEACON_SIZE_WEIGHT / 3.0) * f["ds_skew"],
+        "ds_madm": (BEACON_SIZE_WEIGHT / 3.0) * f["ds_madm"],
+        "ds_smallness": (BEACON_SIZE_WEIGHT / 3.0) * f["ds_smallness"],
     }
 
 

@@ -4,6 +4,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from ndr.audit import DETECTORS, DetectorSpec, run_audit
@@ -776,3 +777,70 @@ def test_probe_normalizer_uses_subset_columns_not_prefixes() -> None:
         extracted_probe["sets"]["raw"]["roc_auc"], abs=1e-6
     )
     assert probe["sets"]["behavioral"]["roc_auc"] < 0.8
+
+
+def test_detector_spec_d5_components_and_learned_features() -> None:
+    from ndr.features.beacon import (
+        BEACON_IFOREST_FEATURES,
+        BEACON_LEVELS,
+    )
+
+    spec = DETECTORS["D5"]
+    assert spec.components == 3
+    assert spec.learned == "iforest"
+    assert spec.learned_features == BEACON_IFOREST_FEATURES
+    assert set(BEACON_LEVELS) == {"suspicion", "confirmed"}
+
+
+def test_audit_confirmed_level_only_for_d5(tmp_path: Path) -> None:
+    corpus = _corpus(tmp_path / "runs")
+    report = run_audit(
+        "D5",
+        [corpus],
+        tmp_path / "audit",
+        folds=2,
+        seed=7,
+        fp_budget_per_day=50.0,
+        max_windows_per_run=5000,
+        level="confirmed",
+    )
+    assert report["level"] == "confirmed"
+    assert report["window_seconds"] == 3600
+    assert report["calibration_components"] == 3
+    assert report["name"].endswith("[confirmed]")
+    assert "suspicion" not in report["name"]
+    markdown = (tmp_path / "audit" / "audit.md").read_text(encoding="utf-8")
+    assert "p-value floor m=3" in markdown
+    with pytest.raises(ValueError):
+        run_audit(
+            "D2",
+            [corpus],
+            tmp_path / "audit-d2",
+            folds=2,
+            fp_budget_per_day=50.0,
+            level="confirmed",
+        )
+
+
+def test_probe_uses_learned_feature_subset() -> None:
+    from ndr.audit import _probe_sets
+
+    sets = _probe_sets(DETECTORS["D5"])
+    assert sets["learned"] == (DETECTORS["D5"].learned_features, False)
+
+
+def test_macro_ovr_auc_ignores_absent_environments() -> None:
+    from ndr.audit import _macro_ovr_auc
+
+    encoded = np.asarray([0, 1, 0, 1])
+    scores = np.asarray(
+        [
+            [0.90, 0.05, 0.05],
+            [0.10, 0.80, 0.10],
+            [0.80, 0.10, 0.10],
+            [0.20, 0.70, 0.10],
+        ]
+    )
+    # Environment 2 never appears in the test fold; its score column must not
+    # make the macro one-vs-rest AUC fail.
+    assert _macro_ovr_auc(encoded, scores) == pytest.approx(1.0)
