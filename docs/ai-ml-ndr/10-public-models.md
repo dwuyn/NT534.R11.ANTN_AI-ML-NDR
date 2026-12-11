@@ -121,15 +121,15 @@ uv run ndr infer --runs <run dirs> --models models-target --workdir <out>
   = 19.55/ngày** (trước khi lọc origin là 137, gồm traffic attack run); alert-level 0 vì
   D1 không nằm trong `ALERT_RULES`. Không dùng làm `base` hay claim năng lực triển khai.
 - **D2** recall report 1.000 chỉ đúng family Mirai (IoT-23 48/49); artifact cuối 3/3,
-  1.12 FP/ngày trên 1.790 ngày benign. Không có masscan/zmap, scan chậm, scan phân tán;
-  TRW live chỉ có lookback 4 200 s.
+  CIC benign **12.915 FP/ngày** (2 alert / 0.1549 ngày), các nguồn benign khác 0. Không
+  có masscan/zmap, scan chậm, scan phân tán; TRW live chỉ có lookback 4 200 s.
 - **D3** calibration suy biến: benign CIC có 0 failed auth; artifact cuối 3/3 run nhưng
   FP/recall do guard `auth_fail_count ≥ 5` quyết định, 0 FP/ngày với CI 0–23.82. Cần
   benign đích có auth thật để calibrate.
 - **D4** FP/ngày bị giới hạn bởi calibration (block calibration không có executable
-  benign): **20.20 alert/ngày** (CI 5.50–51.72; detector-level 25.25); 1 alert
-  attack-unmatched; recall report 0.875, miss các run không có HTTP. HTTPS không giải mã
-  thì mù.
+  benign): Friday downloads **92.654 alert/ngày** (CI 25.25–237.23, ≈3.9× ngân sách 24),
+  CIC block 0 (detector-level gộp 25.25); 1 alert attack-unmatched; recall report 0.875,
+  miss các run không có HTTP. HTTPS không giải mã thì mù.
 - **D5** recall report 0.538 (7/13 run sau khi gộp CIC bot) và alert-level **32.29
   FP/ngày** (CI 10.48–75.35; detector-level 38.74); 6 alert attack-unmatched báo riêng:
   2 web traffic benign của workstation Friday (bị loại khỏi FP/ngày, nên con số hơi

@@ -644,13 +644,19 @@ def _write_evaluation(
     for detector, entry in evaluation["detectors"].items():
         recall = entry["run_recall"]
         fp = entry["alert_fp_per_day"]
+        if fp.get("per_source_authoritative"):
+            fp_cell = f"{fp['count']} (blended — not for use; see per-source)"
+        else:
+            fp_cell = (
+                f"{fp['count']} "
+                f"({_format_ci(fp['value'], fp['ci_low'], fp['ci_high'])})"
+            )
         lines.append(
             f"| {detector} | {entry['model']} | {len(entry['runs'])} | "
             f"{entry['report_days']:.4f} | "
             f"{recall['detected']}/{recall['total']} "
             f"({_format_ci(recall['value'], recall['ci_low'], recall['ci_high'])}) | "
-            f"{fp['count']} "
-            f"({_format_ci(fp['value'], fp['ci_low'], fp['ci_high'])}) |"
+            f"{fp_cell} |"
         )
     for detector, entry in evaluation["detectors"].items():
         lines.extend(
@@ -659,6 +665,25 @@ def _write_evaluation(
                 f"## {detector} — {entry['model']}",
                 "",
                 f"Audit doc: `{entry.get('audit_doc', '—')}`",
+                "",
+                "| benign source | alerts | days | FP/ngày (95% CI) |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for source, payload in entry.get("benign_fp_by_source", {}).items():
+            low = payload.get("ci_low")
+            high = payload.get("ci_high")
+            interval = (
+                f" ({_format_ci(payload['per_day'], low, high)})"
+                if low is not None and high is not None
+                else ""
+            )
+            lines.append(
+                f"| {source} | {payload['alerts']} | {payload['days']:.4f} | "
+                f"{payload['per_day']:.3f}{interval} |"
+            )
+        lines.extend(
+            [
                 "",
                 "| variant | detected | total |",
                 "|---|---:|---:|",
@@ -809,6 +834,67 @@ def _validate_split(
             f"{config.path}: report split needs at least one benign run to "
             "define FP/day"
         )
+
+
+def enrich_benign_sources(
+    evaluations: dict,
+    configs: dict[str, PublicConfig],
+    runs_root: Path,
+) -> None:
+    """Complete per-source benign FP counts for aggregated partial builds.
+
+    Legacy partial evals may lack ``benign_fp_by_source``; a single-source
+    split can be derived from the blended count, and a multi-source split with
+    zero alerts has all-zero sources. A multi-source split with nonzero alerts
+    but no attribution is ambiguous and must fail instead of reporting zeros.
+    """
+
+    for detector, config in configs.items():
+        evaluation = evaluations[detector]
+        grouped: dict[str, list[GroundTruthRun]] = {}
+        for entry in config.report:
+            run_dir = runs_root / entry
+            run = GroundTruthRun.model_validate_json(
+                (run_dir / "run.json").read_text(encoding="utf-8")
+            )
+            if run.kind == "benign":
+                grouped.setdefault(run.source or "unknown", []).append(run)
+        if not grouped:
+            continue
+        existing = evaluation.get("benign_fp_by_source", {})
+        if not existing and len(grouped) > 1:
+            if evaluation["alert_fp_per_day"]["count"] > 0:
+                raise ValueError(
+                    f"{detector}: multi-source report split without per-source "
+                    "FP counts; rebuild this detector before assembling"
+                )
+            existing = {source: {"alerts": 0} for source in grouped}
+        elif not existing:
+            source = next(iter(grouped))
+            existing = {source: {"alerts": evaluation["alert_fp_per_day"]["count"]}}
+        for source, runs in sorted(grouped.items()):
+            days = observed_days(runs)
+            item = existing.setdefault(source, {"alerts": 0})
+            count = item.get("alerts", 0)
+            low, high = (
+                poisson_rate_interval(count, days) if days > 0 else (0.0, 0.0)
+            )
+            item.update(
+                {
+                    "alerts": count,
+                    "days": days,
+                    "per_day": count / days if days > 0 else 0.0,
+                    "ci_low": low,
+                    "ci_high": high,
+                }
+            )
+        evaluation["benign_fp_by_source"] = existing
+        if len(grouped) > 1:
+            evaluation["alert_fp_per_day"]["per_source_authoritative"] = True
+            evaluation["alert_fp_per_day"]["note"] = (
+                "multi-source report split; use benign_fp_by_source, the blended "
+                "rate is not for use"
+            )
 
 
 def train_public_models(

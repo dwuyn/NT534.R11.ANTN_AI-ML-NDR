@@ -569,6 +569,43 @@ def test_decision_rejects_a_volume_dependent_learned_win() -> None:
     assert decision["recommendation"] == "heuristic"
 
 
+def test_log_coverage_warning_keeps_the_source_benign_role(
+    tmp_path: Path,
+) -> None:
+    from ndr.audit import _assign_roles, _load_entries
+    from ndr.contracts import GroundTruthRun
+
+    run_dir = tmp_path / "runs" / "benign-0"
+    run_dir.mkdir(parents=True)
+    run = GroundTruthRun(
+        run_id="benign-0",
+        scenario="test",
+        kind="benign",
+        variant="benign",
+        start_ts=_utc(BASE_TS),
+        end_ts=_utc(BASE_TS + HOUR),
+        source="src",
+        tool="test",
+    )
+    (run_dir / "run.json").write_text(run.model_dump_json(), encoding="utf-8")
+    (run_dir / "conn.jsonl").write_text(
+        "".join(
+            json.dumps({"ts": BASE_TS + index * 10, "uid": f"c{index}"}) + "\n"
+            for index in range(360)
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "smb_files.jsonl").write_text(
+        '{"ts": 1800000001.0, "uid": "s1"}\n', encoding="utf-8"
+    )
+
+    entries = _load_entries([tmp_path / "runs"])
+    roles = _assign_roles(entries, "D6")
+
+    assert entries[0].flags == ()
+    assert roles["src"]["benign_role"] is True
+
+
 def test_qc_flags_are_found_in_a_parent_qc_json(tmp_path: Path) -> None:
     from ndr.audit import _qc_flag_map
     from ndr.contracts import GroundTruthRun

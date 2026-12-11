@@ -16,62 +16,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from ndr.contracts import GroundTruthRun, ModelMetadata  # noqa: E402
-from ndr.evaluation import poisson_rate_interval  # noqa: E402
-from ndr.splits import observed_days  # noqa: E402
+from ndr.contracts import ModelMetadata  # noqa: E402
 from ndr.public_models import (  # noqa: E402
     DETECTOR_MODELS,
     _git_commit,
     _write_card,
     _write_evaluation,
     _write_sha256sums,
+    enrich_benign_sources,
     load_public_configs,
     read_audit_doc,
 )
-
-
-def _enrich_benign_sources(
-    evaluations: dict, configs_dir_configs, runs_root: Path
-) -> None:
-    for detector, config in configs_dir_configs.items():
-        evaluation = evaluations[detector]
-        grouped: dict[str, list[GroundTruthRun]] = {}
-        for entry in config.report:
-            run_dir = runs_root / entry
-            run = GroundTruthRun.model_validate_json(
-                (run_dir / "run.json").read_text(encoding="utf-8")
-            )
-            if run.kind == "benign":
-                grouped.setdefault(run.source or "unknown", []).append(run)
-        if not grouped:
-            continue
-        existing = evaluation.get("benign_fp_by_source", {})
-        if len(grouped) == 1 and not existing:
-            source = next(iter(grouped))
-            existing = {source: {"alerts": evaluation["alert_fp_per_day"]["count"]}}
-        for source, runs in sorted(grouped.items()):
-            days = observed_days(runs)
-            item = existing.setdefault(source, {"alerts": 0})
-            count = item.get("alerts", 0)
-            low, high = (
-                poisson_rate_interval(count, days) if days > 0 else (0.0, 0.0)
-            )
-            item.update(
-                {
-                    "alerts": count,
-                    "days": days,
-                    "per_day": count / days if days > 0 else 0.0,
-                    "ci_low": low,
-                    "ci_high": high,
-                }
-            )
-        evaluation["benign_fp_by_source"] = existing
-        if len(grouped) > 1:
-            evaluation["alert_fp_per_day"]["per_source_authoritative"] = True
-            evaluation["alert_fp_per_day"]["note"] = (
-                "multi-source report split; use benign_fp_by_source, the blended "
-                "rate is not for use"
-            )
 
 
 def assemble(
@@ -100,7 +55,7 @@ def assemble(
         shutil.copytree(partial / "cards", out / "cards", dirs_exist_ok=True)
 
     configs = load_public_configs(configs_dir)
-    _enrich_benign_sources(evaluations, configs, runs_root)
+    enrich_benign_sources(evaluations, configs, runs_root)
     _write_evaluation(
         out, {"created_at": created_at, "detectors": evaluations}, created_at
     )

@@ -368,6 +368,45 @@ def test_select_configs_returns_only_requested_detectors() -> None:
     assert [config.detector for config in selected] == ["D2", "D7"]
 
 
+def test_enrich_benign_sources_rejects_an_unattributed_split(
+    tmp_path: Path,
+) -> None:
+    from ndr.contracts import GroundTruthRun
+    from ndr.public_models import PublicConfig, enrich_benign_sources
+
+    runs_root = tmp_path / "runs"
+    for name, source in (("r0", "src-a"), ("r1", "src-b")):
+        run_dir = runs_root / name
+        run_dir.mkdir(parents=True)
+        run = GroundTruthRun(
+            run_id=name,
+            scenario="test",
+            kind="benign",
+            variant=source,
+            start_ts=datetime(2026, 1, 1, tzinfo=UTC),
+            end_ts=datetime(2026, 1, 2, tzinfo=UTC),
+            source=source,
+            tool="test",
+        )
+        (run_dir / "run.json").write_text(run.model_dump_json(), encoding="utf-8")
+    config = PublicConfig(
+        detector="D7",
+        scorer="heuristic",
+        fp_budget_per_day=24.0,
+        min_events=10,
+        train=("r0",),
+        calibration=("r0",),
+        report=("r0", "r1"),
+        notes="",
+        path=Path("D7.json"),
+        sha256="0",
+    )
+    evaluations = {"D7": {"alert_fp_per_day": {"count": 2}}}
+
+    with pytest.raises(ValueError, match="without per-source FP counts"):
+        enrich_benign_sources(evaluations, {"D7": config}, runs_root)
+
+
 def test_train_public_models_requires_all_detectors_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
