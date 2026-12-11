@@ -69,9 +69,17 @@ LAB_LOG_FILENAMES = {
     "eve": ("eve.json", "eve.json.gz"),
 }
 LAB_ATTACK_SCENARIOS = frozenset(
-    {"port_scan", "brute_force", "c2_beaconing", "dns_tunneling"}
+    {
+        "port_scan",
+        "brute_force",
+        "c2_beaconing",
+        "lateral_movement",
+        "dns_tunneling",
+    }
 )
-LAB_SUPPORTED_DETECTORS = frozenset({"D1", "D2", "D3", "D5", "D7"})
+# D6 runs are accepted for preparation/labelling; D6 model training is wired in
+# Task 8 (LAB_MODEL_DIRS/trainers stay unchanged here).
+LAB_SUPPORTED_DETECTORS = frozenset({"D1", "D2", "D3", "D5", "D6", "D7"})
 LAB_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 LAB_MODEL_DIRS = {
     "D1": "anomaly",
@@ -136,7 +144,7 @@ def load_lab_manifest(path: Path) -> list[GroundTruthRun]:
         if run.kind == "attack" and run.scenario not in LAB_ATTACK_SCENARIOS:
             raise ValueError(
                 f"{run.run_id}: unsupported lab attack scenario "
-                f"{run.scenario!r}; D4/D6 are out of lab scope"
+                f"{run.scenario!r}"
             )
         for detector in run.expected_detection:
             if detector not in LAB_SUPPORTED_DETECTORS:

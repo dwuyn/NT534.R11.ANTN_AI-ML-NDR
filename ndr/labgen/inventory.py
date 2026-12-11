@@ -39,11 +39,6 @@ EXPECTED_GUESTS: dict[int, tuple[str, str]] = {
 }
 EXPECTED_GUESTS[REPLAY_VMID] = (REPLAY_NAME, "pct")
 
-# The two guests that define the topology itself: the target LAN and the SMB
-# host. The remaining guests are created by ``bootstrap.sh``; they are still
-# parsed and checked when present, and reported in ``missing`` so the
-# bootstrap gate can require the full set.
-GATE_GUESTS = frozenset({"ndr-victim", "ndr-win"})
 
 
 def _run(command: str) -> str:
@@ -139,9 +134,7 @@ def inventory(*, runner: Callable[[str], str] = _run) -> dict[str, Any]:
         if entry["status"] != "running":
             problems.append(f"{expected_name} ({vmid}) is {entry['status']}")
 
-    problems.extend(
-        f"{name} is missing" for name in missing if name in GATE_GUESTS
-    )
+    problems.extend(f"{name} is missing" for name in missing)
 
     return {
         "bridges": [

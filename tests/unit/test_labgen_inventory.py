@@ -26,12 +26,19 @@ def test_inventory_reports_missing_windows_and_bridge():
 
 
 def test_inventory_ok_when_topology_complete():
-    outputs = {
-        "pct list": PCT,
-        "qm list": QM + "400 ndr-win running 4096 40.00 2\n",
-        "ip -br a": "vmbr1 UP 10.77.0.1/24\nvmbr2 UP 10.88.0.1/24\n",
-    }
+    outputs = {"pct list": FULL_PCT, "qm list": FULL_QM, "ip -br a": BRIDGES}
     assert inventory(runner=lambda cmd: outputs[cmd])["ok"] is True
+
+
+def test_inventory_reports_missing_client_containers():
+    pct = "\n".join(FULL_PCT.splitlines()[:3]) + "\n"  # victim + attacker only
+    outputs = {"pct list": pct, "qm list": FULL_QM, "ip -br a": BRIDGES}
+    report = inventory(runner=lambda cmd: outputs[cmd])
+    assert report["ok"] is False
+    joined = " ".join(report["problems"])
+    assert "ndr-client1 is missing" in joined
+    assert "ndr-service is missing" in joined
+    assert "ndr-replay is missing" in joined
 
 
 def test_inventory_reports_the_full_topology_and_no_missing_guests():

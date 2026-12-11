@@ -10,12 +10,36 @@ rule-files:
 
 vars:
   address-groups:
-    HOME_NET: "[10.77.0.0/24,10.88.0.0/24]"
+    # Only the LAN is home; the attacker WAN (10.88.0.0/24) is external.
+    HOME_NET: "[10.77.0.0/24]"
     EXTERNAL_NET: "!$HOME_NET"
+    # ET Open rules reference these defaults; define them or 6k+ rules fail
+    # to parse with "Variable ... is not defined".
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    DC_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    AIM_SERVERS: "$EXTERNAL_NET"
   port-groups:
     HTTP_PORTS: "80"
     SHELLCODE_PORTS: "!80"
     SSH_PORTS: "22"
+
+# Captures come from a virtual bridge with offloaded checksums; Zeek is told
+# -C and Suricata must not drop the TCP stream as "invalid checksum".
+stream:
+  checksum-validation: no
+
+pcap-file:
+  checksum-checks: no
 
 outputs:
   - eve-log:

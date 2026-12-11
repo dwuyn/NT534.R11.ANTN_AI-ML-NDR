@@ -1,4 +1,7 @@
 # Copied from qth24/NDR commit feb2ed5 sensor/zeek/site/local.zeek on 2026-12-12.
+# Lab-v3 changes: dropped "@load packages" (the zkg JA3 package
+# zeek/salesforce/ja3 is not installed in zeek/zeek:9.0.1), rebased the Intel
+# paths to /usr/local/zeek/share/zeek/site, and load ./lab-redef last.
 # Lab-only copy; thresholds are unchanged. Site-specific redefinitions live
 # in lab-redef.zeek (subnets and lab addresses) and local.zeek (paths).
 redef digest_salt = "Please change this value.";

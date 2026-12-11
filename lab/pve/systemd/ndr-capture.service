@@ -5,9 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/bin/mkdir -p /mnt/hdd-other/ndr-lab/pcap
-# Hourly rotation, keep every file; %% escapes systemd's specifier syntax.
-ExecStart=/usr/bin/tcpdump -i vmbr1 -s 0 -U -G 3600 -w /mnt/hdd-other/ndr-lab/pcap/%%Y%%m%%dT%%H%%M%%S.pcap -Z root
+ExecStart=/usr/local/sbin/ndr-capture.sh
 Restart=always
 RestartSec=10
 

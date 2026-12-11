@@ -95,10 +95,6 @@ def test_load_valid_manifest_sorted(tmp_path: Path) -> None:
             "unsupported lab attack scenario",
         ),
         (
-            _item("lateral", "lateral_movement", expected=["D1"]),
-            "unsupported lab attack scenario",
-        ),
-        (
             _item("d4", "port_scan", expected=["D4"]),
             "unsupported detector",
         ),

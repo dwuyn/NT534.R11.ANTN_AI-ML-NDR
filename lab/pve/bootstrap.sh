@@ -235,10 +235,12 @@ pct exec 201 -- sh -c 'chmod 0755 /opt/ndr-sim/*.py'
 if ! provisioned 201; then
     log "temporary attacker NAT for package installation"
     iptables -t nat -A POSTROUTING -s 10.88.0.0/24 -o vmbr0 -j MASQUERADE
-    trap 'iptables -t nat -D POSTROUTING -s 10.88.0.0/24 -o vmbr0 -j MASQUERADE 2>/dev/null || true' EXIT
+    iptables -I FORWARD 1 -s 10.88.0.0/24 -j ACCEPT
+    trap 'iptables -D FORWARD -s 10.88.0.0/24 -j ACCEPT 2>/dev/null || true; iptables -t nat -D POSTROUTING -s 10.88.0.0/24 -o vmbr0 -j MASQUERADE 2>/dev/null || true' EXIT
     pct push 201 "$SELF_DIR/provision/attacker.sh" /tmp/ndr-attacker.sh
     pct exec 201 -- bash /tmp/ndr-attacker.sh
     mark 201
+    iptables -D FORWARD -s 10.88.0.0/24 -j ACCEPT 2>/dev/null || true
     iptables -t nat -D POSTROUTING -s 10.88.0.0/24 -o vmbr0 -j MASQUERADE 2>/dev/null || true
     trap - EXIT
 fi
@@ -276,7 +278,7 @@ fi
 # --------------------------------------------------------------------------
 # ET Open snapshot (one network-enabled suricata-update run)
 # --------------------------------------------------------------------------
-RULES_DATE=$(date +%Y%m%d)
+RULES_DATE=${RULES_DATE:-$(date +%Y%m%d)}
 RULES_DIR="$RULES_REGISTRY/$RULES_DATE"
 if [ ! -s "$RULES_DIR/suricata.rules" ]; then
     log "fetching ET Open rules snapshot into $RULES_DIR"
@@ -288,12 +290,17 @@ if [ ! -s "$RULES_DIR/suricata.rules" ]; then
         suricata-update --no-test -o /out
 fi
 ln -sfn "$RULES_DIR" "$RULES_REGISTRY/latest"
+printf '%s\n' "$RULES_DATE" > "$RULES_REGISTRY/pinned"
+chown 100000:100000 "$RULES_REGISTRY/pinned"
 
 # --------------------------------------------------------------------------
 # Firewall and capture/timers
 # --------------------------------------------------------------------------
-log "installing firewall and systemd units"
+log "installing firewall, capture and systemd units"
+apt-get install -y -qq tcpslice >/dev/null 2>&1 || true
 install -m 0755 "$SELF_DIR/firewall.sh" /usr/local/sbin/ndr-firewall.sh
+install -m 0755 "$SELF_DIR/capture.sh" /usr/local/sbin/ndr-capture.sh
+install -m 0755 "$SELF_DIR/merge-capture.sh" /usr/local/sbin/ndr-merge-capture.sh
 install -m 0644 "$SELF_DIR/systemd/ndr-capture.service" /etc/systemd/system/
 install -m 0644 "$SELF_DIR/systemd/ndr-firewall.service" /etc/systemd/system/
 install -m 0644 "$SELF_DIR/systemd/ndr-benign@.service" /etc/systemd/system/
