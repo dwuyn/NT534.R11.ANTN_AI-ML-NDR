@@ -29,6 +29,7 @@ import time
 
 LABEL_MAX = 50
 MAX_SIZE = 65536
+DEFAULT_DOMAIN = "exfil.lab"
 
 
 def dns_query(qname, qid):
@@ -40,7 +41,7 @@ def dns_query(qname, qid):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--server", required=True, help="IP of the lab DNS server (Kali)")
-    ap.add_argument("--domain", default="exfil.ndr-lab.test")
+    ap.add_argument("--domain", default=DEFAULT_DOMAIN)
     ap.add_argument("--size", type=int, default=4096)
     ap.add_argument("--rate", type=float, default=5.0, help="queries per second")
     ap.add_argument("--label", type=int, default=LABEL_MAX, help="base32 chars per query")

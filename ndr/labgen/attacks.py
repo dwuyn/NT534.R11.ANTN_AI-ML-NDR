@@ -10,18 +10,20 @@ ground-truth window with the actual measured start/end times.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import random
 import shlex
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ndr.contracts import GroundTruthRun
 from ndr.labgen.benign import (
+    CLIENT_NAMES,
     DAY_SECONDS,
     GUEST_BY_VMID,
     LAB_GUESTS,
@@ -56,7 +58,6 @@ WAN_ATTACKER = LAB_GUESTS["attacker"].address
 LAN_VICTIM = LAB_GUESTS["victim"].address
 LAN_SERVICE = LAB_GUESTS["service"].address
 LAN_WINDOWS = LAB_GUESTS["windows"].address
-CLIENT_NAMES = ("client1", "client2", "client3")
 CLIENT_IPS = tuple(LAB_GUESTS[name].address for name in CLIENT_NAMES)
 HORIZONTAL_TARGETS = (
     LAN_VICTIM,
@@ -71,6 +72,8 @@ LAB_NETWORKS = (
 )
 
 SPLITS = ("train", "calibration", "report")
+SPLIT_VALUES = frozenset({"train", "report"})
+DEFAULT_SPLITS_PATH = Path("configs/lab-v3-splits.json")
 ATTACK_ROOT = Path(
     os.environ.get("NDR_LAB_ATTACK_OUT", "data/lab-v3/attacks")
 )
@@ -148,8 +151,8 @@ VARIANTS: dict[str, tuple[Variant, ...]] = {
             query_interval_sec=30,
             label_length=24,
         ),
-        _variant("D7", "iodine", True, query_interval_sec=10),
-        _variant("D7", "dnscat2", True, query_interval_sec=20),
+        _variant("D7", "iodine", False),
+        _variant("D7", "dnscat2", False),
     ),
 }
 
@@ -179,17 +182,101 @@ def assert_lab_target(ip: str) -> None:
         raise ValueError(f"attack target is outside the lab: {ip!r}")
 
 
-def _split_of(variant: Variant) -> str:
-    return "report" if variant.evasive else "train"
+VARIANT_IDS = frozenset(
+    variant.variant_id
+    for variants in VARIANTS.values()
+    for variant in variants
+)
+
+
+def load_variant_splits(path: Path = DEFAULT_SPLITS_PATH) -> dict[str, str]:
+    """Load ``variant_id -> "train"|"report"`` from the split file.
+
+    The file is authoritative (Task 16 writes it before collection). It must
+    map every registry variant exactly once; a missing file, unknown variant,
+    missing variant or bad split value raises ``ValueError`` so a half-written
+    split can never silently change which runs are collected.
+    """
+
+    path = Path(path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"lab-v3 split file not found: {path}") from None
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: invalid JSON: {exc.msg}") from exc
+    variants = payload.get("variants") if isinstance(payload, dict) else None
+    if not isinstance(variants, dict):
+        raise ValueError(f"{path}: expected an object with a 'variants' object")
+    unknown = sorted(set(variants) - VARIANT_IDS)
+    missing = sorted(VARIANT_IDS - set(variants))
+    if unknown:
+        raise ValueError(f"{path}: unknown variants: {', '.join(unknown)}")
+    if missing:
+        raise ValueError(f"{path}: missing variants: {', '.join(missing)}")
+    splits: dict[str, str] = {}
+    for variant_id, split in variants.items():
+        if split not in SPLIT_VALUES:
+            raise ValueError(f"{path}: {variant_id}: invalid split {split!r}")
+        splits[str(variant_id)] = split
+    return splits
+
+
+def _server_port(run: AttackRun) -> int | None:
+    """CT 201 port a run binds, so runs that share it cannot overlap."""
+
+    if run.detector == "D5":
+        return C2_TLS_PORT if run.variant_id == "beacon_https" else C2_PORT
+    if run.detector == "D7":
+        return 53
+    return None
+
+
+def _serialise_server_runs(
+    runs: list[AttackRun], day_start: float
+) -> list[AttackRun]:
+    """Lay runs that share a CT 201 listener port end to end.
+
+    Each D7 variant binds UDP 53 for its authoritative server; the two plain
+    C2 beacons share TCP 8080. Overlapping those would make the second
+    listener fail to bind, so each port's runs are packed inside working
+    hours instead of trusting independent random starts.
+    """
+
+    groups: dict[int, list[AttackRun]] = {}
+    result: dict[str, AttackRun] = {}
+    for run in runs:
+        port = _server_port(run)
+        if port is None:
+            result[run.variant_id] = run
+        else:
+            groups.setdefault(port, []).append(run)
+
+    for port in sorted(groups):
+        group = sorted(groups[port], key=lambda run: run.start_ts)
+        total = sum(run.end_ts - run.start_ts for run in group)
+        first = group[0].start_ts - day_start
+        offset = min(
+            max(first, BUSINESS[0]),
+            max(BUSINESS[0], BUSINESS[1] - total),
+        )
+        start = day_start + offset
+        for run in group:
+            duration = run.end_ts - run.start_ts
+            result[run.variant_id] = replace(
+                run, start_ts=start, end_ts=start + duration
+            )
+            start += duration
+    return list(result.values())
 
 
 def plan_attacks(*, split: str, day_start: float, seed: int) -> list[AttackRun]:
     """Plan one seeded day of attacks for ``split``.
 
-    ``train`` gets the plain variants and ``report`` the held-out evasive
-    variants, matching the split table in the design spec. Calibration days
-    carry no attacks, so they plan none. Durations are 60-900 s and every run
-    starts inside working hours.
+    The variant-to-split assignment comes from ``configs/lab-v3-splits.json``
+    (``load_variant_splits``); calibration days carry no attacks. Durations are
+    60-900 s, every run starts inside working hours, and runs sharing a
+    CT 201 listener port are serialised.
     """
 
     if split not in SPLITS:
@@ -197,19 +284,22 @@ def plan_attacks(*, split: str, day_start: float, seed: int) -> list[AttackRun]:
     if split == "calibration":
         return []
 
+    splits = load_variant_splits(DEFAULT_SPLITS_PATH)
     rng = random.Random(seed)
     runs: list[AttackRun] = []
     for detector, variants in VARIANTS.items():
         for variant in variants:
-            if _split_of(variant) != split:
+            if splits[variant.variant_id] != split:
                 continue
             duration = round(rng.uniform(MIN_DURATION, MAX_DURATION), 3)
             start_offset = round(rng.uniform(*BUSINESS), 3)
             start_offset = min(start_offset, DAY_SECONDS - duration)
             client = rng.choice(CLIENT_NAMES)
             attacker = LAB_GUESTS[client]
-            if detector in {"D5", "D7"}:
+            if detector == "D5":
                 victim_ip = WAN_ATTACKER
+            elif detector == "D7":
+                victim_ip = LAN_SERVICE
             elif detector == "D6":
                 victim_ip = LAN_WINDOWS
             else:
@@ -231,7 +321,10 @@ def plan_attacks(*, split: str, day_start: float, seed: int) -> list[AttackRun]:
                     },
                 )
             )
-    return sorted(runs, key=lambda run: (run.start_ts, run.detector))
+    runs = _serialise_server_runs(runs, day_start)
+    return sorted(
+        runs, key=lambda run: (run.start_ts, run.detector, run.variant_id)
+    )
 
 
 def _source_guest(run: AttackRun) -> LabGuest:

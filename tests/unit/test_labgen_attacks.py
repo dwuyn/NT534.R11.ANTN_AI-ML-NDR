@@ -13,6 +13,7 @@ import ndr.labgen.attacks as attacks
 from ndr.labgen.attacks import (
     VARIANTS,
     assert_lab_target,
+    load_variant_splits,
     plan_attacks,
     run_attack,
 )
@@ -20,6 +21,27 @@ from ndr.labgen.benign import LAB_GUESTS
 
 CLIENTS = {"10.77.0.11", "10.77.0.12", "10.77.0.13"}
 ATTACKER_BY_ADDRESS = {guest.address: guest.vmid for guest in LAB_GUESTS.values()}
+DEFAULT_VARIANT_SPLITS = {
+    variant.variant_id: ("report" if variant.evasive else "train")
+    for variants in VARIANTS.values()
+    for variant in variants
+}
+
+
+def _write_splits(path, mapping):
+    path.write_text(json.dumps({"variants": mapping}), encoding="utf-8")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def split_file(tmp_path, monkeypatch):
+    """Point every planner call at an explicit, complete split file."""
+
+    path = _write_splits(
+        tmp_path / "lab-v3-splits.json", DEFAULT_VARIANT_SPLITS
+    )
+    monkeypatch.setattr(attacks, "DEFAULT_SPLITS_PATH", path)
+    return path
 
 
 def test_every_detector_has_evasive_variant():
@@ -86,6 +108,69 @@ def test_variant_registry_rows_are_exact():
     assert VARIANTS["D2"][2].params == {"timing": "T1"}
 
 
+def test_only_dns_slow_is_evasive_in_d7():
+    assert {v.variant_id for v in VARIANTS["D7"] if v.evasive} == {"dns_slow"}
+    iodine = next(v for v in VARIANTS["D7"] if v.variant_id == "iodine")
+    dnscat2 = next(v for v in VARIANTS["D7"] if v.variant_id == "dnscat2")
+    assert iodine.evasive is False and iodine.params == {}
+    assert dnscat2.evasive is False and dnscat2.params == {}
+
+
+def test_load_variant_splits_reads_complete_file(tmp_path):
+    path = _write_splits(
+        tmp_path / "splits.json", DEFAULT_VARIANT_SPLITS
+    )
+    assert load_variant_splits(path) == DEFAULT_VARIANT_SPLITS
+
+
+def test_load_variant_splits_rejects_missing_file_and_bad_maps(tmp_path):
+    with pytest.raises(ValueError):
+        load_variant_splits(tmp_path / "absent.json")
+
+    unknown = dict(DEFAULT_VARIANT_SPLITS)
+    unknown["not_a_variant"] = "train"
+    with pytest.raises(ValueError):
+        load_variant_splits(_write_splits(tmp_path / "unknown.json", unknown))
+
+    missing = dict(DEFAULT_VARIANT_SPLITS)
+    missing.pop("dns_slow")
+    with pytest.raises(ValueError):
+        load_variant_splits(_write_splits(tmp_path / "missing.json", missing))
+
+    bad_value = dict(DEFAULT_VARIANT_SPLITS)
+    bad_value["dns_slow"] = "calibration"
+    with pytest.raises(ValueError):
+        load_variant_splits(_write_splits(tmp_path / "bad.json", bad_value))
+
+    path = tmp_path / "wrong-shape.json"
+    path.write_text(json.dumps({"splits": DEFAULT_VARIANT_SPLITS}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_variant_splits(path)
+
+
+def test_planner_raises_when_split_file_is_absent(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        attacks, "DEFAULT_SPLITS_PATH", tmp_path / "absent.json"
+    )
+    with pytest.raises(ValueError):
+        plan_attacks(split="train", day_start=0.0, seed=5)
+
+
+def test_planner_uses_the_split_file(tmp_path, monkeypatch):
+    mapping = dict(DEFAULT_VARIANT_SPLITS)
+    mapping["dns_slow"] = "train"
+    mapping["dns_fast"] = "report"
+    monkeypatch.setattr(
+        attacks,
+        "DEFAULT_SPLITS_PATH",
+        _write_splits(tmp_path / "custom.json", mapping),
+    )
+    train = {run.variant_id for run in plan_attacks(split="train", day_start=0.0, seed=5)}
+    report = {run.variant_id for run in plan_attacks(split="report", day_start=0.0, seed=5)}
+    assert "dns_slow" in train and "dns_slow" not in report
+    assert "dns_fast" in report and "dns_fast" not in train
+
+
 def test_planner_partitions_plain_train_and_evasive_report():
     train = plan_attacks(split="train", day_start=0.0, seed=5)
     report = plan_attacks(split="report", day_start=0.0, seed=5)
@@ -118,17 +203,45 @@ def test_planner_is_seeded_deterministic_and_inside_working_hours():
         assert ATTACKER_BY_ADDRESS[run.attacker_ip] == run.params["guest"]
 
 
-def test_planner_pairs_attacks_with_the_right_lab_victim():
+def test_planner_pairs_attacks_with_the_right_on_wire_peer():
     runs = plan_attacks(split="train", day_start=0.0, seed=5) + plan_attacks(
         split="report", day_start=0.0, seed=5
     )
     for run in runs:
-        if run.detector in {"D5", "D7"}:
+        if run.detector == "D5":
             assert run.victim_ip == "10.88.0.20"
+        elif run.detector == "D7":
+            assert run.victim_ip == "10.77.0.30"
         elif run.detector == "D6":
             assert run.victim_ip == "10.77.0.40"
         else:
             assert run.victim_ip == "10.77.0.10"
+
+
+def test_server_bound_runs_never_overlap(tmp_path, monkeypatch):
+    mapping = {variant_id: "train" for variant_id in DEFAULT_VARIANT_SPLITS}
+    monkeypatch.setattr(
+        attacks,
+        "DEFAULT_SPLITS_PATH",
+        _write_splits(tmp_path / "all-train.json", mapping),
+    )
+    runs = plan_attacks(split="train", day_start=0.0, seed=5)
+    by_port: dict[int, list[attacks.AttackRun]] = {}
+    for run in runs:
+        if run.detector == "D5":
+            port = 8443 if run.variant_id == "beacon_https" else 8080
+        elif run.detector == "D7":
+            port = 53
+        else:
+            continue
+        by_port.setdefault(port, []).append(run)
+    assert set(by_port) == {8080, 8443, 53}
+    for group in by_port.values():
+        group.sort(key=lambda run: run.start_ts)
+        assert all(
+            left.end_ts <= right.start_ts
+            for left, right in zip(group, group[1:])
+        )
 
 
 def test_beacon_jitter_command_reaches_wan_c2(monkeypatch, tmp_path):
@@ -164,7 +277,9 @@ def test_beacon_jitter_command_reaches_wan_c2(monkeypatch, tmp_path):
     assert run_json["expected_detection"] == ["D5"]
 
 
-def test_dns_slow_queries_resolver_with_short_labels(monkeypatch, tmp_path):
+def test_dns_slow_queries_resolver_with_30s_interval_and_24char_labels(
+    monkeypatch, tmp_path
+):
     captured: list[list[str]] = []
 
     def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
@@ -178,13 +293,16 @@ def test_dns_slow_queries_resolver_with_short_labels(monkeypatch, tmp_path):
         for run in plan_attacks(split="report", day_start=0.0, seed=5)
         if run.variant_id == "dns_slow"
     )
+    assert run.params["query_interval_sec"] == 30
+    assert run.victim_ip == "10.77.0.30"
     run_attack(run)
     script = captured[0][2]
     assert "dns_server.py" in script
     assert "--server 10.77.0.30" in script
     assert "--domain exfil.lab" in script
     assert "--label 24" in script
-    assert "--rate 0.03333333333333333" in script
+    rate = float(script.split("--rate ")[1].split()[0])
+    assert 1 / rate == pytest.approx(30.0)
 
 
 def test_lateral_commands_use_the_password_env(monkeypatch, tmp_path):

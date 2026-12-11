@@ -2,7 +2,8 @@
 # Copied from qth24/NDR commit feb2ed5 (sim/kali/dns_server.py) for the PVE
 # lab. Local changes: --zone selects the authoritative zone (the PVE lab
 # resolves exfil.lab through 10.77.0.30) instead of the hard-coded
-# ndr-lab.test.
+# ndr-lab.test, and the reassembler derives the query labels from that zone so
+# "<seq>-<chunk>.exfil.lab" (a two-label zone) is decoded.
 """NDR lab (NT534) - attacker-side DNS server for the DNS tunneling use case.
 
 CHỈ LÀ MÔ PHỎNG CHO LAB NDR. Minimal UDP DNS server on 0.0.0.0:53 (stdlib only).
@@ -73,14 +74,20 @@ def build_reply(pkt, q, zone=ZONE):
 
 
 class Reassembler:
-    def __init__(self):
+    def __init__(self, zone=ZONE):
+        self.zone = zone.lower().strip(".")
         self.chunks = {}
 
     def add(self, qname):
-        parts = qname.lower().split(".")
-        if len(parts) < 4 or "-" not in parts[0]:
+        name = qname.lower().strip(".")
+        zone = self.zone
+        if not name.endswith("." + zone):
             return None
-        seq, chunk = parts[0].split("-", 1)
+        prefix = name[: -(len(zone) + 1)]
+        # dns_exfil puts <seq>-<chunk> in one label in front of the zone.
+        if "." in prefix or "-" not in prefix:
+            return None
+        seq, chunk = prefix.split("-", 1)
         if not seq.isdigit():
             return None
         self.chunks[int(seq)] = chunk.upper()
@@ -120,20 +127,20 @@ def main():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("0.0.0.0", a.port))
     log(f"dns_server (lab simulation) on 0.0.0.0:{a.port}/udp zone={a.zone} log={LOG}")
-    ra, dirty = Reassembler(), False
+    ra, dirty = Reassembler(a.zone), False
     try:
         while True:
             r, _, _ = select.select([s], [], [], 5)
             if not r:
                 if dirty:
                     log("SUMMARY " + (ra.summary() or "no chunks"))
-                    ra, dirty = Reassembler(), False
+                    ra, dirty = Reassembler(a.zone), False
                 continue
             pkt, addr = s.recvfrom(4096)
             q = parse_query(pkt)
             if not q:
                 continue
-            seq = ra.add(q[2]) if q[2].lower().endswith("." + a.zone) else None
+            seq = ra.add(q[2])
             dirty = dirty or seq is not None
             log(f"src={addr[0]} qtype={q[3]} qname={q[2]} len={len(q[2])}" + (f" seq={seq}" if seq is not None else ""))
             s.sendto(build_reply(pkt, q, a.zone), addr)
