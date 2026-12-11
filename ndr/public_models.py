@@ -103,6 +103,7 @@ SCORERS: dict[str, Callable[..., list]] = dict(DETECTOR_SCORERS)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 DECISION_KEYWORDS = ("quyết định", "decision")
 LIMIT_KEYWORDS = ("hạn chế", "giới hạn", "limit")
+REPORT_KEYWORDS = ("report split", "report-split", "metric report")
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ class AuditDoc:
     path: Path
     decision: str
     limits: str
+    report: str = ""
 
 
 def _sha256_file(path: Path) -> str:
@@ -320,7 +322,7 @@ def _section(text: str, keywords: Sequence[str]) -> str | None:
 
 
 def read_audit_doc(path: Path) -> AuditDoc:
-    """Extract the decision and limitations sections of an audit document."""
+    """Extract the decision, report-split and limitations sections."""
 
     path = Path(path)
     if not path.is_file():
@@ -333,7 +335,10 @@ def read_audit_doc(path: Path) -> AuditDoc:
             "(heading 'Quyết định' or 'Decision')"
         )
     limits = _section(text, LIMIT_KEYWORDS) or ""
-    return AuditDoc(path=path, decision=decision, limits=limits)
+    report = _section(text, REPORT_KEYWORDS) or ""
+    return AuditDoc(
+        path=path, decision=decision, limits=limits, report=report
+    )
 
 
 def _select_configs(
@@ -550,7 +555,11 @@ def _write_card(
     lines.extend(
         [
             "",
-            "## Metric report split",
+            "## Metric report split (audit doc)",
+            "",
+            audit.report or "Xem audit doc.",
+            "",
+            "## Metric report split (public-eval, đo lại trên split report)",
             "",
             "Kết quả `public-eval` trên đúng split report của config; đối chiếu",
             "bảng report split trong audit doc.",

@@ -94,6 +94,10 @@ def _write_audit(audits: Path, detector: str) -> Path:
 
 Nguồn nhỏ.
 
+## 3. Report split
+
+Recall 1/1.
+
 ## 4. Quyết định
 
 **Heuristic.** Bằng chứng nhỏ.
@@ -263,6 +267,7 @@ def test_read_audit_doc_keeps_decision_and_limits(tmp_path: Path) -> None:
     doc = read_audit_doc(path)
     assert "Heuristic" in doc.decision
     assert "Giới hạn nhỏ" in doc.limits
+    assert "Recall 1/1" in doc.report
     assert "Nguồn nhỏ" not in doc.decision
 
 
