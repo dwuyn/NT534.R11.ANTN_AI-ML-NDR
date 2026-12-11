@@ -140,7 +140,8 @@
     "iot-23/iot23-ctu-iot-malware-capture-1-1-partofahorizontalportscan-1525879800",
     "iot-23/iot23-ctu-iot-malware-capture-3-1-partofahorizontalportscan-1526755800",
     "d2/cic-portscan-2",
-    "iot-23/iot23-ctu-iot-malware-capture-36-1-okiru-attack-1545396600"
+    "iot-23/iot23-ctu-iot-malware-capture-36-1-okiru-attack-1545396600",
+    "iot-23/iot23-ctu-iot-malware-capture-36-1-okiru-1545395400"
   ],
   "calibration": [
     "d1/cic-benign-07",
@@ -285,8 +286,7 @@
     "iot-23/iot23-ctu-honeypot-capture-5-1-benign-1537522800",
     "iot-23/iot23-ctu-iot-malware-capture-48-1-c_c-partofahorizontalportscan-1551400200",
     "iot-23/iot23-ctu-iot-malware-capture-48-1-partofahorizontalportscan-1551377400",
-    "iot-23/iot23-ctu-iot-malware-capture-49-1-partofahorizontalportscan-1551383400",
-    "iot-23/iot23-ctu-iot-malware-capture-36-1-okiru-1545395400"
+    "iot-23/iot23-ctu-iot-malware-capture-49-1-partofahorizontalportscan-1551383400"
   ],
-  "notes": "Benign: CIC-IDS-2017 Monday/Tuesday blocks (12 h) + UWF contiguous 10-min buckets (40 h) + university DNS-day capture (4 h) + IoT-23 benign captures. CIC split 6/3/3 h, UWF 20/10/10 h, university 1/1/2 h. UWF buckets yield no D2 window (source <10 conns per 5 min) but keep the benign rarity baseline. Excluded benign: cic-ids-2017-benign-downloads (10 identical copies, QC fail), iot-23 honeypot-capture-4-1 (window_coverage/internal_gap). Calibration is benign-only (the production trainer rejects attack runs there); two attack dev runs previously filed under calibration sit in train as evidence and are ignored by the unsupervised/heuristic fit. Report attacks are held out: the 48/49 captures are duplicate_capture pairs (D2 label kept), 36-okiru duplicate with 36-c_c-heartbeat. Budget 24/day: public benign windows (9 CIC blocks + 2 university hours) cannot resolve 1/day (floor max(2,m)/alpha), a target recalibration restores the deployment budget. UWF runs are 10-min slices; every window is shorter than the 300 s rule at run edges."
+  "notes": "Benign: CIC-IDS-2017 Monday/Tuesday blocks (12 h) + UWF contiguous 10-min buckets (40 h) + university DNS-day capture (4 h) + IoT-23 benign captures. CIC split 6/3/3 h, UWF 20/10/10 h, university 1/1/2 h. UWF buckets yield no D2 window (source <10 conns per 5 min) but keep the benign rarity baseline. Excluded benign: cic-ids-2017-benign-downloads (10 identical copies, QC fail), iot-23 honeypot-capture-4-1 (window_coverage/internal_gap). Calibration is benign-only (the production trainer rejects attack runs there). All attack runs used as design evidence sit in train and are ignored by the unsupervised/heuristic fit: CIC portscan 1/2, IoT-23 Hide-and-Seek capture-1-1, Muhstik capture-3-1, and both Okiru capture-36 slices (1545395400/1545396600). Report attacks are the 48/49 Mirai horizontal captures only, disjoint from train evidence in family and cv_group; the Okiru slice that shares capture-36 with an evidence run is evidence, not report. Budget 24/day: public benign windows (9 CIC blocks + 2 university hours) cannot resolve 1/day (floor max(2,m)/alpha), a target recalibration restores the deployment budget. UWF runs are 10-min slices; every window is shorter than the 300 s rule at run edges."
 }
