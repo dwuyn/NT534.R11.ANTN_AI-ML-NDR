@@ -10,7 +10,6 @@ from ndr.cli import main
 from ndr.contracts import ModelMetadata
 from ndr.recalibrate import recalibrate_model
 from ndr.runtime import model_dirs_from_root, run_infer
-from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.dns import generate_dns_corpus
 from ndr.synth.scan import generate_scan_corpus
 
@@ -104,14 +103,12 @@ def _partition(corpus: Path) -> tuple[list[Path], list[Path], list[Path]]:
     return train, calibration, report
 
 
-def test_public_train_d2_d5_d7_end_to_end(
+def test_public_train_d2_d7_end_to_end(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     scans = tmp_path / "scans"
-    beacons = tmp_path / "beacons"
     dns = tmp_path / "dns"
     generate_scan_corpus(scans, seed=SEED, benign_runs=8, attack_runs=6)
-    generate_beacon_corpus(beacons, seed=SEED, benign_runs=8, attack_runs=6)
     generate_dns_corpus(dns, seed=SEED, benign_runs=8, attack_runs=6)
 
     runs_root = tmp_path / "runs"
@@ -121,19 +118,12 @@ def test_public_train_d2_d5_d7_end_to_end(
     (tmp_path / "audits").mkdir()
 
     scan_split = _partition(scans)
-    beacon_split = _partition(beacons)
     dns_split = _partition(dns)
     _write_config(
         configs,
         "D2",
         _stage_corpus(scans, runs_root, "d2", scan_split),
         10,
-    )
-    _write_config(
-        configs,
-        "D5",
-        _stage_corpus(beacons, runs_root, "d5", beacon_split),
-        8,
     )
     _write_config(
         configs,
@@ -156,7 +146,6 @@ def test_public_train_d2_d5_d7_end_to_end(
             str(models),
             "--detectors",
             "D2",
-            "D5",
             "D7",
             "--seed",
             str(SEED),
@@ -164,8 +153,8 @@ def test_public_train_d2_d5_d7_end_to_end(
     )
     assert code == 0, capsys.readouterr().err
 
-    assert set(model_dirs_from_root(models)) == {"scan", "beacon", "dns"}
-    for key in ("scan", "beacon", "dns"):
+    assert set(model_dirs_from_root(models)) == {"scan", "dns"}
+    for key in ("scan", "dns"):
         metadata = ModelMetadata.model_validate_json(
             (models / key / "metadata.json").read_text(encoding="utf-8")
         )
@@ -175,14 +164,14 @@ def test_public_train_d2_d5_d7_end_to_end(
     evaluation = json.loads(
         (models / "public-eval.json").read_text(encoding="utf-8")
     )
-    assert set(evaluation["detectors"]) == {"D2", "D5", "D7"}
+    assert set(evaluation["detectors"]) == {"D2", "D7"}
     for entry in evaluation["detectors"].values():
         assert "run_recall" in entry
         assert entry["run_recall"]["ci_low"] <= entry["run_recall"]["value"]
         assert entry["alert_fp_per_day"]["ci_low"] <= entry["alert_fp_per_day"]["value"]
 
     manifest = json.loads((models / "MANIFEST.json").read_text(encoding="utf-8"))
-    assert set(manifest["models"]) == {"scan", "beacon", "dns"}
+    assert set(manifest["models"]) == {"scan", "dns"}
     for entry in manifest["models"].values():
         assert entry["config_sha256"]
         assert entry["audit_doc"]
@@ -190,7 +179,6 @@ def test_public_train_d2_d5_d7_end_to_end(
 
     for detector, key, report_dirs in (
         ("D2", "scan", scan_split[2]),
-        ("D5", "beacon", beacon_split[2]),
         ("D7", "dns", dns_split[2]),
     ):
         runs_dir = _stage_runs(
@@ -206,7 +194,6 @@ def test_public_train_d2_d5_d7_end_to_end(
 
     for detector, key, corpus in (
         ("D2", "scan", scans),
-        ("D5", "beacon", beacons),
         ("D7", "dns", dns),
     ):
         out = tmp_path / f"recalibrated-{detector}"

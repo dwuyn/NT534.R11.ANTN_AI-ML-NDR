@@ -115,6 +115,7 @@ def _tiny_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
     runs = tmp_path / "runs"
     _write_run(runs, "tiny/benign-train", "tiny-benign-train")
     _write_run(runs, "tiny/benign-calibration", "tiny-benign-calibration")
+    _write_run(runs, "tiny/attack-calibration", "tiny-attack-calibration", kind="attack")
     _write_run(runs, "tiny/benign-report", "tiny-benign-report")
     _write_run(runs, "tiny/attack-report", "tiny-attack-report", kind="attack")
     configs = tmp_path / "configs"
@@ -171,7 +172,7 @@ def _patch_trainers(monkeypatch: pytest.MonkeyPatch, calls: dict) -> None:
                 entry,
                 train=_fake_trainer(
                     model_name,
-                    "heuristic" if scorer == "heuristic" else scorer,
+                    entry.metadata_scorer,
                     calls,
                 ),
             ),
@@ -190,6 +191,13 @@ def test_trainer_table_is_the_single_mapping() -> None:
     assert (
         public_models.DETECTOR_MODELS["D5"] == "beacon"
     ), "D5 keeps the runtime model-dir key"
+    assert dict(PUBLIC_TRAINERS[("D5", "heuristic")].fixed) == {
+        "scorer": "heuristic"
+    }
+    assert PUBLIC_TRAINERS[("D5", "heuristic")].metadata_scorer == "heuristic"
+    assert PUBLIC_TRAINERS[("D7", "lgbm")].metadata_scorer == "lgbm+heuristic"
+    assert PUBLIC_TRAINERS[("D1", "iforest")].fixed_min_events == 1
+    assert PUBLIC_TRAINERS[("D4", "heuristic")].fixed_min_events == 1
 
 
 def test_load_public_configs_records_sha_and_resolves_paths(tmp_path: Path) -> None:
@@ -398,6 +406,96 @@ def test_train_public_models_rejects_a_min_events_mismatch(
     with pytest.raises(ValueError, match="min_events 4.*min_events 99"):
         train_public_models(
             runs, configs, audits, tmp_path / "models", detectors={"D7"}
+        )
+
+
+def test_train_public_models_rejects_fixed_min_events_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, configs, audits = _tiny_tree(tmp_path)
+    _write_config(configs, "D1", scorer="iforest", min_events=2)
+    _write_audit(audits, "D1")
+    _patch_trainers(monkeypatch, {})
+    with pytest.raises(ValueError, match="no min_events setting.*uses 1"):
+        train_public_models(
+            runs, configs, audits, tmp_path / "models", detectors={"D1"}
+        )
+
+
+def test_train_public_models_rejects_a_scorer_the_trainer_lacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, configs, audits = _tiny_tree(tmp_path)
+    _write_config(configs, "D2")
+    _write_audit(audits, "D2")
+    entry = PUBLIC_TRAINERS[("D2", "heuristic")]
+
+    def strict_train(split, out_dir: Path, fp_budget_per_day: float):
+        raise AssertionError("must not train")
+
+    monkeypatch.setitem(
+        PUBLIC_TRAINERS,
+        ("D2", "heuristic"),
+        replace(
+            entry,
+            train=strict_train,
+            fixed=(("scorer", "heuristic"),),
+        ),
+    )
+    with pytest.raises(ValueError, match="scorer='heuristic'.*does not accept"):
+        train_public_models(
+            runs, configs, audits, tmp_path / "models", detectors={"D2"}
+        )
+
+
+def test_train_public_models_rejects_a_wrong_metadata_scorer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, configs, audits = _tiny_tree(tmp_path)
+    _write_config(configs, "D2")
+    _write_audit(audits, "D2")
+    entry = PUBLIC_TRAINERS[("D2", "heuristic")]
+    monkeypatch.setitem(
+        PUBLIC_TRAINERS,
+        ("D2", "heuristic"),
+        replace(
+            entry,
+            train=_fake_trainer("scan_heuristic", "iforest", {}),
+        ),
+    )
+    with pytest.raises(ValueError, match="metadata scorer 'heuristic'.*'iforest'"):
+        train_public_models(
+            runs, configs, audits, tmp_path / "models", detectors={"D2"}
+        )
+
+
+def test_train_public_models_rejects_an_attack_in_calibration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, configs, audits = _tiny_tree(tmp_path)
+    _write_config(
+        configs,
+        "D2",
+        calibration=["tiny/benign-calibration", "tiny/attack-calibration"],
+    )
+    _write_audit(audits, "D2")
+    _patch_trainers(monkeypatch, {})
+    with pytest.raises(ValueError, match="calibration run tiny-attack-calibration"):
+        train_public_models(
+            runs, configs, audits, tmp_path / "models", detectors={"D2"}
+        )
+
+
+def test_train_public_models_rejects_a_report_without_benign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, configs, audits = _tiny_tree(tmp_path)
+    _write_config(configs, "D2", report=["tiny/attack-report"])
+    _write_audit(audits, "D2")
+    _patch_trainers(monkeypatch, {})
+    with pytest.raises(ValueError, match="report split needs at least one benign"):
+        train_public_models(
+            runs, configs, audits, tmp_path / "models", detectors={"D2"}
         )
 
 

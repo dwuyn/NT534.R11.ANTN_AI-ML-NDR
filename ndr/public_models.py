@@ -15,6 +15,7 @@ hashes, calibration summary, audit decision) and ``SHA256SUMS``.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -74,28 +75,68 @@ DEPLOYMENT_NOTE = (
 
 @dataclass(frozen=True)
 class PublicTrainer:
-    """Trainer plus the config-driven keyword arguments it accepts."""
+    """Trainer, the config-driven kwargs it accepts, and the scorer it writes.
+
+    ``fixed`` holds kwargs the chosen scorer requires regardless of config
+    (e.g. D5's heuristic must tell ``train_beacon`` which arm to fit).
+    ``fixed_min_events`` pins trainers that have no ``min_events`` parameter,
+    so a config value can never be silently ignored.
+    """
 
     train: Callable[..., ModelMetadata]
     kwargs: frozenset[str]
+    metadata_scorer: str
+    fixed: tuple[tuple[str, object], ...] = ()
+    fixed_min_events: int | None = None
 
 
 PUBLIC_TRAINERS: dict[tuple[str, str], PublicTrainer] = {
-    ("D1", "iforest"): PublicTrainer(train_anomaly, frozenset({"fp_budget_per_day", "seed"})),
-    ("D2", "heuristic"): PublicTrainer(train_scan, frozenset({"fp_budget_per_day"})),
+    ("D1", "iforest"): PublicTrainer(
+        train_anomaly,
+        frozenset({"fp_budget_per_day", "seed"}),
+        "iforest",
+        fixed_min_events=1,
+    ),
+    ("D2", "heuristic"): PublicTrainer(
+        train_scan,
+        frozenset({"fp_budget_per_day"}),
+        "heuristic",
+        fixed_min_events=10,
+    ),
     ("D3", "heuristic"): PublicTrainer(
-        train_brute, frozenset({"fp_budget_per_day", "min_events"})
+        train_brute,
+        frozenset({"fp_budget_per_day", "min_events"}),
+        "heuristic",
     ),
-    ("D4", "heuristic"): PublicTrainer(train_malware, frozenset({"fp_budget_per_day", "seed"})),
+    ("D4", "heuristic"): PublicTrainer(
+        train_malware,
+        frozenset({"fp_budget_per_day", "seed"}),
+        "heuristic",
+        fixed_min_events=1,
+    ),
     ("D5", "heuristic"): PublicTrainer(
-        train_beacon, frozenset({"fp_budget_per_day", "min_events", "seed"})
+        train_beacon,
+        frozenset({"fp_budget_per_day", "min_events", "seed"}),
+        "heuristic",
+        # BEACON_SCORER_HEURISTIC in the pub-t5 API; defaults to the
+        # three-component scorecard otherwise.
+        fixed=(("scorer", "heuristic"),),
     ),
-    ("D6", "heuristic"): PublicTrainer(train_lateral, frozenset({"fp_budget_per_day", "seed"})),
+    ("D6", "heuristic"): PublicTrainer(
+        train_lateral,
+        frozenset({"fp_budget_per_day", "seed"}),
+        "heuristic",
+        fixed_min_events=3,
+    ),
     ("D7", "heuristic"): PublicTrainer(
-        train_dns_heuristic, frozenset({"fp_budget_per_day", "min_events"})
+        train_dns_heuristic,
+        frozenset({"fp_budget_per_day", "min_events"}),
+        "heuristic",
     ),
     ("D7", "lgbm"): PublicTrainer(
-        train_dns, frozenset({"fp_budget_per_day", "min_events", "seed"})
+        train_dns,
+        frozenset({"fp_budget_per_day", "min_events", "seed"}),
+        "lgbm+heuristic",
     ),
 }
 SCORERS: dict[str, Callable[..., list]] = dict(DETECTOR_SCORERS)
@@ -373,7 +414,37 @@ def _trainer_kwargs(
         kwargs["min_events"] = config.min_events
     if "seed" in entry.kwargs:
         kwargs["seed"] = seed
+    if entry.fixed:
+        parameters = inspect.signature(entry.train).parameters
+        var_keyword = any(
+            parameter.kind is parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        missing = [
+            f"{key}={value!r}"
+            for key, value in entry.fixed
+            if key not in parameters and not var_keyword
+        ]
+        if missing:
+            raise ValueError(
+                f"{config.path}: detector {config.detector} scorer "
+                f"{config.scorer!r} needs {', '.join(missing)}, but "
+                f"{entry.train.__module__}.{entry.train.__qualname__} does not "
+                "accept it; update PUBLIC_TRAINERS against the merged trainer API"
+            )
+        kwargs.update(dict(entry.fixed))
     return kwargs
+
+
+def _check_min_events(config: PublicConfig, entry: PublicTrainer) -> None:
+    if "min_events" in entry.kwargs or entry.fixed_min_events is None:
+        return
+    if config.min_events != entry.fixed_min_events:
+        raise ValueError(
+            f"{config.path}: detector {config.detector} trainer has no "
+            f"min_events setting and uses {entry.fixed_min_events}, but the "
+            f"config says min_events {config.min_events}"
+        )
 
 
 def _train_one(
@@ -384,6 +455,7 @@ def _train_one(
     seed: int,
     audit: AuditDoc,
 ) -> ModelMetadata:
+    _check_min_events(config, entry)
     try:
         metadata = entry.train(
             split, out_dir=model_dir, **_trainer_kwargs(entry, config, seed)
@@ -395,6 +467,13 @@ def _train_one(
             f"({exc.name}: need >= {exc.need} benign windows, got {exc.got}); "
             "size the config for the floor instead of skipping the detector"
         ) from exc
+    if metadata.scorer != entry.metadata_scorer:
+        raise ValueError(
+            f"{config.path}: detector {config.detector} scorer "
+            f"{config.scorer!r} must train metadata scorer "
+            f"{entry.metadata_scorer!r}, but {metadata.model_name} wrote "
+            f"{metadata.scorer!r}"
+        )
     reported = metadata.training.get("min_events")
     if reported is not None and int(reported) != config.min_events:
         raise ValueError(
@@ -617,6 +696,30 @@ def _write_sha256sums(out_dir: Path) -> None:
     )
 
 
+def _validate_split(
+    config: PublicConfig,
+    split: RunSplit,
+    cache: dict[Path, GroundTruthRun],
+) -> None:
+    """Reject a split whose roles cannot train/calibrate/evaluate honestly."""
+
+    for section in SECTIONS:
+        for run_dir in getattr(split, section):
+            cache.setdefault(run_dir, _read_run(run_dir))
+    for run_dir in split.calibration:
+        run = cache[run_dir]
+        if run.kind != "benign":
+            raise ValueError(
+                f"{config.path}: calibration run {run.run_id} must be benign, "
+                f"got {run.kind}"
+            )
+    if not any(cache[run_dir].kind == "benign" for run_dir in split.report):
+        raise ValueError(
+            f"{config.path}: report split needs at least one benign run to "
+            "define FP/day"
+        )
+
+
 def train_public_models(
     runs_root: Path,
     configs_dir: Path,
@@ -640,6 +743,13 @@ def train_public_models(
     configs = load_public_configs(configs_dir)
     selected = _select_configs(configs, detectors)
 
+    cache: dict[Path, GroundTruthRun] = {}
+    prepared: list[tuple[PublicConfig, RunSplit]] = []
+    for config in selected:
+        split = build_split(config, runs_root)
+        _validate_split(config, split, cache)
+        prepared.append((config, split))
+
     audits = {
         config.detector: read_audit_doc(audits_dir / f"{config.detector}.md")
         for config in selected
@@ -648,16 +758,14 @@ def train_public_models(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     created_at = datetime.now(UTC).isoformat()
-    cache: dict[Path, GroundTruthRun] = {}
     models: dict[str, dict] = {}
     evaluations: dict[str, dict] = {}
     cards: list[tuple[PublicConfig, ModelMetadata, dict]] = []
 
     with tempfile.TemporaryDirectory(prefix="public-train-") as scratch:
         workdir = Path(scratch)
-        for config in selected:
+        for config, split in prepared:
             detector = config.detector
-            split = build_split(config, runs_root)
             entry = PUBLIC_TRAINERS[(detector, config.scorer)]
             model_dir = out_dir / DETECTOR_MODELS[detector]
             metadata = _train_one(
