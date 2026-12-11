@@ -14,6 +14,7 @@ import math
 import random
 import shlex
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -434,16 +435,17 @@ def _action_guest(action: BenignAction) -> LabGuest:
     return GUEST_BY_VMID[vmid]
 
 
-def action_argv(action: BenignAction, *, timeout: float = 600.0) -> list[str]:
-    """Build the full host argv, prefixing the guest executor.
+def executor_argv(
+    guest: LabGuest, command: Sequence[str], *, timeout: float = 600.0
+) -> list[str]:
+    """Prefix a guest-side ``command`` with its host-side executor.
 
     ``timeout`` bounds the guest-side command. ``qm guest exec`` gets an
-    explicit ``--timeout`` because its 30 s default would cut Windows actions
+    explicit ``--timeout`` because its 30 s default would cut Windows commands
     short, and ``pct exec`` gets ``--keep-env 1`` so the password environment
     variables reach the guest.
     """
 
-    guest = _action_guest(action)
     if guest.executor == "qm":
         return [
             "qm",
@@ -453,7 +455,7 @@ def action_argv(action: BenignAction, *, timeout: float = 600.0) -> list[str]:
             "--timeout",
             str(_qm_timeout(timeout)),
             "--",
-            *_windows_command(action),
+            *command,
         ]
     return [
         "pct",
@@ -462,8 +464,20 @@ def action_argv(action: BenignAction, *, timeout: float = 600.0) -> list[str]:
         "--keep-env",
         "1",
         "--",
-        *_linux_command(action),
+        *command,
     ]
+
+
+def action_argv(action: BenignAction, *, timeout: float = 600.0) -> list[str]:
+    """Build the full host argv, prefixing the guest executor."""
+
+    guest = _action_guest(action)
+    command = (
+        _windows_command(action)
+        if guest.executor == "qm"
+        else _linux_command(action)
+    )
+    return executor_argv(guest, command, timeout=timeout)
 
 
 def _linux_command(action: BenignAction) -> list[str]:
