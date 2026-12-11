@@ -62,6 +62,9 @@ def score_dns(
             model_dir / "calibration_heuristic.npz"
         )
     min_events = int(metadata.training.get("min_events", DNS_MIN_EVENTS))
+    resolvers = tuple(
+        str(host) for host in (metadata.training.get("resolvers") or ())
+    )
 
     events: list[DetectionEvent] = []
     for _, dns_path in discover_runs(input_dir, "dns.jsonl"):
@@ -69,6 +72,7 @@ def score_dns(
             list(iter_dns_jsonl(dns_path)),
             baseline,
             min_events=min_events,
+            resolvers=resolvers,
         )
         if not snapshots:
             continue

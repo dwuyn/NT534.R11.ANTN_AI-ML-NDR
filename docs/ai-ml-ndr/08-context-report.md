@@ -510,7 +510,7 @@ uv run ndr infer \
   --window-minutes 10
 ```
 
-`infer` chỉ score các detector có model dir dưới `--models`; detector thiếu model được ghi trong `summary.json` → `missing_detectors` và không sinh detection file (lab-train có thể chỉ train 5 detector). Với `--raw`, lần chạy đọc lookback `[slice_end − 4200 s, slice_end]` = window D5 confirmed 1 h + slice emit 10 phút, nên window confirmed đầu tiên kết thúc trong slice vẫn có đủ 3600 s dữ liệu; chỉ emit detection có `window.end` trong slice 10 phút `(slice_end − 600 s, slice_end]` để cron không lặp window. `--window-start/--window-end` phải cách nhau đúng `--window-minutes` và cả hai align 600 s.
+`infer` chỉ score các detector có model dir dưới `--models`; detector thiếu model được ghi trong `summary.json` → `missing_detectors` và không sinh detection file (lab-train có thể chỉ train 5 detector). Với `--raw`, lần chạy đọc lookback `[slice_end − 22200 s, slice_end]` = horizon long-window 6 h + slice emit 10 phút, nên window confirmed đầu tiên kết thúc trong slice vẫn có đủ 3600 s dữ liệu và đủ 6 h lịch sử cho feature long-window; chỉ emit detection có `window.end` trong slice 10 phút `(slice_end − 600 s, slice_end]` để cron không lặp window. `--window-start/--window-end` phải cách nhau đúng `--window-minutes` và cả hai align 600 s.
 
 Hoặc:
 

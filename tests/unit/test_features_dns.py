@@ -105,7 +105,7 @@ def test_build_dns_snapshots_drops_small_windows() -> None:
     assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
-    assert snapshot.feature_set_version == "v0.5.1"
+    assert snapshot.feature_set_version == "v0.6.0"
     assert snapshot.entity.type == "host_domain"
     assert snapshot.entity.domain == "example.com"
     assert snapshot.entity.src_ip == "10.0.0.1"

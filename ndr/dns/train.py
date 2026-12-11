@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -60,9 +61,13 @@ def _snapshots_for_run(
     dns_path: Path,
     baseline,
     min_events: int = DNS_MIN_EVENTS,
+    resolvers: Collection[str] = (),
 ) -> list:
     snapshots = build_dns_snapshots(
-        list(iter_dns_jsonl(dns_path)), baseline, min_events=min_events
+        list(iter_dns_jsonl(dns_path)),
+        baseline,
+        min_events=min_events,
+        resolvers=resolvers,
     )
     for snapshot in snapshots:
         snapshot.label = (
@@ -91,6 +96,7 @@ def train_dns(
     seed: int = 42,
     fp_budget_per_day: float = DEFAULT_FP_BUDGET_PER_DAY,
     min_events: int = DNS_MIN_EVENTS,
+    resolvers: Collection[str] = (),
 ) -> ModelMetadata:
     """Fit the D7 LGBM + heuristic components and calibrate their p-values.
 
@@ -121,7 +127,13 @@ def train_dns(
     train_snapshots = []
     for run, dns_path in train_inputs:
         train_snapshots.extend(
-            _snapshots_for_run(run, dns_path, baseline, min_events=min_events)
+            _snapshots_for_run(
+                run,
+                dns_path,
+                baseline,
+                min_events=min_events,
+                resolvers=resolvers,
+            )
         )
     if not train_snapshots:
         raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
@@ -139,7 +151,13 @@ def train_dns(
     calibration_snapshots = []
     for run, dns_path in calibration_runs:
         calibration_snapshots.extend(
-            _snapshots_for_run(run, dns_path, baseline, min_events=min_events)
+            _snapshots_for_run(
+                run,
+                dns_path,
+                baseline,
+                min_events=min_events,
+                resolvers=resolvers,
+            )
         )
     if not calibration_snapshots:
         raise InsufficientBenignWindows(
@@ -215,6 +233,7 @@ def train_dns(
             "run_filename": "dns.jsonl",
             "seed": seed,
             "lgbm_params": lgbm_params,
+            "resolvers": sorted(resolvers),
         },
         metrics={
             "train_alert_rate": sum(1 for row in train_rows if row.is_alert)
@@ -238,6 +257,7 @@ def train_dns_heuristic(
     out_dir: Path,
     fp_budget_per_day: float = DEFAULT_FP_BUDGET_PER_DAY,
     min_events: int = DNS_MIN_EVENTS,
+    resolvers: Collection[str] = (),
 ) -> ModelMetadata:
     """Fit only the D7 heuristic (public-data decision: no learned scorer).
 
@@ -260,7 +280,13 @@ def train_dns_heuristic(
     train_snapshots = []
     for run, dns_path in benign_train:
         train_snapshots.extend(
-            _snapshots_for_run(run, dns_path, baseline, min_events=min_events)
+            _snapshots_for_run(
+                run,
+                dns_path,
+                baseline,
+                min_events=min_events,
+                resolvers=resolvers,
+            )
         )
     if not train_snapshots:
         raise InsufficientBenignWindows(CALIBRATOR_NAME, 1, 0)
@@ -272,7 +298,13 @@ def train_dns_heuristic(
     calibration_snapshots = []
     for run, dns_path in calibration_runs:
         calibration_snapshots.extend(
-            _snapshots_for_run(run, dns_path, baseline, min_events=min_events)
+            _snapshots_for_run(
+                run,
+                dns_path,
+                baseline,
+                min_events=min_events,
+                resolvers=resolvers,
+            )
         )
     if not calibration_snapshots:
         raise InsufficientBenignWindows(
@@ -316,6 +348,7 @@ def train_dns_heuristic(
             "min_events": min_events,
             "fp_budget_per_day": fp_budget_per_day,
             "run_filename": "dns.jsonl",
+            "resolvers": sorted(resolvers),
         },
         metrics={
             "train_alert_rate": sum(1 for row in train_rows if row.is_alert)

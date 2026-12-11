@@ -8,12 +8,16 @@ from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
 from statistics import fmean
-from typing import TYPE_CHECKING, Iterable, Sequence
+from typing import TYPE_CHECKING, Collection, Iterable, Sequence
 
 from publicsuffix2 import PublicSuffixList
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
+from ndr.features.long_window import (
+    LONG_WINDOW_DNS_FEATURES,
+    LongWindowDnsIndex,
+)
 from ndr.features.windows import (
     DNS_MIN_EVENTS,
     DNS_WINDOW_HOP_SECONDS,
@@ -27,7 +31,7 @@ from ndr.zeek import DnsRecord
 if TYPE_CHECKING:
     from ndr.features.dns_baseline import DnsBaselineProfile
 
-DNS_FEATURE_SET_VERSION = "v0.5.1"
+DNS_FEATURE_SET_VERSION = "v0.6.0"
 
 DNS_FEATURE_NAMES: tuple[str, ...] = (
     "query_count",
@@ -60,7 +64,7 @@ DNS_FEATURE_NAMES: tuple[str, ...] = (
     "subdomain_rarity_mean",
     "dga_like_score_mean",
     "tunnel_score",
-)
+) + LONG_WINDOW_DNS_FEATURES
 
 VOWELS = frozenset("aeiou")
 NON_TUNNEL_SUFFIXES = frozenset({"arpa", "local"})
@@ -351,13 +355,32 @@ def build_dns_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    resolvers: Collection[str] = (),
 ) -> list[FeatureSnapshot]:
+    """Build (host, parent domain) DNS snapshots.
+
+    ``resolvers`` names the internal caching/forwarding hosts. The spec
+    scores client queries only, so a resolver source is dropped from the
+    entity set entirely instead of teaching D7 that its upstream fan-out is a
+    tunnel.
+    """
+
     snapshots: list[FeatureSnapshot] = []
+    excluded = set(resolvers)
+    candidates = list(
+        dns_candidates(
+            record for record in records if record.orig_h not in excluded
+        )
+    )
+    long_window = LongWindowDnsIndex(candidates, exclude_hosts=excluded)
+    long_window_cache: dict[tuple[str, float], dict[str, float]] = {}
     pairs, total = select_window_pairs(
         (
             pair
             for pair in group_dns_windows(
-                dns_candidates(records), window_sec=window_sec, hop_sec=hop_sec
+                candidates,
+                window_sec=window_sec,
+                hop_sec=hop_sec,
             )
             if len(pair[1]) >= min_events
         ),
@@ -367,6 +390,15 @@ def build_dns_snapshots(
     if stats is not None:
         stats["total_windows"] = total
     for key, window_records in pairs:
+        end_ts = key.start_ts + window_sec
+        features = compute_dns_features(
+            window_records, baseline, key.start_ts, window_sec
+        )
+        cached = long_window_cache.get((key.src_ip, end_ts))
+        if cached is None:
+            cached = long_window.features(key.src_ip, end_ts=end_ts)
+            long_window_cache[(key.src_ip, end_ts)] = cached
+        features.update(cached)
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
@@ -385,9 +417,7 @@ def build_dns_snapshots(
                     src_ip=key.src_ip,
                     domain=key.parent_domain,
                 ),
-                features=compute_dns_features(
-                    window_records, baseline, key.start_ts, window_sec
-                ),
+                features=features,
                 context={
                     "query_count": len(window_records),
                     "uids": sorted({record.uid for record in window_records})[:100],

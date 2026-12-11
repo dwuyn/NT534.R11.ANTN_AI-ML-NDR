@@ -12,6 +12,10 @@ import numpy as np
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.baseline import BaselineProfile
+from ndr.features.long_window import (
+    LONG_WINDOW_CONN_FEATURES,
+    LongWindowIndex,
+)
 from ndr.features.windows import (
     BEACON_MIN_EVENTS,
     BEACON_WINDOW_HOP_SECONDS,
@@ -22,7 +26,7 @@ from ndr.features.windows import (
 )
 from ndr.zeek import ConnRecord
 
-BEACON_FEATURE_SET_VERSION = "v0.5.0"
+BEACON_FEATURE_SET_VERSION = "v0.6.0"
 BEACON_BIN_SECONDS = 5
 BEACON_SIZE_MAD_SCALE = 32.0
 BEACON_SIZE_SMALLNESS_SCALE = 65535.0
@@ -109,7 +113,7 @@ BEACON_FEATURE_NAMES: tuple[str, ...] = (
     "coverage",
     "periodic_service",
     "dst_source_fanout",
-)
+) + LONG_WINDOW_CONN_FEATURES
 
 
 def autocorr_lag1(values: Sequence[float]) -> float:
@@ -414,9 +418,12 @@ def build_beacon_snapshots(
     popularity_baseline: BaselineProfile | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
+    all_records = list(records)
+    long_window = LongWindowIndex(all_records)
+    long_window_cache: dict[tuple[str, float], dict[str, float]] = {}
     pairs, total = select_window_pairs(
         group_host_pair_windows(
-            records,
+            all_records,
             window_sec=window_sec,
             hop_sec=hop_sec,
             min_events=min_events,
@@ -441,6 +448,19 @@ def build_beacon_snapshots(
         }
         if level is not None:
             context["level"] = level
+        end_ts = key.start_ts + window_sec
+        features = compute_beacon_features(
+            window_records,
+            baseline,
+            key.start_ts,
+            window_sec,
+            popularity_baseline=popularity_baseline,
+        )
+        cached = long_window_cache.get((key.src_ip, end_ts))
+        if cached is None:
+            cached = long_window.features(key.src_ip, end_ts=end_ts)
+            long_window_cache[(key.src_ip, end_ts)] = cached
+        features.update(cached)
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
@@ -461,13 +481,7 @@ def build_beacon_snapshots(
                     dst_port=key.dst_port,
                     proto=key.proto,
                 ),
-                features=compute_beacon_features(
-                    window_records,
-                    baseline,
-                    key.start_ts,
-                    window_sec,
-                    popularity_baseline=popularity_baseline,
-                ),
+                features=features,
                 context=context,
             )
         )

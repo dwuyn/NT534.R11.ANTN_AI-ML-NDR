@@ -15,7 +15,8 @@ from ndr.runtime import (
 
 
 def test_live_lookback_covers_largest_window_plus_slice() -> None:
-    assert LOOKBACK_SECONDS == max(BEACON_LEVELS.values()) + ALIGNMENT_SECONDS
+    assert LOOKBACK_SECONDS == 21600 + ALIGNMENT_SECONDS
+    assert LOOKBACK_SECONDS >= max(BEACON_LEVELS.values()) + ALIGNMENT_SECONDS
 
 
 def test_prepare_live_run_accepts_empty_window(tmp_path: Path) -> None:

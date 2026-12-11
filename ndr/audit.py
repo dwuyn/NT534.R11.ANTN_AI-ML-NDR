@@ -371,7 +371,7 @@ DETECTORS: dict[str, DetectorSpec] = {
         learned="iforest",
         notes=(
             "TRW first-contact walk + corrected RSTO/RSTR failure + scale-free "
-            "fan-out (v0.6.2); iforest is audited only as the learned arm."
+            "fan-out (v0.7.0); iforest is audited only as the learned arm."
         ),
     ),
     "D3": DetectorSpec(

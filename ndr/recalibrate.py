@@ -606,6 +606,9 @@ def _recalibrate_d7(
     heuristic_only = metadata.scorer == "heuristic"
     lgbm = None if heuristic_only else joblib.load(out_dir / "lgbm.joblib")
     min_events = int(metadata.training.get("min_events", 10))
+    resolvers = tuple(
+        str(host) for host in (metadata.training.get("resolvers") or ())
+    )
     snapshots = []
     for _, run_dir in runs:
         snapshots.extend(
@@ -613,6 +616,7 @@ def _recalibrate_d7(
                 list(iter_dns_jsonl(run_dir / "dns.jsonl")),
                 profile,
                 min_events=min_events,
+                resolvers=resolvers,
             )
         )
     records = [run for run, _ in runs]

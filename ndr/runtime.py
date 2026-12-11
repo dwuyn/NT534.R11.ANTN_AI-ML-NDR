@@ -34,10 +34,11 @@ MODEL_KEYS = (
     "dns",
 )
 ALIGNMENT_SECONDS = 600
-# The largest detector window (D5 confirmed, spec §5.1) bounds the lookback;
-# live inference reads that window plus the emission slice, because the first
-# confirmed window ending inside the slice starts one window before it.
-LOOKBACK_SECONDS = 3600 + ALIGNMENT_SECONDS
+# Batch inference must rebuild the 6 h long-window horizon (spec: state
+# horizon 6 h), plus the emission slice: the first 3600 s window ending inside
+# the slice starts one window before it and its long-window features must see
+# all six hours of history.
+LOOKBACK_SECONDS = 21600 + ALIGNMENT_SECONDS
 DETECTOR_KEYS = ("D1", "D2", "D3", "D4", "D5", "D6", "D7")
 DETECTOR_FILES = {
     "D1": "anomaly.jsonl",
@@ -154,7 +155,7 @@ def run_infer(
     in ``summary["missing_detectors"]`` and produce no detection file. When
     ``emit_start``/``emit_end`` are given only detections whose window ends in
     the half-open slice ``(emit_start, emit_end]`` are kept, so consecutive
-    cron runs do not repeat windows built from the 4200 s lookback.
+    cron runs do not repeat windows built from the 22200 s lookback.
     """
 
     unknown = sorted(set(model_dirs) - set(MODEL_KEYS))
