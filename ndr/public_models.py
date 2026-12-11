@@ -447,6 +447,20 @@ def _check_min_events(config: PublicConfig, entry: PublicTrainer) -> None:
         )
 
 
+def _validate_trainer(
+    config: PublicConfig, entry: PublicTrainer, seed: int
+) -> None:
+    """Fail before any training when the config cannot drive the trainer.
+
+    Covers the fixed ``min_events`` of trainers that take no parameter and
+    the fixed kwargs (e.g. D5's ``scorer="heuristic"``) the chosen scorer
+    requires, so a broken public build aborts before writing any model.
+    """
+
+    _check_min_events(config, entry)
+    _trainer_kwargs(entry, config, seed)
+
+
 def _train_one(
     config: PublicConfig,
     split: RunSplit,
@@ -455,7 +469,6 @@ def _train_one(
     seed: int,
     audit: AuditDoc,
 ) -> ModelMetadata:
-    _check_min_events(config, entry)
     try:
         metadata = entry.train(
             split, out_dir=model_dir, **_trainer_kwargs(entry, config, seed)
@@ -744,11 +757,13 @@ def train_public_models(
     selected = _select_configs(configs, detectors)
 
     cache: dict[Path, GroundTruthRun] = {}
-    prepared: list[tuple[PublicConfig, RunSplit]] = []
+    prepared: list[tuple[PublicConfig, RunSplit, PublicTrainer]] = []
     for config in selected:
         split = build_split(config, runs_root)
         _validate_split(config, split, cache)
-        prepared.append((config, split))
+        entry = PUBLIC_TRAINERS[(config.detector, config.scorer)]
+        _validate_trainer(config, entry, seed)
+        prepared.append((config, split, entry))
 
     audits = {
         config.detector: read_audit_doc(audits_dir / f"{config.detector}.md")
@@ -764,9 +779,8 @@ def train_public_models(
 
     with tempfile.TemporaryDirectory(prefix="public-train-") as scratch:
         workdir = Path(scratch)
-        for config, split in prepared:
+        for config, split, entry in prepared:
             detector = config.detector
-            entry = PUBLIC_TRAINERS[(detector, config.scorer)]
             model_dir = out_dir / DETECTOR_MODELS[detector]
             metadata = _train_one(
                 config, split, entry, model_dir, seed, audits[detector]

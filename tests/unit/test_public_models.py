@@ -446,6 +446,7 @@ def test_train_public_models_rejects_a_scorer_the_trainer_lacks(
         train_public_models(
             runs, configs, audits, tmp_path / "models", detectors={"D2"}
         )
+    assert not (tmp_path / "models").exists(), "must fail before building"
 
 
 def test_train_public_models_rejects_a_wrong_metadata_scorer(
