@@ -369,7 +369,7 @@ DETECTORS: dict[str, DetectorSpec] = {
         learned="iforest",
         notes=(
             "iforest is the production scorer; no heuristic baseline exists. "
-            "Features are per-connection ratios (v0.3.0) so the environment "
+            "Features are per-connection ratios (v0.3.1) so the environment "
             "probe can pass without per-source rank tables."
         ),
     ),
@@ -398,7 +398,7 @@ DETECTORS: dict[str, DetectorSpec] = {
         learned="iforest",
         notes=(
             "TRW first-contact walk + corrected RSTO/RSTR failure + scale-free "
-            "fan-out (v0.6.1); iforest is audited only as the learned arm."
+            "fan-out (v0.6.2); iforest is audited only as the learned arm."
         ),
     ),
     "D3": DetectorSpec(

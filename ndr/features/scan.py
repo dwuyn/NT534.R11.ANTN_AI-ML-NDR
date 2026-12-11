@@ -43,7 +43,7 @@ from ndr.zeek import ConnRecord
 SCAN_WINDOW_SECONDS = 300
 SCAN_WINDOW_HOP_SECONDS = 60
 SCAN_MIN_EVENTS = 10
-SCAN_FEATURE_SET_VERSION = "v0.6.1"
+SCAN_FEATURE_SET_VERSION = "v0.6.2"
 
 #: TRW steps: a failure multiplies the likelihood ratio by
 #: (1-theta1)/(1-theta0), a success by theta1/theta0.  The alert bound is the

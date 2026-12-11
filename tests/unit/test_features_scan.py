@@ -42,7 +42,7 @@ def _records() -> list[ConnRecord]:
 
 def _baseline() -> BaselineProfile:
     return BaselineProfile(
-        feature_set_version="v0.6.1",
+        feature_set_version="v0.6.2",
         port_counts={80: 100, 443: 100},
         total_conns=200,
         num_ports=2,
@@ -172,7 +172,7 @@ def test_build_scan_snapshots_entity_and_min_events() -> None:
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
     assert snapshot.snapshot_id == "fs-scan-720-300-10.0.0.1"
-    assert snapshot.feature_set_version == "v0.6.1"
+    assert snapshot.feature_set_version == "v0.6.2"
     assert snapshot.window.size_sec == 300
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"
@@ -214,6 +214,7 @@ def _walk_conn(
     *,
     port: int = 443,
     payload: int = 0,
+    history: str | None = None,
 ) -> ConnRecord:
     return ConnRecord(
         ts=ts,
@@ -230,6 +231,7 @@ def _walk_conn(
         orig_pkts=1 if payload else 0,
         resp_pkts=1 if payload else 0,
         conn_state=state,
+        history=history,
     )
 
 
@@ -237,26 +239,40 @@ def test_trw_no_response_states_fail_and_oth_is_skipped() -> None:
     from ndr.features.conn import scan_first_contact_outcome
     from ndr.features.scan import ScanTracker
 
-    assert scan_first_contact_outcome(_walk_conn(0, "a", "SH")) is False
+    # RSTOS0 is always a failure. SH is only failure evidence when the Zeek
+    # history shows a SYN; a mid-stream FIN teardown (history "F") or a
+    # record without history is unknown, not a success or a failure.
     assert scan_first_contact_outcome(_walk_conn(0, "a", "RSTOS0")) is False
+    assert (
+        scan_first_contact_outcome(_walk_conn(0, "a", "SH", history="ShADFf"))
+        is False
+    )
+    assert scan_first_contact_outcome(_walk_conn(0, "a", "SH", history="F")) is None
+    assert scan_first_contact_outcome(_walk_conn(0, "a", "SH")) is None
     assert scan_first_contact_outcome(_walk_conn(0, "a", "OTH")) is None
     assert scan_first_contact_outcome(_walk_conn(0, "a", "SF", payload=10)) is True
 
     fail_step = math.log((1.0 - 0.2) / (1.0 - 0.8))
     tracker = ScanTracker(theta0=0.8, seeded={})
-    tracker.observe([_walk_conn(0.0, "1.1.1.1", "SH")], 0.0)
+    tracker.observe(
+        [_walk_conn(0.0, "1.1.1.1", "SH", history="S")], 0.0
+    )
     assert tracker.llr == pytest.approx(fail_step)
     tracker.observe([_walk_conn(1.0, "2.2.2.2", "OTH")], 1.0)
     assert tracker.llr == pytest.approx(fail_step)
-    tracker.observe([_walk_conn(2.0, "3.3.3.3", "SF", payload=10)], 2.0)
+    tracker.observe(
+        [_walk_conn(2.0, "3.3.3.3", "SH", history="F")], 2.0
+    )
+    assert tracker.llr == pytest.approx(fail_step)
+    tracker.observe([_walk_conn(3.0, "4.4.4.4", "SF", payload=10)], 3.0)
     assert tracker.llr == pytest.approx(0.0)
-    tracker.observe([_walk_conn(3.0, "4.4.4.4", "RSTOS0")], 3.0)
+    tracker.observe([_walk_conn(4.0, "5.5.5.5", "RSTOS0")], 4.0)
     assert tracker.llr == pytest.approx(fail_step)
 
 
 def test_trw_lower_bound_recovers_after_many_benign_successes() -> None:
     baseline = BaselineProfile(
-        feature_set_version="v0.6.1",
+        feature_set_version="v0.6.2",
         port_counts={443: 1},
         total_conns=1,
         num_ports=1,

@@ -20,7 +20,7 @@ from ndr.features.windows import (
 )
 from ndr.zeek import ConnRecord
 
-FEATURE_SET_VERSION = "v0.3.0"
+FEATURE_SET_VERSION = "v0.3.1"
 
 FEATURE_NAMES: tuple[str, ...] = (
     "dst_host_diversity",
@@ -54,11 +54,12 @@ def is_failed_conn(record: ConnRecord) -> bool:
     )
 
 
-#: A SYN that never got a SYN-ACK.  ``SH`` ends with the originator's FIN and
-#: ``RSTOS0`` is reset before the responder's SYN-ACK, so both are TRW
-#: failures ("no response"), even though the Zeek scan-policy failure ratio
-#: keeps its narrower definition.
-TRW_NO_RESPONSE_STATES = frozenset({"SH", "RSTOS0"})
+#: ``RSTOS0`` (originator reset before a responder SYN-ACK) is a TRW failure.
+#: ``SH`` is ambiguous: Zeek documents it as "originator closed, responder
+#: inactive" and it often describes a mid-stream FIN teardown with history
+#: ``F`` (no SYN ever captured), so it is failure evidence only when the
+#: history shows the connection started with a SYN.
+TRW_NO_RESPONSE_STATES = frozenset({"RSTOS0"})
 #: Mid-stream captures (no SYN at all) carry no first-contact evidence.
 TRW_UNKNOWN_STATES = frozenset({"OTH"})
 
@@ -67,14 +68,20 @@ def scan_first_contact_outcome(record: ConnRecord) -> bool | None:
     """TRW evidence for one first contact: success, failure, or unknown.
 
     ``None`` means the connection state cannot tell whether the scanner got a
-    response (mid-stream ``OTH``); the walk skips it rather than counting a
-    spurious success.
+    response: mid-stream ``OTH`` records, and ``SH`` records whose Zeek
+    history does not start with ``S`` (a FIN teardown captured after the
+    handshake, common in benign traffic).  Skipping them avoids counting a
+    spurious success or a spurious failure.
     """
 
-    if record.conn_state in TRW_UNKNOWN_STATES:
+    state = record.conn_state
+    if state in TRW_UNKNOWN_STATES:
         return None
-    if record.conn_state in TRW_NO_RESPONSE_STATES:
+    if state in TRW_NO_RESPONSE_STATES:
         return False
+    if state == "SH":
+        history = record.history or ""
+        return False if history.startswith("S") else None
     return not is_failed_conn(record)
 
 
