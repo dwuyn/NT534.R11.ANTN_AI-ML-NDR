@@ -47,9 +47,13 @@ SCAN_FEATURE_SET_VERSION = "v0.6.1"
 
 #: TRW steps: a failure multiplies the likelihood ratio by
 #: (1-theta1)/(1-theta0), a success by theta1/theta0.  The alert bound is the
-#: paper's ``(1-beta)/alpha`` for ``alpha = beta = 0.01``.
+#: paper's ``(1-beta)/alpha`` for ``alpha = beta = 0.01``.  For continuous
+#: monitoring the walk is clamped at the neutral point 0 so a long run of
+#: benign successes cannot accumulate credit that masks a later scan; a
+#: positive floor would instead keep sparse benign failures above zero forever.
 TRW_SCANNER_SUCCESS = 0.2
 TRW_ALERT_LLR = math.log((1.0 - 0.01) / 0.01)
+TRW_LOWER_LLR = 0.0
 
 SCAN_FEATURE_NAMES: tuple[str, ...] = (
     "scan_unique_ports",
@@ -120,11 +124,11 @@ class ScanTracker:
                     if outcome is not None:
                         step = fail_step if outcome is False else success_step
                         # Continuous-monitoring TRW (Jung et al. §III-B):
-                        # a run of benign successes must not drive the walk
-                        # so far below the neutral prior that a later scan
-                        # cannot reach the alert bound.  Clamp at zero
-                        # evidence instead of accumulating arbitrary credit.
-                        self.llr = max(0.0, self.llr + step)
+                        # reset at the neutral point so benign successes do
+                        # not build credit that masks a later scan, while an
+                        # isolated benign failure still counts as its own
+                        # evidence only (a positive floor would freeze it).
+                        self.llr = max(TRW_LOWER_LLR, self.llr + step)
             last_seen[destination] = record.ts
         self.frontier = end_ts
 
