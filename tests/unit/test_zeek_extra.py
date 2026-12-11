@@ -245,6 +245,15 @@ def test_iterators_report_path_line(tmp_path: Path) -> None:
         list(iter_ftp_jsonl(path))
 
 
+def test_shared_reader_reports_invalid_utf8_path_and_line(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ssh.jsonl"
+    path.write_bytes(b"\n\xff\n")
+    with pytest.raises(ValueError, match=f"{path}:2: invalid UTF-8"):
+        list(iter_ssh_jsonl(path))
+
+
 @pytest.mark.parametrize(
     "iterator",
     [

@@ -4,7 +4,7 @@
 
 **Goal:** Ship the best defensible D1–D7 models trainable from public datasets: honest generalization evidence per detector (spec §6.4), a complete loadable `models-public/` set, and a recalibration path to the target network.
 
-**Architecture:** Public data → QC'd runs (`data/runs-v3/<source>`) → `ndr audit` (environment probe, leave-one-source/family-out, heuristic vs learned) → per-detector scorer choice → `ndr public-train` writes `models-public/` (scorers + public calibration, `calibration_source="public"`) → `ndr recalibrate` refits only calibrators on target benign before deployment.
+**Architecture:** Public data → QC'd runs (`data/runs-v3/<source>`) → `ndr audit` (environment probe, leave-one-source/family-out, heuristic vs learned) → per-detector scorer choice → `ndr public-train` writes `models-public/` (scorers + public calibration, `calibration_source="public"`) → `ndr recalibrate` refits the calibrators on target benign before deployment (and rebuilds D2's first-contact/θ0 `baseline.json` and D5's `popularity.json`).
 
 **Tech Stack:** Python 3.12, uv, numpy, scikit-learn, lightgbm, scipy, Zeek (docker `scripts/zeek-docker`), tshark, aws cli, 7z/unrar.
 
@@ -66,7 +66,7 @@
 - [ ] `ndr public-prep --source data/datasets/<s> --out data/runs-v3/<s>`: reads `labels.json` + `raw/`, materializes runs via `prepare_lab_runs`, sets `source`; runs `dataqc` and writes `qc.json`.
 - [ ] `source_norm`: per-environment rank normalization (seeded random tie-break), fit on benign windows of given runs only; transform by environment key.
 - [ ] `ndr audit --detector Dx --runs <dirs...> --out DIR`: builds windows with detector defaults; experiments: environment probe (benign, GroupKFold by run; feature sets: raw, env-normalized, lexical/behavioral subsets as the detector defines; top SHAP), leave-one-family-out, leave-one-source-out (target calibration on a held-out half of target benign), unseen tools, hard-negative FPR, no-volume ablation, heuristic baseline; QC-failed sources excluded from benign roles automatically. Writes `audit.json` + `audit.md`. Uses the methodology corrections in Global Constraints.
-- [ ] `ndr recalibrate --model DIR --runs <benign run dirs> --out DIR [--fp-budget F]`: copies scorer artifacts, refits only calibrators on target benign (same feature version), records `calibration_source`, refuses on feature-set mismatch or insufficient windows.
+- [ ] `ndr recalibrate --model DIR --runs <benign run dirs> --out DIR [--fp-budget F]`: copies scorer artifacts, refits the calibrators on target benign (same feature version), records `calibration_source`, refuses on feature-set mismatch or insufficient windows. For D2 it also rebuilds `baseline.json` (first-contact profile/θ0 from the first third of target runs, calibration on the rest; needs ≥ 2 target benign runs); for D5 it also rebuilds `popularity.json`.
 - [ ] Tests for each; small synthetic fixtures.
 
 ### Tasks 4–7: Per-detector modeling (parallel worktrees)

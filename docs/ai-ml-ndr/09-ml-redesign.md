@@ -107,6 +107,7 @@ is_alert  = score ≥ threshold  AND  guard_rule(snapshot)
 - `guard_rule` là điều kiện tối thiểu có nghĩa nghiệp vụ (ví dụ D3 `auth_fail_count ≥ 5`), tránh alert chỉ vì detector có quá ít window benign.
 - Độ phân giải: cần `|B| ≥ max(2, m)/alpha`, với `m` là số thành phần Bonferroni (§4.3). Khi `F/W_day < alpha_max`, suy ra calibration benign cần ≥ `max(2, m)/F` ngày window. Ví dụ D1 (m=1) với `W_day ≈ 1100`, `F = 5` → `alpha ≈ 0.0045` → cần ≥ 440 window benign, tức chưa tới nửa ngày. D5 (m=3, F=1) cần `|B| ≥ 3/alpha` → đúng 3 ngày window benign. Train phải báo lỗi nếu `|B| < max(2, m)/alpha`.
 - `k = 0` (vượt mọi benign đã thấy) thêm reason `beyond_benign_range`.
+- `ndr recalibrate` chỉ refit calibrator trên benign của mạng đích (cùng feature set), giữ nguyên scorer. Với D2 nó cũng dựng lại `baseline.json`: profile first-contact/θ0 và tập đích đã biết lấy từ một phần ba run benign đích đầu (theo `run_id`), calibration trên phần còn lại để novelty/TRW out-of-sample; cần **≥ 2 run benign đích**. Với D5 nó dựng lại `popularity.json` (allowlist fanout) từ benign đích để thay baseline public.
 
 ### 4.3 Kết hợp nhiều thành phần
 
@@ -245,18 +246,17 @@ Lịch: benign chạy liên tục ≥ 7 ngày; train ngày 1–2, calibration ng
 
 ### 6.3 Nguồn phụ — public
 
-| Detector | Dataset | Định dạng | Dùng cho | Lưu ý |
+| Detector | Dataset (môi trường) | Định dạng | Vai trò | QC / lưu ý |
 |---|---|---|---|---|
-| D2 | [IoT-23](https://www.stratosphereips.org/datasets-iot23) | Zeek `conn.log.labeled` | Feature dev, robustness | Nhãn `PartOfAHorizontalPortScan`; môi trường IoT |
-| D2 | [UWF-ZeekData24](https://datasets.uwf.edu/data/UWF-ZeekData24/csv/) (đã có) | Zeek conn CSV | Feature dev | Chỉ conn; scan thưa → recall public 0.0 |
-| D3 | [CIC-IDS-2017](https://www.unb.ca/cic/datasets/ids-2017.html) Tuesday (đã có) | PCAP → Zeek | Robustness FTP/SSH-Patator | Nhãn gốc có lỗi; dùng nhãn sửa của [Engelen et al. 2021](https://intrusion-detection.distrinet-research.be/WTMC2021/) |
-| D4 | [Malware-Traffic-Analysis](https://malware-traffic-analysis.net/) (đã có) | PCAP | Attack mẫu, feature dev | Chứa malware thật; chỉ xử lý trong VM cô lập |
-| D5 | [IoT-23](https://www.stratosphereips.org/datasets-iot23) | Zeek `conn.log.labeled` | Robustness C2 thật | Nhãn `C&C`, `C&C-HeartBeat`; heartbeat IoT ≠ implant Windows |
-| D5 | [Stratosphere malware captures / CTU-13](https://www.stratosphereips.org/datasets) | PCAP → Zeek | Robustness C2 dài hạn | CIC Bot đã chứng minh không có beacon đều (recall 0.003) — bỏ |
-| D6 | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) | PCAP + Zeek | Robustness lateral SMB/WinRM | Không có nhãn; tự gán theo timeline emulation |
-| D7 | [GraphTunnel](https://github.com/ggyggy666/DNS-Tunnel-Datasets) (đã có) + CIC benign | PCAP → Zeek | Pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Không dùng `wildcard` làm benign train (FP tăng, xem 07) |
+| D1 | [CIC-IDS-2017](https://www.unb.ca/cic/datasets/ids-2017.html) benign, [IoT-23](https://www.stratosphereips.org/datasets-iot23) benign, [UWF-ZeekData24](https://datasets.uwf.edu/data/UWF-ZeekData24/csv/) | Zeek conn | Train/calibration; report = CTU-13 attack, UWF report benign | QC pass trừ nguồn ghi trong `audits/D1.md`; probe fail → corroboration-only |
+| D2 | CIC-IDS-2017 benign, IoT-23 (scan), UWF | Zeek conn | Train/calibration; report = IoT-23 scan 48/49 | Nhãn `PartOfAHorizontalPortScan`; scan thưa trên UWF |
+| D3 | CIC-IDS-2017 benign + Tuesday Patator, [CSE-CIC-IDS2018](https://www.unb.ca/cic/datasets/ids-2018.html) SSH brute | Zeek `ssh`/`ftp` | Report = SSH/FTP Patator held-out; benign CIC | Nhãn gốc có lỗi, dùng bản sửa của [Engelen et al. 2021](https://intrusion-detection.distrinet-research.be/WTMC2021/); benign 0 failed auth → calibration suy biến, guard-limited |
+| D4 | [Malware-Traffic-Analysis](https://malware-traffic-analysis.net/), CTU-13 downloads, CIC benign | PCAP → Zeek | Report = 32 run held-out; benign CIC block 10–12 + Friday | Chứa malware thật, chỉ replay pcaps trong VM cô lập |
+| D5 | IoT-23, CTU-13, CIC Bot (ARES) | Zeek conn | Train/history; report = CIC benign 10–12 + 20 attack held-out | Heartbeat IoT ≠ implant Windows; CIC bot không beacon đều |
+| D6 | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) lateral, CIC benign | PCAP + Zeek `smb_mapping`/`smb_files`/`dce_rpc` | Attack dev/report held-out; benign CIC | OTRF không nhãn, tự gán theo timeline; benign CIC không có chain admin → FP guard-limited |
+| D7 | [GraphTunnel](https://github.com/ggyggy666/DNS-Tunnel-Datasets), CIC benign, [dns-tunnel-2023](https://www.stratosphereips.org/datasets) (university-2016) | Zeek `dns` | Train/calibration CIC; report = tunnel 9 tool + university benign | GraphTunnel normal fail QC; `wildcard` chỉ hard negative; university là môi trường thứ hai |
 
-D3 không có model public: CIC-IDS-2017 có quá ít window auth benign để calibrate. Public chỉ dùng kiểm robustness/feature dev; threshold D3 chỉ lấy từ benign môi trường mục tiêu.
+Bổ sung so với bản trước: IoT-23/CTU-13 (D1/D5 attack), CSE-CIC-IDS2018 (D3 attack), dns-tunnel-2023 (D7 môi trường thứ hai), OTRF lateral (D6), và các block benign CIC-IDS-2017 tách theo thời gian. `CIC-Bell-DNS-EXF-2021` vẫn bị chặn truy cập nên không dùng. D3 có model public nhưng calibration suy biến (benign CIC không có failed auth): model chỉ dùng như guard heuristic, threshold triển khai vẫn phải lấy từ benign môi trường đích.
 
 ### 6.4 Học hành vi từ public, không học vẹt môi trường
 
@@ -278,6 +278,8 @@ Ba kiểm tra bắt buộc trước khi dùng scorer train từ public:
 3. **So với heuristic:** trên mỗi nguồn giữ lại, scorer học phải hơn heuristic §5 cùng detector; nếu không, dùng heuristic.
 
 Qua đủ 3 kiểm tra thì scorer học từ public được dùng; ngưỡng vẫn calibrate trên benign lab theo §4.2.
+
+**Trạng thái public (2026-12-11):** đủ 7 config `configs/public/D1..D7.json` và artifact `models-public/` (scorer, calibration public, `public-eval.json`, card, manifest). Kết quả §6.4: D1 iforest fail probe (0.987) → chỉ corroboration; D2/D3/D4/D5/D6/D7 dùng heuristic vì probe fail hoặc probe/LOSO không khả dụng (chi tiết và bảng audit trong `docs/ai-ml-ndr/audits/D*.md`, tổng hợp trong `10-public-models.md`). Mọi ngưỡng vẫn là public-calibrated và phải `ndr recalibrate` trên benign mạng đích.
 
 ## 7. Giao thức đánh giá (thay 03 §5.4, §10.2)
 

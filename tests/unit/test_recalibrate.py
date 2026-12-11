@@ -164,6 +164,14 @@ def test_recalibrate_refits_calibrator_and_scan_baseline(tmp_path: Path) -> None
     assert metadata.threshold == pytest.approx(calibrator.threshold(50.0))
 
 
+def test_recalibrate_d2_needs_two_target_benign_runs(tmp_path: Path) -> None:
+    model = _train_scan_model(tmp_path)
+    target = _write_conn_runs(tmp_path / "one-target", 1)
+
+    with pytest.raises(ValueError, match="needs >= 2 target benign runs"):
+        recalibrate_model(model, target, tmp_path / "out", fp_budget_per_day=50.0)
+
+
 def test_recalibrate_refuses_feature_set_mismatch(tmp_path: Path) -> None:
     model = _train_scan_model(tmp_path)
     metadata = ModelMetadata.model_validate_json(

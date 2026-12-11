@@ -8,7 +8,12 @@ Ghi lại input public dùng bởi `ndr dataset-prep`. Dữ liệu tải về đ
 | CIC | [CIC-IDS-2017](https://www.unb.ca/cic/datasets/ids-2017.html) | `data/datasets/cic-ids-2017/*.pcap`, `*.csv` | D3 robustness (Patator), D4 benign HTTP, D5 robustness, D2 fallback | Cite Sharafaldin, Habibi Lashkari, Ghorbani, ICISSP 2018 |
 | MTA | [Malware-Traffic-Analysis exercises](https://malware-traffic-analysis.net/training-exercises.html) | `data/datasets/mta/*.pcap` | D4 attack mẫu, feature dev | Theo điều khoản của site; không redistribute malware |
 | GraphTunnel | [DNS-Tunnel-Datasets](https://github.com/ggyggy666/DNS-Tunnel-Datasets) | `data/datasets/graph-tunnel/normal/normal/*.pcap`, `tunnel/*.pcap`, `tunnel/*/*.pcap` | D7 pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Cite GraphTunnel paper và dataset |
-| D6 | `ndr.synth.lateral.generate_lateral_corpus` | sinh tại `data/runs-v3/d6` | D6 lateral movement | Synthetic; chưa xác minh corpus SMB/DCE-RPC public |
+| IoT-23 | [Stratosphere IoT-23](https://www.stratosphereips.org/datasets-iot23) | `data/datasets/iot-23/`, runs `data/runs-v3/iot-23` | D1/D2/D5 benign baseline + C&C/HeartBeat/scan attack | Cite Garcia, Parmisano, Erquiaga, *IoT-23*, Sensors 2020; CC BY |
+| CTU-13 | [Stratosphere CTU-13](https://www.stratosphereips.org/datasets-ctu13) | `data/datasets/ctu-13/`, runs `data/runs-v3/ctu-13` | D1/D5 attack-only report (bot, neris, rbot, qvod, fast-flux) | Cite Garcia et al., *An empirical comparison of botnet detection methods*, C&S 2014 |
+| CSE-CIC-IDS2018 | [CSE-CIC-IDS2018](https://www.unb.ca/cic/datasets/ids-2018.html) | `data/datasets/cse-cic-ids2018/`, runs `data/runs-v3/cse-cic-ids2018` | D3 SSH brute attack report | Cite CIC/UNB; benign CIC-IDS-2017 là nguồn benign D3 |
+| dns-tunnel-2023 | [Stratosphere dns-tunnel-2023 / university-2016](https://www.stratosphereips.org/datasets) | `data/datasets/dns-tunnel-2023/`, runs `data/runs-v3/dns-tunnel-2023` | D7 môi trường thứ hai: benign university + 27 attack, 9 tool | Single-class theo detector → chỉ LOSO/report ngoài môi trường |
+| OTRF | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) | `data/datasets/otrf-lateral/`, runs `data/runs-v3/otrf-lateral` | D6 lateral SMB/DCE-RPC attack dev + report | Attack-only, tự gán nhãn theo timeline emulation |
+| D6 synthetic | `ndr.synth.lateral.generate_lateral_corpus` | sinh tại `data/runs-v3/d6` | Fixture pipeline D6 | Synthetic; bị QC `window_coverage`, không dùng làm benign/report |
 
 ## Nguyên tắc dùng public
 
@@ -17,7 +22,34 @@ Theo spec [09](./09-ml-redesign.md) §6.1, §6.3–6.4:
 - Public dùng cho **phát triển feature, robustness với biến thể lạ, D7 pretrain lexical và hard negative**.
 - Không dùng public để chọn ngưỡng hay báo cáo FP/ngày; mọi ngưỡng chỉ calibrate trên benign của môi trường mục tiêu.
 - Scorer train từ public chỉ được dùng sau 3 kiểm tra §6.4: environment probe, leave-one-source-out, và phải thắng heuristic cùng detector.
-- **D3 không có model public**: CIC-IDS-2017 có quá ít window auth benign để calibrate; public chỉ dùng kiểm robustness, threshold D3 lấy từ benign target.
+- **D3 public chỉ guard-limited**: benign CIC-IDS-2017 gần như không có failed auth nên calibration suy biến; model public dùng như guard `auth_fail_count ≥ 5`, threshold triển khai vẫn lấy từ benign target.
+- `models-public/` được phép calibrate trên benign public theo spec §6.1, ghi `calibration_source="public"` + ngân sách trong metadata; trước triển khai vẫn phải chạy `ndr recalibrate` trên benign của mạng đích.
+
+## Quy trình public v3
+
+```bash
+# Chuẩn bị run (mỗi nguồn một lần nếu cần)
+uv run ndr dataset-prep --root data/datasets --out data/runs-v3
+uv run ndr public-prep --source data/datasets/<nguồn> --out data/runs-v3/<nguồn>
+uv run ndr dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json
+
+# Bằng chứng chọn scorer (per detector, ghi ra .scratch)
+uv run ndr audit --detector Dx --runs <run dirs...> --out .scratch/<task>/audit-Dx \
+  --folds 3 --max-windows-per-run 2000 --fp-budget 24
+
+# Build artifact public và đánh giá report split
+uv run ndr public-train --runs data/runs-v3 --configs configs/public \
+  --out models-public
+```
+
+- `public-prep` ghi `run.json` + log JSONL + `qc.json` cho từng nguồn; mọi run mới là
+  single-class theo detector nên LOSO giữ nguyên cả nguồn làm fold.
+- `dataset-qc` xuất per-log `sha256` (hash byte gốc) cạnh digest nội dung, để phát hiện
+  file hỏng sau copy/mount; lỗi UTF-8/JSON báo đúng `đường_dẫn:dòng`.
+- Sửa nhãn: CIC-IDS-2017 dùng nhãn sửa của Engelen et al. (2021) và loại mọi nhãn attack
+  khỏi block benign; IoT-23/CTU-13 lấy nhãn từ `conn.log.labeled`/scenario của
+  Stratosphere; OTRF gán theo timeline emulation; `cic-ids-2017-benign-downloads` là 10
+  bản sao một cửa sổ nên chỉ tính một run.
 
 ## Yêu cầu CIC-IDS-2017
 
@@ -39,7 +71,7 @@ PCAP MTA có thể chứa malware sống. Chỉ xử lý trong VM dataset cô l�
 - `dataset-qc --runs data/runs-v3 --json data/runs-v3/qc.json` ghi QC từng run/nguồn, từng loại log: distinct timestamp, dòng trùng khít, DNS request/response tách uid + tỷ lệ row một phía, coverage window 300 s + gap nội bộ. QC còn cờ benign có conn tới attacker/C2 của attack run trùng thời gian cùng source, victim broadcast/network, và capture trùng nội dung (content hash). Ngưỡng đổi bằng `--threshold KEY=VALUE`; nguồn vi phạm bị loại khỏi vai trò benign, ghi trong báo cáo.
 - QC `data/runs-v3`: 468 run vật lý/20 role `(source, variant)`; `cic-ids-2017/*` (12 block benign + attack) và `uwf`, `mta` sạch (coverage 1.000, DNS split 0; CIC benign gap nội bộ ≤ 18 s). `graph-tunnel/graph-tunnel-normal` bị cờ `distinct_ts:dns` (0.003–0.005), `dns_split` (0.77–0.79), `internal_gap` (3 run, 1022/1048/6101 s) và coverage (2 run); `graph-tunnel/graph-tunnel` (attack) sạch. 11 biến thể D6 synthetic bị cờ coverage/distinct. Duplicate capture, benign-contamination và broadcast victim = 0.
 - Run chuẩn bị trước bản sửa dedup không còn hợp lệ: dedup theo `uid` làm mất các dòng DNS/HTTP nhiều transaction trên cùng một `uid`; dùng `data/runs-v3` do `dataset-prep` sinh sau bản sửa (chỉ bỏ event trùng khít).
-- `dataset-train` bỏ qua (skip) detector không đủ benign window calibration ở ngân sách production; không tạo model giả. Public chỉ còn vai trò feature/robustness, không có số liệu v2 để báo cáo.
+- `dataset-train` bỏ qua (skip) detector không đủ benign window calibration ở ngân sách production; không tạo model giả. Public có model riêng trong `models-public/` (scorer + public calibration + report metrics), không dùng chung `models/` lab.
 - Image v2 chỉ chứa code; model do `ndr lab-train` sinh theo split manifest và mount lúc chạy. Image v1 `ndr-ml:0.2.0` có model + smoke fixture là artifact lịch sử, không tái lập từ repo.
 - Chưa chuyển sang ML VM target, chưa chạy `run-infer.sh` cron, chưa `--export-elk` vì thiếu `ML_HOST` và ELK credentials/CA.
 

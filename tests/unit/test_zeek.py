@@ -81,6 +81,14 @@ def test_malformed_json_reports_path_and_line(tmp_path: Path) -> None:
     assert f"{path}:1" in str(error.value)
 
 
+def test_invalid_utf8_reports_path_and_line(tmp_path: Path) -> None:
+    path = tmp_path / "conn.jsonl"
+    path.write_bytes(b"\n\xff\xfe\n")
+    with pytest.raises(ValueError) as error:
+        list(iter_conn_jsonl(path))
+    assert f"{path}:2: invalid UTF-8" in str(error.value)
+
+
 def test_flat_zeek_id_fields_are_accepted() -> None:
     obj = _obj()
     conn_id = obj.pop("id")

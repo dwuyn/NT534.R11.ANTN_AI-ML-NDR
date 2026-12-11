@@ -139,10 +139,21 @@ def parse_conn_obj(obj: dict, where: str = "<obj>") -> ConnRecord:
     )
 
 
-def iter_conn_jsonl(path: Path) -> Iterator[ConnRecord]:
-    with path.open("r", encoding="utf-8") as handle:
-        for lineno, line in enumerate(handle, start=1):
-            text = line.strip()
+def _jsonl_events(path: Path) -> Iterator[tuple[int, dict]]:
+    """Decode one JSON object per line, pinning errors to ``path:line``.
+
+    Reads bytes so a corrupt byte cannot be silently replaced: a strict
+    UTF-8 decode failure names the exact file and line instead.
+    """
+
+    with path.open("rb") as handle:
+        for lineno, raw in enumerate(handle, start=1):
+            try:
+                text = raw.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"{path}:{lineno}: invalid UTF-8: {exc.reason}"
+                ) from exc
             if not text:
                 continue
             try:
@@ -151,7 +162,12 @@ def iter_conn_jsonl(path: Path) -> Iterator[ConnRecord]:
                 raise ValueError(f"{path}:{lineno}: invalid JSON: {exc.msg}") from exc
             if not isinstance(obj, dict):
                 raise ValueError(f"{path}:{lineno}: expected a JSON object")
-            yield parse_conn_obj(obj, where=f"{path}:{lineno}")
+            yield lineno, obj
+
+
+def iter_conn_jsonl(path: Path) -> Iterator[ConnRecord]:
+    for lineno, obj in _jsonl_events(path):
+        yield parse_conn_obj(obj, where=f"{path}:{lineno}")
 
 
 def parse_dns_obj(obj: dict, where: str = "<obj>") -> DnsRecord:
@@ -184,20 +200,10 @@ def parse_dns_obj(obj: dict, where: str = "<obj>") -> DnsRecord:
 
 
 def iter_dns_jsonl(path: Path) -> Iterator[DnsRecord]:
-    with path.open("r", encoding="utf-8") as handle:
-        for lineno, line in enumerate(handle, start=1):
-            text = line.strip()
-            if not text:
-                continue
-            try:
-                obj = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"{path}:{lineno}: invalid JSON: {exc.msg}") from exc
-            if not isinstance(obj, dict):
-                raise ValueError(f"{path}:{lineno}: expected a JSON object")
-            if not obj.get("query"):
-                continue
-            yield parse_dns_obj(obj, where=f"{path}:{lineno}")
+    for lineno, obj in _jsonl_events(path):
+        if not obj.get("query"):
+            continue
+        yield parse_dns_obj(obj, where=f"{path}:{lineno}")
 
 
 @dataclass(frozen=True)
@@ -385,18 +391,8 @@ def _endpoints(obj: dict, where: str) -> tuple[str, int, str, int]:
 
 
 def _iter_jsonl(path: Path, parser: Callable[[dict, str], object]) -> Iterator[object]:
-    with path.open("r", encoding="utf-8") as handle:
-        for lineno, line in enumerate(handle, start=1):
-            text = line.strip()
-            if not text:
-                continue
-            try:
-                obj = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"{path}:{lineno}: invalid JSON: {exc.msg}") from exc
-            if not isinstance(obj, dict):
-                raise ValueError(f"{path}:{lineno}: expected a JSON object")
-            yield parser(obj, f"{path}:{lineno}")
+    for lineno, obj in _jsonl_events(path):
+        yield parser(obj, f"{path}:{lineno}")
 
 
 def parse_ssh_obj(obj: dict, where: str = "<obj>") -> SshRecord:

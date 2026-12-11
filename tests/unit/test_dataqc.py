@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -88,6 +89,27 @@ def test_qc_run_flags_internal_gap(tmp_path: Path) -> None:
     assert report["coverage"]["fraction"] < QC_THRESHOLDS["window_coverage"]
     assert report["coverage"]["max_gap_seconds"] == pytest.approx(1810.0)
     assert "window_coverage" in report["flags"]
+
+
+def test_qc_run_records_raw_sha256_per_log(tmp_path: Path) -> None:
+    run_dir = _write_run(
+        tmp_path, "hash", 3600, _conn(BASE_TS, BASE_TS + 3600)
+    )
+    report = qc_run(run_dir)
+
+    assert report["logs"]["conn"]["sha256"] == hashlib.sha256(
+        (run_dir / "conn.jsonl").read_bytes()
+    ).hexdigest()
+
+
+def test_qc_run_reports_invalid_utf8_path_and_line(tmp_path: Path) -> None:
+    run_dir = _write_run(
+        tmp_path, "bad-utf8", 3600, _conn(BASE_TS, BASE_TS + 3600)
+    )
+    (run_dir / "conn.jsonl").write_bytes(b'{"ts": 1.0}\n\xff\n')
+
+    with pytest.raises(ValueError, match=f"conn.jsonl:2: invalid UTF-8"):
+        qc_run(run_dir)
 
 
 def test_qc_run_flags_collapsed_timestamps(tmp_path: Path) -> None:

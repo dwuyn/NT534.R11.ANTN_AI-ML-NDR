@@ -42,7 +42,11 @@ Thư mục này là bộ tài liệu thiết kế cho việc bổ sung lớp AI/
 | [`02-system-design.md`](./02-system-design.md) | Thiết kế chi tiết: kiến trúc, data contract, feature, model card, risk fusion, deployment, MLOps, bảo mật | Kỹ sư triển khai |
 | [`03-implementation-plan.md`](./03-implementation-plan.md) | Kế hoạch triển khai theo pha, backlog, test, đánh giá, demo, traceability, risk register | Nhóm đồ án, người review |
 | [`04-progress.md`](./04-progress.md) | Theo dõi tiến độ P0–P4, detector D1–D9, milestone log, việc tiếp theo | Nhóm đồ án, người review |
+| [`07-dataset-sources.md`](./07-dataset-sources.md) | Nguồn public, quy trình prep/QC/audit/public-train, yêu cầu CIC-IDS-2017, artifact | Kỹ sư dữ liệu, người review |
+| [`08-context-report.md`](./08-context-report.md) | Báo cáo ngữ cảnh hệ thống NDR hiện có, kiến trúc AI/ML, contract, detector, kết quả | Nhóm đồ án, giảng viên |
 | [`09-ml-redesign.md`](./09-ml-redesign.md) | Thiết kế lại lớp ML v2: score theo benign-percentile, ngưỡng theo FP/ngày, heuristic-first, giao thức đánh giá, nguồn dữ liệu | Kỹ sư triển khai, người review |
+| [`10-public-models.md`](./10-public-models.md) | Bộ model public D1–D7: nguồn, scorer + lý do, metric report split, hạn chế, quy trình triển khai | Kỹ sư triển khai, người review |
+| [`audits/`](./audits/) | Audit §6.4 từng detector: probe, LOFO/LOSO, heuristic vs learned, quyết định, report split | Người review |
 
 ## 4. Phạm vi tối thiểu (MVP) và bản đầy đủ
 

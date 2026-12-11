@@ -255,15 +255,15 @@ Chỉ scorer `lgbm` (D4/D6/D7) dùng native TreeSHAP.
 
 | ID | Tên | Scorer | Input | Entity/window | Feature | Rule | MITRE/stage |
 |---|---|---|---|---|---|---|---|
-| D1 | Anomaly | iforest + conformal | conn | host/300s | 18 | `NDR-ML-ANOM-001` | corroboration |
-| D2 | Port scan | heuristic | conn | src/300s | 9 | `NDR-ML-SCAN-001` | TA0007, T1046, stage 1 |
-| D3 | Brute force | heuristic | ssh/ftp/conn | (src,service)/300s | 9 | `NDR-ML-BRUTE-001` | TA0006, T1110, stage 2 |
-| D4 | Malware download | lgbm | http/files/ssl/intel | HTTP request/1s | 22 | `NDR-ML-MALWARE-001` | TA0011, T1105, stage 3 |
-| D5 | C2 beacon | heuristic + iforest + novelty, 2 mức | conn | host pair/900s (suspicion), 3600s (confirmed) | 27 | `NDR-ML-BEACON-001` | TA0011, T1071.001/T1573, stage 4 |
-| D6 | Lateral movement | lgbm | smb_mapping/smb_files/dce_rpc | src/600s | 13 | `NDR-ML-LATERAL-001` | TA0008/TA0002, T1021.002/T1569.002, stage 5 |
-| D7 | DNS tunnel | lgbm lexical + heuristic | dns | host-domain/300s | 26 | `NDR-ML-DNS-001` | TA0010/TA0011, T1048/T1071.004, stage 6 |
+| D1 | Anomaly | iforest + conformal | conn | host/300s | 11 | `NDR-ML-ANOM-001` | corroboration |
+| D2 | Port scan | heuristic | conn | src/300s | 17 | `NDR-ML-SCAN-001` | TA0007, T1046, stage 1 |
+| D3 | Brute force | heuristic | ssh/ftp/conn | (src,service)/300s | 10 | `NDR-ML-BRUTE-001` | TA0006, T1110, stage 2 |
+| D4 | Malware download | heuristic | http/files/ssl/intel | HTTP request/1s | 30 | `NDR-ML-MALWARE-001` | TA0011, T1105, stage 3 |
+| D5 | C2 beacon | public: heuristic; lab: heuristic + iforest + novelty, 2 mức | conn | host pair/900s (suspicion), 3600s (confirmed) | 35 | `NDR-ML-BEACON-001` | TA0011, T1071.001/T1573, stage 4 |
+| D6 | Lateral movement | heuristic rule | smb_mapping/smb_files/dce_rpc | src/600s | 19 | `NDR-ML-LATERAL-001` | TA0008/TA0002, T1021.002/T1569.002, stage 5 |
+| D7 | DNS tunnel | public: heuristic; lab: lgbm lexical + heuristic | dns | host-domain/300s | 30 | `NDR-ML-DNS-001` | TA0010/TA0011, T1048/T1071.004, stage 6 |
 
-D5 gộp 3 thành phần Bonferroni `m = 3`; D7 pretrain lexical trên public rồi calibrate trên benign lab. D3 không có model public vì thiếu benign auth window; rule chuỗi D6 để Plan 2.
+Model public chọn theo §6.4: D1 iforest fail probe → chỉ corroboration; D2/D3/D4/D5/D6/D7 dùng heuristic. D5 lab vẫn gộp 3 thành phần Bonferroni `m = 3`; D7 có nhánh lgbm lexical cho lab. D3 public chỉ guard-limited vì benign CIC không có failed auth. Chi tiết trong `10-public-models.md` và `audits/D*.md`.
 
 ## 8. D8 — Risk fusion
 
@@ -416,10 +416,15 @@ ndr/synth/dns.py
 | Nguồn | Dùng cho | Dung lượng |
 |---|---|---:|
 | UWF-ZeekData24 CSV | D1/D2 conn | 10 MB + 0.6 MB |
-| CIC-IDS-2017 Tuesday/Friday | D3/D4 benign/D5/D2 fallback | 19.3 GB |
+| CIC-IDS-2017 Monday/Tuesday/Friday | benign chung D1/D3/D4/D5/D7, D3 attack dev, D4 benign | 19.3 GB |
+| IoT-23 | D1/D2/D5 benign + attack | ~12 GB |
+| CTU-13 | D1/D5 attack-only report | ~2.6 GB |
+| CSE-CIC-IDS2018 | D3 SSH brute attack | ~2 GB |
+| dns-tunnel-2023 (university-2016) | D7 môi trường thứ hai | ~1.5 GB |
+| OTRF lateral (APT29) | D6 attack dev/report | ~1 GB |
 | MTA PCAP | D4 attack/benign, SMB | 611 MB |
-| GraphTunnel | D7 tunnel | 234 MB |
-| D6 synthetic | D6 | generated |
+| GraphTunnel | D7 tunnel/wildcard/unknown | 234 MB |
+| D6 synthetic | D6 fixture | generated |
 
 UWF full Parquet sampled: **conn-only**, 27 cột, 50,444 rows/tuần. Không có ssh/http/smb/dns.
 

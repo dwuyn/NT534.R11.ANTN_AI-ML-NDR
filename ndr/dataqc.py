@@ -62,9 +62,22 @@ def merged_thresholds(
 
 
 def _iter_events(path: Path):
-    with path.open("r", encoding="utf-8") as handle:
-        for lineno, line in enumerate(handle, start=1):
-            if not line.strip():
+    """Yield ``(event, stripped_line, raw_line)`` with strict UTF-8 decoding.
+
+    Bytes are read one line at a time so a corrupt byte reports the exact
+    ``path:line`` instead of a lenient replacement character.
+    """
+
+    with path.open("rb") as handle:
+        for lineno, raw in enumerate(handle, start=1):
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"{path}:{lineno}: invalid UTF-8: {exc.reason}"
+                ) from exc
+            line = text.strip()
+            if not line:
                 continue
             try:
                 event = json.loads(line)
@@ -72,7 +85,7 @@ def _iter_events(path: Path):
                 raise ValueError(f"{path}:{lineno}: invalid JSON: {exc.msg}") from exc
             if not isinstance(event, dict):
                 raise ValueError(f"{path}:{lineno}: expected a JSON object")
-            yield event, line.strip()
+            yield event, line, raw
 
 
 def _field(event: dict, name: str):
@@ -200,13 +213,15 @@ def _log_stats(
     observed: list[float] = []
     peers: set[str] = set()
     digest = hashlib.sha256()
+    file_sha256 = hashlib.sha256()
     dns_keys: dict[tuple, list[tuple[str, bool, bool, bool]]] = defaultdict(list)
     is_dns = path.stem == "dns"
     is_conn = path.stem == "conn"
-    for event, line in _iter_events(path):
+    for event, line, raw in _iter_events(path):
         rows += 1
         digest.update(line.encode("utf-8"))
         digest.update(b"\n")
+        file_sha256.update(raw)
         if line in seen:
             duplicates += 1
         else:
@@ -237,6 +252,7 @@ def _log_stats(
         "exact_duplicates": duplicates,
         "exact_duplicate_ratio": duplicates / rows if rows else 0.0,
         "digest": digest.hexdigest(),
+        "sha256": file_sha256.hexdigest(),
     }
     return stats, dns_keys, observed, peers
 
