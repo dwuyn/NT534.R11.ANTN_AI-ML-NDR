@@ -939,6 +939,9 @@ git commit -m "docs: lab ml pipeline and stream worker"
 
 **Interfaces:** operational; no new code.
 
+**Scheduling:** Steps 1–3 need only Tasks 1–4. Start collection as soon as those merge and let
+the 9 days run in the background while Tasks 5–15 are implemented; Steps 4–5 wait for both.
+
 - [ ] **Step 1: Chốt split trước khi thu**
 
 Write `configs/lab-v3-splits.json` mapping every variant id to `train` or `report` (days 1–2 vs 6–7) and the D1 held-out family; commit it before any collection run.
