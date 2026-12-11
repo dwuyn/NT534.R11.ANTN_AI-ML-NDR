@@ -72,7 +72,9 @@ mục report/limits của từng audit tương ứng (`audits/D2.md`, `D4.md`, `
 Đọc bảng theo alert-level sau D8 dedup. **D1** không nằm trong `ALERT_RULES`
 (corroboration-only) nên `public-eval` đếm 0 alert; audit D1 đo detection window trực
 tiếp (6/11 run). **D5** cộng cả hai mức cửa sổ (900 s + 3600 s) sau dedup; 6 alert
-attack-unmatched (bot khác trong run attack) báo riêng, không chia cho ngày benign.
+attack-unmatched báo riêng, không chia cho ngày benign: 2 là web traffic thường của
+workstation không phải bot trong capture Friday (benign FP thật bị loại khỏi FP/ngày) và
+4 là probe internet vào background IoT-23 49-1; FP/ngày benign vì thế hơi thấp.
 **D7** gồm 3 block CIC + 4 run university benign: CIC đóng góp 0 alert, university
 212 alert / 4 h = 1 272 alert/ngày (window-level 84 852 alert-window/ngày), toàn bộ từ
 resolver/forwarder, không phải tunneling. Chi tiết theo variant:
@@ -129,9 +131,11 @@ uv run ndr infer --runs <run dirs> --models models-target --workdir <out>
   attack-unmatched; recall report 0.875, miss các run không có HTTP. HTTPS không giải mã
   thì mù.
 - **D5** recall report 0.538 (7/13 run sau khi gộp CIC bot) và alert-level **32.29
-  FP/ngày** (CI 10.48–75.35; detector-level 38.74); 6 alert attack-unmatched (bot khác
-  trong run attack) báo riêng. CIC bot không beacon đều, IoT benign thưa; allowlist theo
-  port có thể bỏ sót C2 trên port dịch vụ; popularity evasion bằng hạ tầng dùng chung.
+  FP/ngày** (CI 10.48–75.35; detector-level 38.74); 6 alert attack-unmatched báo riêng:
+  2 web traffic benign của workstation Friday (bị loại khỏi FP/ngày, nên con số hơi
+  thấp) + 4 probe internet trong background IoT-23 49-1. CIC bot không beacon đều, IoT
+  benign thưa; allowlist theo port có thể bỏ sót C2 trên port dịch vụ; popularity
+  evasion bằng hạ tầng dùng chung.
 - **D6** FP 0/ngày (CI 0–18.63) là guard-limited: benign CIC không có chuỗi admin hợp
   lệ (SCCM/PDQ/backup) nên chưa kiểm chứng precision; recall 0.750, miss reconnaissance
   và enumeration không có primitive thực thi.

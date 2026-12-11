@@ -418,7 +418,7 @@ ndr/synth/dns.py
 | UWF-ZeekData24 CSV | D1/D2 conn | 10 MB + 0.6 MB |
 | CIC-IDS-2017 Monday/Tuesday/Friday | benign chung D1/D3/D4/D5/D7, D3 attack dev, D4 benign | 19.3 GB |
 | IoT-23 | D1/D2/D5 benign + attack | ~12 GB |
-| CTU-13 | D1/D5 attack-only report | ~2.6 GB |
+| CTU-13 | D1/D5 attack-only report; D4 train/report | ~2.6 GB |
 | CSE-CIC-IDS2018 | D3 SSH brute attack | ~2 GB |
 | dns-tunnel-2023 (university-2016) | D7 môi trường thứ hai | ~1.5 GB |
 | OTRF lateral (APT29) | D6 attack dev/report | ~1 GB |

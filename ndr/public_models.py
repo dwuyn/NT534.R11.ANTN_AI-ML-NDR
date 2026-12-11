@@ -552,6 +552,7 @@ def _evaluate(
         if run.kind == "benign":
             benign_runs.setdefault(run.source or "unknown", []).append(run)
     attack_run = [run for run, _ in records if run.kind == "attack"]
+    by_snapshot = {event.snapshot_id: event for event in events}
     fp_by_source: dict[str, int] = {}
     for alert in alerts:
         candidates = [
@@ -560,8 +561,8 @@ def _evaluate(
             if run.attacker_ip == alert.entities.get("src_ip")
         ]
         if any(
-            alert_matches_run(alert, run)
-            or _alert_other_destination_overlaps(alert, run)
+            alert_matches_run(alert, run, by_snapshot)
+            or _alert_other_destination_overlaps(alert, run, by_snapshot)
             for run in candidates
         ):
             continue

@@ -9,7 +9,7 @@ Ghi lại input public dùng bởi `ndr dataset-prep`. Dữ liệu tải về đ
 | MTA | [Malware-Traffic-Analysis exercises](https://malware-traffic-analysis.net/training-exercises.html) | `data/datasets/mta/*.pcap` | D4 attack mẫu, feature dev | Theo điều khoản của site; không redistribute malware |
 | GraphTunnel | [DNS-Tunnel-Datasets](https://github.com/ggyggy666/DNS-Tunnel-Datasets) | `data/datasets/graph-tunnel/normal/normal/*.pcap`, `tunnel/*.pcap`, `tunnel/*/*.pcap` | D7 pretrain lexical, `unknownTunnel` robustness, `wildcard` hard negative | Cite GraphTunnel paper và dataset |
 | IoT-23 | [Stratosphere IoT-23](https://www.stratosphereips.org/datasets-iot23) | `data/datasets/iot-23/`, runs `data/runs-v3/iot-23` | D1/D2/D5 benign baseline + C&C/HeartBeat/scan attack | Cite Garcia, Parmisano, Erquiaga, *IoT-23*, Sensors 2020; CC BY |
-| CTU-13 | [Stratosphere CTU-13](https://www.stratosphereips.org/datasets-ctu13) | `data/datasets/ctu-13/`, runs `data/runs-v3/ctu-13` | D1/D5 attack-only report (bot, neris, rbot, qvod, fast-flux) | Cite Garcia et al., *An empirical comparison of botnet detection methods*, C&S 2014 |
+| CTU-13 | [Stratosphere CTU-13](https://www.stratosphereips.org/datasets-ctu13) | `data/datasets/ctu-13/`, runs `data/runs-v3/ctu-13` | D1/D5 attack-only report; D4 train/report (download) | Cite Garcia et al., *An empirical comparison of botnet detection methods*, C&S 2014 |
 | CSE-CIC-IDS2018 | [CSE-CIC-IDS2018](https://www.unb.ca/cic/datasets/ids-2018.html) | `data/datasets/cse-cic-ids2018/`, runs `data/runs-v3/cse-cic-ids2018` | D3 SSH brute attack report | Cite CIC/UNB; benign CIC-IDS-2017 là nguồn benign D3 |
 | dns-tunnel-2023 | [Stratosphere dns-tunnel-2023 / university-2016](https://www.stratosphereips.org/datasets) | `data/datasets/dns-tunnel-2023/`, runs `data/runs-v3/dns-tunnel-2023` | D7 môi trường thứ hai: benign university + 27 attack, 9 tool | Single-class theo detector → chỉ LOSO/report ngoài môi trường |
 | OTRF | [OTRF Security-Datasets APT29](https://github.com/OTRF/Security-Datasets/tree/master/datasets/compound/apt29) | `data/datasets/otrf-lateral/`, runs `data/runs-v3/otrf-lateral` | D6 lateral SMB/DCE-RPC attack dev + report | Attack-only, tự gán nhãn theo timeline emulation |
@@ -54,8 +54,10 @@ uv run python scripts/assemble_public_models.py build-D1 ... build-D7 \
   Stratosphere; OTRF gán theo timeline emulation; `cic-ids-2017-benign-downloads` là 10
   bản sao một cửa sổ nên chỉ tính một run. CIC bot Friday có nhiều bot online cùng lúc:
   `_bot_runs` gộp mỗi bot thành một run trên toàn khoảng hoạt động (migration một lần:
-  `uv run python scripts/merge_cic_bot_runs.py data/runs-v3/d5`); alert từ bot khác
-  trong run attack được báo riêng là attack-run unmatched, không tính FP/ngày benign.
+  `uv run python scripts/merge_cic_bot_runs.py --runs data/runs-v3/d5 --raw data/datasets/cic-ids-2017/raw/friday`);
+  chạy lại từ raw cho **mọi** log type qua `prepare_lab_runs`. Alert không khớp attack
+  run được báo riêng là attack-run unmatched, không tính FP/ngày benign; trong D5 có 2
+  web traffic benign của workstation Friday bị xếp vào nhóm này nên FP/ngày hơi thấp.
 
 ## Yêu cầu CIC-IDS-2017
 
