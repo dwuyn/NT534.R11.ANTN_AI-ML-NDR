@@ -441,7 +441,7 @@ riêng. Scorer: D1 iforest (corroboration-only), D2–D7 heuristic. Alert-level 
 | Detector | Model | Run recall | Alert FP/ngày | Ngân sách |
 |---|---|---|---:|---:|
 | D1 | `anomaly_iforest` | 0/11 alert; 35 detection window | 0.00 alert; 19.55 detector | 5.0 |
-| D2 | `scan_heuristic` | 3/3 = 1.000 | 1.12 | 24.0 |
+| D2 | `scan_heuristic` | 3/3 = 1.000 | 1.12 alert; 3.35 detector | 24.0 |
 | D3 | `brute_heuristic` | 3/3 = 1.000 | 0.00 (CI 0–23.82) | 24.0 |
 | D4 | `malware_heuristic` | 28/32 = 0.875 | 20.20 alert; 25.25 detector | 24.0 |
 | D5 | `beaconing_heuristic` | 7/13 = 0.538 | 32.29 alert; 38.74 detector | 24.0 |

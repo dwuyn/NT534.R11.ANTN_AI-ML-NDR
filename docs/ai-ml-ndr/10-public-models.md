@@ -62,7 +62,7 @@ mục report/limits của từng audit tương ứng (`audits/D2.md`, `D4.md`, `
 | Detector | Model | Report days | Run recall (95% CI) | Alert FP/ngày (95% CI) | Ngân sách |
 |---|---|---:|---|---:|---:|
 | D1 | `anomaly_iforest` | 1.790 | 0/11 = 0.000 (0.000–0.259) | 0 = 0.00 (0.00–2.06) | 5.0/ngày |
-| D2 | `scan_heuristic` | 1.790 | 3/3 = 1.000 (0.438–1.000) | 2 = 1.12 (0.14–4.04) | 24.0/ngày |
+| D2 | `scan_heuristic` | 1.790 | 3/3 = 1.000 (0.438–1.000) | 2 = 1.12 (0.14–4.04); detector 6 = 3.35 | 24.0/ngày |
 | D3 | `brute_heuristic` | 0.155 | 3/3 = 1.000 (0.438–1.000) | 0 = 0.00 (0.00–23.82) | 24.0/ngày |
 | D4 | `malware_heuristic` | 0.198 | 28/32 = 0.875 (0.719–0.950) | 4 = 20.20 (5.50–51.72); detector 25.25 | 24.0/ngày |
 | D5 | `beaconing_heuristic` | 0.155 | 7/13 = 0.538 (0.291–0.768) | 5 = 32.29 (10.48–75.35); detector 38.74 | 24.0/ngày |
