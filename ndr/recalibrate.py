@@ -39,10 +39,8 @@ MODEL_NAMES = {
     "scan_heuristic": "D2",
     "brute_heuristic": "D3",
     "malware_heuristic": "D4",
-    "malware_lgbm": "D4",
     "beaconing_heuristic_iforest": "D5",
     "lateral_rule": "D6",
-    "lateral_lgbm": "D6",
     "dns_tunnel_lgbm": "D7",
 }
 SUPPORTED = ", ".join(f"{name} ({detector})" for name, detector in MODEL_NAMES.items())

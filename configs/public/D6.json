@@ -8,7 +8,17 @@
     "d1/cic-benign-03",
     "d1/cic-benign-04",
     "d1/cic-benign-05",
-    "d1/cic-benign-06"
+    "d1/cic-benign-06",
+    "otrf-lateral/otrf-covenant-dcom-excel4macro-covenant_dcom_executeexcel4macro_allowed_2020-09-17174542",
+    "otrf-lateral/otrf-empire-dcom-shellwindows-empire_dcom_shellwindows_WORKSTATION5_2020-09-18130751",
+    "otrf-lateral/otrf-empire-dcom-shellwindows-empire_dcom_shellwindows_WORKSTATION6_2020-09-18130751",
+    "otrf-lateral/otrf-covenant-dcom-registerxll-covenant_dcom_registerxll_2020-09-18145959",
+    "otrf-lateral/otrf-covenant-dcom-dll-hijack-covenant_dcom_iertutil_dll_hijack_WORKSTATION5_2020-10-09183000",
+    "otrf-lateral/otrf-covenant-dcom-dll-hijack-covenant_dcom_iertutil_dll_hijack_WORKSTATION6_2020-10-09183000",
+    "otrf-lateral/otrf-covenant-wmi-event-subscription-covenant_wmi_remote_event_subscription_ActiveScriptEventConsumers_WORKSTATION5_2020-09-01103012",
+    "otrf-lateral/otrf-covenant-wmi-event-subscription-covenant_wmi_remote_event_subscription_ActiveScriptEventConsumers_WORKSTATION6_2020-09-01103012",
+    "otrf-lateral/otrf-empire-smb-service-dll-hijack-empire_shell_dcerpc_smb_service_dll_hijack_2020-09-21232839",
+    "otrf-lateral/otrf-covenant-smb-copy-covenant_copy_smb_CreateRequest_2020-09-22145302"
   ],
   "calibration": [
     "d1/cic-benign-07",
@@ -26,13 +36,7 @@
     "otrf-lateral/otrf-covenant-svcctl-start-covenant_sharpsc_start_dcerpc_smb_svcctl_2020-08-06030120",
     "otrf-lateral/otrf-covenant-svcctl-stop-covenant_sharpsc_stop_dcerpc_smb_svcctl_2020-08-06031938",
     "otrf-lateral/otrf-covenant-wmi-create-covenant_sharpwmi_create_dcerpc_wmi_2020-08-06035621",
-    "otrf-lateral/otrf-covenant-wmi-event-subscription-covenant_wmi_remote_event_subscription_ActiveScriptEventConsumers_WORKSTATION5_2020-09-01103012",
-    "otrf-lateral/otrf-covenant-wmi-event-subscription-covenant_wmi_remote_event_subscription_ActiveScriptEventConsumers_WORKSTATION6_2020-09-01103012",
     "otrf-lateral/otrf-mimikatz-zerologon-mimikatz_CVE-2020-1472_Unauthenticated_NetrServerAuthenticate2_2020-09-16233923",
-    "otrf-lateral/otrf-covenant-dcom-excel4macro-covenant_dcom_executeexcel4macro_allowed_2020-09-17174542",
-    "otrf-lateral/otrf-empire-dcom-shellwindows-empire_dcom_shellwindows_WORKSTATION5_2020-09-18130751",
-    "otrf-lateral/otrf-empire-dcom-shellwindows-empire_dcom_shellwindows_WORKSTATION6_2020-09-18130751",
-    "otrf-lateral/otrf-covenant-dcom-registerxll-covenant_dcom_registerxll_2020-09-18145959",
     "otrf-lateral/otrf-empire-smbexec-empire_smbexec_dcerpc_smb_svcctl_WORKSTATION5_2020-09-20025716",
     "otrf-lateral/otrf-empire-smbexec-empire_smbexec_dcerpc_smb_svcctl_WORKSTATION6_2020-09-20025716",
     "otrf-lateral/otrf-empire-psexec-svcctl-empire_psexec_dcerpc_tcp_svcctl_WORKSTATION5_2020-09-20121608",
@@ -41,16 +45,12 @@
     "otrf-lateral/otrf-empire-msbuild-wmi-smb-empire_msbuild_dcerpc_wmi_smb_WORKSTATION6_2020-09-20173857",
     "otrf-lateral/otrf-empire-wmi-execmethod-empire_wmi_dcerpc_wmi_IWbemServices_ExecMethod_WORKSTATION5_2020-09-21001437",
     "otrf-lateral/otrf-empire-wmi-execmethod-empire_wmi_dcerpc_wmi_IWbemServices_ExecMethod_WORKSTATION6_2020-09-21001437",
-    "otrf-lateral/otrf-empire-smb-service-dll-hijack-empire_shell_dcerpc_smb_service_dll_hijack_2020-09-21232839",
-    "otrf-lateral/otrf-covenant-smb-copy-covenant_copy_smb_CreateRequest_2020-09-22145302",
     "otrf-lateral/otrf-covenant-wmi-dll-hijack-covenant_wmi_wbemcomn_dll_hijack_WORKSTATION5_2020-10-09173318",
     "otrf-lateral/otrf-covenant-wmi-dll-hijack-covenant_wmi_wbemcomn_dll_hijack_WORKSTATION6_2020-10-09173318",
-    "otrf-lateral/otrf-covenant-dcom-dll-hijack-covenant_dcom_iertutil_dll_hijack_WORKSTATION5_2020-10-09183000",
-    "otrf-lateral/otrf-covenant-dcom-dll-hijack-covenant_dcom_iertutil_dll_hijack_WORKSTATION6_2020-10-09183000",
     "otrf-lateral/otrf-purplesharp-ad-playbook-purplesharp_ad_playbook_I_2020-10-22042947",
     "otrf-lateral/otrf-schtasks-create-schtask_create_2020-12-1907003032",
     "otrf-lateral/otrf-schtasks-modify-schtask_modification_2020-12-1907505969"
   ],
   "min_events": 3,
-  "notes": "Benign: CIC-IDS-2017 one-hour blocks (Mon 8 + Tue 4) from data/runs-v3/d1 (the d6 directory holds only the synthetic fixture) split chronologically 6/3/3; the derived Friday capture is report-only and counts once (10 identical copies). Attacks: OTRF Security-Datasets lateral-movement captures (30 D6-positive; 3 psremoting runs with empty expected_detection excluded); OTRF is attack-only, so leave-one-source-out and the benign probe are unavailable and the learned scorer cannot be adopted. The scorer is the spec 5.5 rule chain (BZAR / ATT&CK DET0530): SMB admin-share write or IPC$/svcctl connect -> svcctl task/WMI/DCOM execution against the same destination within 10 minutes, with exact RPC operation allowlists, named-pipe evidence, extension-agnostic service binary writes and a benign in-degree percentile for destination criticality (the hard-coded IP is gone). The synthetic d6 corpus fails QC (window_coverage) and is a pipeline fixture only. Calibration floor at F=24/day: |B|=270 windows over 0.1285 day, W_day=2104/day, requested alpha 0.0114 > alpha_max 0.01 so alpha is clamped to 0.01, floor=200 <= 270; realized rate <= 21/day. CIC benign contains no service-creation/execution RPC, so measured FP/day is guard-limited; public data has no SCCM/PsExec-like admin hard negative. Recalibrate on target benign before deployment."
+  "notes": "Benign: CIC-IDS-2017 one-hour blocks (Mon 8 + Tue 4) from data/runs-v3/d1 split chronologically 6/3/3; the derived Friday capture is report-only and counts once (10 identical copies). Attack split by technique family (variant): the 10 OTRF runs that motivated the DCOM (dcom_activate), WMI-event (wmi_event_count) and write-into-guard (service_binary_write_count) additions stay in train/dev; the 20 held-out D6-positive runs cover the other families and were not used for any choice. The 3 psremoting runs (empty expected_detection) are excluded. OTRF is attack-only, so leave-one-source-out and the benign probe are unavailable and the learned scorer cannot be adopted. The scorer is the spec 5.5 rule chain (BZAR / ATT&CK DET0530): SMB admin-share write or IPC$/svcctl connect -> svcctl task/WMI/DCOM execution against the same destination within 10 minutes (0 < delta <= 600 s), exact RPC operation allowlists, named-pipe evidence, extension-agnostic service-binary writes, sliding 600/60 windows, and a guard that requires an execution primitive or admin service-binary write. Calibration floor at F=24/day: |B|=270 windows over 0.1285 day, W_day=2101.6/day, F/alpha capped at alpha_max=0.01, floor=200 <= 270; realised <= 21 alerts/day. Report benign has no SCCM/PsExec-style admin traffic, so precision is guard-limited and must be recalibrated on target benign before deployment."
 }
