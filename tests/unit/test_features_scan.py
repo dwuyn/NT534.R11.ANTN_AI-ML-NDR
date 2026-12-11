@@ -179,3 +179,29 @@ def test_build_scan_snapshots_entity_and_min_events() -> None:
     assert snapshot.context["conn_count"] == 12
     assert len(snapshot.context["uids"]) == 12
     assert snapshot.context["uids"][0] == "C0"
+
+
+def test_scan_tracker_shares_baseline_seed_table() -> None:
+    from ndr.features.scan import ScanTracker
+
+    baseline = _baseline()
+    tracker = ScanTracker.from_baseline(baseline)
+    # The huge benign destination table must be referenced, not copied.
+    assert tracker.seeded is baseline.dst_host_counts
+
+    # A shared (read-only) seed table walks exactly like a private copy.
+    copied = ScanTracker(
+        theta0=baseline.first_contact_success(),
+        seeded=set(baseline.dst_host_counts),
+    )
+    records = _records()
+    end = max(record.ts for record in records)
+    for walker in (tracker, copied):
+        walker.observe(records, end)
+    assert tracker.llr == copied.llr
+    assert tracker.first_seen == copied.first_seen
+    assert tracker.novel_dst_ratio(records, min(record.ts for record in records)) == (
+        copied.novel_dst_ratio(records, min(record.ts for record in records))
+    )
+    # Membership only: later baseline edits stay visible without leaking writes.
+    assert set(baseline.dst_host_counts) == {"10.0.0.2"}

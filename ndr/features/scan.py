@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.baseline import (
@@ -76,14 +76,18 @@ class ScanTracker:
     llr: float = 0.0
     last_seen: dict[str, float] = field(default_factory=dict)
     first_seen: dict[str, float] = field(default_factory=dict)
-    seeded: set[str] = field(default_factory=set)
+    #: Destinations already contacted on the benign corpus.  The baseline
+    #: mapping is shared read-only (never mutated) instead of copied: copying
+    #: it per source doubles a potentially huge table and was the audit
+    #: MemoryError under the 7 GB guard.
+    seeded: Mapping[str, int] = field(default_factory=dict)
     frontier: float | None = None
 
     @classmethod
     def from_baseline(cls, baseline: BaselineProfile) -> ScanTracker:
         return cls(
             theta0=baseline.first_contact_success(),
-            seeded=set(baseline.dst_host_counts),
+            seeded=baseline.dst_host_counts,
         )
 
     def observe(self, records: Sequence[ConnRecord], end_ts: float) -> None:
