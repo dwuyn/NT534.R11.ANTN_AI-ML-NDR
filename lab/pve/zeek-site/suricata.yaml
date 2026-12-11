@@ -1,0 +1,41 @@
+%YAML 1.1
+---
+# Lab replay configuration for jasonish/suricata:8.0.
+# Task 1's replay mounts this directory at /site and the ET Open snapshot
+# (suricata-update output) read-only at /var/lib/suricata/rules.
+default-log-dir: /out
+default-rule-path: /var/lib/suricata/rules
+rule-files:
+  - suricata.rules
+
+vars:
+  address-groups:
+    HOME_NET: "[10.77.0.0/24,10.88.0.0/24]"
+    EXTERNAL_NET: "!$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+    SSH_PORTS: "22"
+
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types:
+        - alert
+        - anomaly
+        - http
+        - dns
+        - tls
+        - ssh
+        - smb
+        - flow
+  - fast:
+      enabled: no
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes

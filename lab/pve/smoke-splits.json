@@ -1,0 +1,26 @@
+{
+  "variants": {
+    "atexec": "train",
+    "beacon_fast": "train",
+    "beacon_https": "train",
+    "beacon_jitter": "train",
+    "dns_fast": "train",
+    "dns_slow": "train",
+    "dnscat2": "train",
+    "hydra_ftp": "train",
+    "hydra_slow": "train",
+    "hydra_ssh": "train",
+    "iodine": "train",
+    "masscan": "train",
+    "nmap_fast": "train",
+    "nmap_horizontal": "train",
+    "nmap_slow": "train",
+    "psexec": "train",
+    "smb_slow": "train",
+    "smb_valid_account": "train",
+    "smbexec": "train",
+    "spray": "train",
+    "success_after_fail": "train",
+    "wmiexec": "train"
+  }
+}

@@ -29,6 +29,8 @@ from ndr.lab import (
     run_lab_eval,
     train_lab_models,
 )
+from ndr.labgen.day import run_day
+from ndr.labgen.inventory import inventory
 from ndr.labgen.replay import (
     SURICATA_IMAGE,
     ZEEK_IMAGE,
@@ -525,6 +527,28 @@ def _site_commit(site_dir: Path) -> str:
     if result.returncode != 0:
         return "unknown"
     return result.stdout.strip() or "unknown"
+
+
+def _cmd_labgen_benign(args: argparse.Namespace) -> int:
+    return run_day(
+        args.profile,
+        day=args.day,
+        grace=args.grace,
+        dry_run=args.dry_run,
+    )
+
+
+def _cmd_labgen_inventory(args: argparse.Namespace) -> int:
+    report = inventory()
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"ok: {report['ok']}")
+        for problem in report["problems"]:
+            print(f"problem: {problem}")
+        for name in report["missing"]:
+            print(f"missing: {name}")
+    return 0 if report["ok"] else 1
 
 
 def _cmd_labgen_replay(args: argparse.Namespace) -> int:
@@ -1303,6 +1327,32 @@ def _build_parser() -> argparse.ArgumentParser:
     labgen_replay.add_argument("--rules", required=True)
     labgen_replay.add_argument("--docker", default="docker")
     labgen_replay.set_defaults(func=_cmd_labgen_replay)
+
+    labgen_benign = labgen_sub.add_parser(
+        "benign", help="run one seeded benign day (systemd timer entry point)"
+    )
+    labgen_benign.add_argument(
+        "--profile",
+        required=True,
+        help="profile or instance: client, client-210, victim, service, windows",
+    )
+    labgen_benign.add_argument("--day", default="today")
+    labgen_benign.add_argument(
+        "--grace",
+        type=float,
+        default=300.0,
+        help="seconds an action may be late before it is skipped",
+    )
+    labgen_benign.add_argument(
+        "--dry-run", action="store_true", help="print the plan without running it"
+    )
+    labgen_benign.set_defaults(func=_cmd_labgen_benign)
+
+    labgen_inventory = labgen_sub.add_parser(
+        "inventory", help="check the PVE lab topology"
+    )
+    labgen_inventory.add_argument("--json", action="store_true")
+    labgen_inventory.set_defaults(func=_cmd_labgen_inventory)
 
     elk_export = subparsers.add_parser(
         "elk-export", help="write fused alerts to Elasticsearch"

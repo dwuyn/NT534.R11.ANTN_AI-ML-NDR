@@ -1,0 +1,13 @@
+[Unit]
+Description=NDR lab NAT and attacker isolation rules
+After=network-online.target
+Wants=network-online.target
+Before=ndr-capture.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ndr-firewall.sh
+
+[Install]
+WantedBy=multi-user.target

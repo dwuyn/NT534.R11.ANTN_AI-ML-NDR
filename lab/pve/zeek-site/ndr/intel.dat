@@ -1,0 +1,6 @@
+# Copied from qth24/NDR commit feb2ed5 sensor/zeek/site/ndr/intel.dat on 2026-12-12.
+# Lab-only copy; thresholds are unchanged. Site-specific redefinitions live
+# in lab-redef.zeek (subnets and lab addresses) and local.zeek (paths).
+#fields	indicator	indicator_type	meta.source	meta.do_notice	meta.desc
+10.88.0.20	Intel::ADDR	ndr-lab	T	Lab C2 / attacker DNS server (CT 201 WAN)
+exfil.lab	Intel::DOMAIN	ndr-lab	T	Lab attacker domain (DNS tunneling, suffix-matched by ndr/intel.zeek)

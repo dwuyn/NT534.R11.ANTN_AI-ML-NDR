@@ -1,0 +1,15 @@
+[Unit]
+Description=NDR lab benign traffic day for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/ndr-lab/secrets.env
+WorkingDirectory=/opt/ndr-lab/repo
+ExecStart=/usr/local/bin/ndr-lab labgen benign --profile %i --day today
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

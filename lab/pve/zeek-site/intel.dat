@@ -1,0 +1,4 @@
+# Copied from qth24/NDR commit feb2ed5 sensor/zeek/site/intel.dat on 2026-12-12.
+# Lab-only copy; thresholds are unchanged. Site-specific redefinitions live
+# in lab-redef.zeek (subnets and lab addresses) and local.zeek (paths).
+#fields	indicator	indicator_type	meta.source	meta.desc

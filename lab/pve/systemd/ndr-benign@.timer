@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily NDR lab benign traffic for %i
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+OnBootSec=10min
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

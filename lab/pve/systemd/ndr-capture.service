@@ -1,0 +1,15 @@
+[Unit]
+Description=NDR lab packet capture on the LAN bridge
+After=network-online.target ndr-firewall.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /mnt/hdd-other/ndr-lab/pcap
+# Hourly rotation, keep every file; %% escapes systemd's specifier syntax.
+ExecStart=/usr/bin/tcpdump -i vmbr1 -s 0 -U -G 3600 -w /mnt/hdd-other/ndr-lab/pcap/%%Y%%m%%dT%%H%%M%%S.pcap -Z root
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
