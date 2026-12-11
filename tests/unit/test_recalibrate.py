@@ -95,7 +95,9 @@ def _train_scan_model(tmp_path: Path) -> Path:
     return model
 
 
-def test_recalibrate_refits_only_the_calibrator(tmp_path: Path) -> None:
+def test_recalibrate_refits_calibrator_and_scan_baseline(tmp_path: Path) -> None:
+    from ndr.features.baseline import load_profile
+
     model = _train_scan_model(tmp_path)
     before_baseline = (model / "baseline.json").read_bytes()
     before = ModelMetadata.model_validate_json(
@@ -106,7 +108,19 @@ def test_recalibrate_refits_only_the_calibrator(tmp_path: Path) -> None:
 
     metadata = recalibrate_model(model, target_runs, out, fp_budget_per_day=50.0)
 
-    assert (out / "baseline.json").read_bytes() == before_baseline
+    # theta0 and the known-destination set are target-environment parameters:
+    # recalibration rebuilds them instead of shipping the public baseline.
+    assert (out / "baseline.json").read_bytes() != before_baseline
+    profile = load_profile(out / "baseline.json")
+    assert profile.feature_set_version == before.feature_set_version
+    assert set(profile.dst_host_counts) == {
+        f"198.18.0.{index}" for index in range(1, 8)
+    }
+    assert sum(profile.dst_host_counts.values()) == 5 * 360
+    assert profile.first_contact_success() == pytest.approx(0.95)
+    assert metadata.training["theta0"] == pytest.approx(0.95)
+    assert metadata.training["known_destinations"] == 7
+
     assert (out / "calibration.npz").is_file()
     assert (out / "metadata.json").is_file()
     assert metadata.feature_set_version == before.feature_set_version
