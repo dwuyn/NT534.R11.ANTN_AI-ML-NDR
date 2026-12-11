@@ -1,0 +1,636 @@
+"""Seeded benign traffic profiles with hard negatives for the PVE lab.
+
+The generator runs on the PVE host. Every action carries the guest vmid; the
+guest-side command is executed through ``pct exec`` (Linux containers) or
+``qm guest exec`` (the Windows VM). ``plan_day`` is pure so any day can be
+replayed from its seed, and ``action_argv`` is pure so plans are testable
+without a running lab.
+"""
+
+from __future__ import annotations
+
+import random
+import shlex
+import subprocess
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+DAY_SECONDS = 86_400.0
+NIGHT = (0.0, 5 * 3600.0)
+BUSINESS = (8 * 3600.0, 19 * 3600.0)
+DAYLIGHT = (7 * 3600.0, 22 * 3600.0)
+FULL_DAY = (0.0, DAY_SECONDS)
+
+SSH_USER = "labadmin"
+SSH_WRONG_PASSWORD = "lab-wrong-password"
+SSH_PASSWORD_ENV = "NDR_LAB_SSH_PASSWORD"
+SMB_USER = "labuser"
+SMB_PASSWORD_ENV = "NDR_LAB_SMB_PASSWORD"
+WINDOWS_SHARE = "share"
+BACKUP_SOURCE = "/var/log/"
+BACKUP_ROOT = "/srv/backup/"
+SSH_OPTIONS = (
+    "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+    "-o ConnectTimeout=5 -o PreferredAuthentications=password "
+    "-o PubkeyAuthentication=no"
+)
+
+WEB_URLS = (
+    "https://www.google.com/",
+    "https://www.wikipedia.org/",
+    "https://github.com/",
+    "https://www.youtube.com/",
+    "https://www.reddit.com/",
+    "https://www.cloudflare.com/",
+)
+INTERNAL_WEB_URLS = (
+    "http://10.77.0.10/",
+    "http://10.77.0.30/",
+)
+# Long but legitimate labels: CDN edges and antivirus/Windows update endpoints.
+# Real D7 tunnels cannot be told apart by label length alone, so these are the
+# hard negatives for the DNS detector.
+DNS_LONG_NAMES = (
+    "e1234567890abcdef.dscb.akamaiedge.net",
+    "d123456789abcdef.akamaiedge.net",
+    "definitionupdates.microsoft.com",
+    "au.download.windowsupdate.com",
+    "edge-0123456789abcdef.cdn.cloudflare.net",
+    "d1a2b3c4d5e6f7ah.cloudfront.net",
+    "update-1234567890.avast.com",
+    "definition-9876543210.norton.com",
+)
+
+
+@dataclass(frozen=True)
+class LabGuest:
+    """One lab machine with its host-side executor."""
+
+    name: str
+    vmid: int
+    address: str
+    executor: str  # "pct" for LXC, "qm" for the Windows VM
+
+
+# Single source of truth for lab addressing (all /32 via the host gateway).
+LAB_GUESTS: dict[str, LabGuest] = {
+    "victim": LabGuest("victim", 200, "10.77.0.10", "pct"),
+    "service": LabGuest("service", 202, "10.77.0.30", "pct"),
+    "client1": LabGuest("client1", 210, "10.77.0.11", "pct"),
+    "client2": LabGuest("client2", 211, "10.77.0.12", "pct"),
+    "client3": LabGuest("client3", 212, "10.77.0.13", "pct"),
+    "windows": LabGuest("windows", 400, "10.77.0.40", "qm"),
+    "attacker": LabGuest("attacker", 201, "10.88.0.20", "pct"),
+}
+GUEST_BY_VMID: dict[int, LabGuest] = {
+    guest.vmid: guest for guest in LAB_GUESTS.values()
+}
+LAB_GATEWAY = "10.77.0.1"
+CLIENT_NAMES = ("client1", "client2", "client3")
+
+MONITOR_URLS = (
+    f"http://{LAB_GUESTS['victim'].address}:9100/metrics",
+    f"http://{LAB_GUESTS['client1'].address}:9100/metrics",
+    f"http://{LAB_GUESTS['client2'].address}:9100/metrics",
+    f"http://{LAB_GUESTS['client3'].address}:9100/metrics",
+    f"http://{LAB_GUESTS['windows'].address}:9182/metrics",
+)
+INVENTORY_TARGETS = tuple(
+    LAB_GUESTS[name].address
+    for name in ("victim", "client1", "client2", "client3", "windows")
+)
+
+PROFILES: dict[str, tuple[str, ...]] = {
+    "client": ("web", "apt", "ntp", "ssh_admin", "dns_long", "smb", "ftp", "backup"),
+    "victim": ("web", "apt", "ntp", "backup"),
+    "service": ("monitor", "inventory"),
+    "windows": ("windows_update", "smb", "web", "dns", "ntp"),
+}
+
+
+@dataclass(frozen=True)
+class BenignAction:
+    """One scheduled benign activity, planned on the host and run in a guest."""
+
+    kind: str
+    start_offset: float
+    duration: float
+    params: dict[str, Any]
+
+
+def _is_weekend(day_start: float) -> bool:
+    return datetime.fromtimestamp(day_start, UTC).weekday() >= 5
+
+
+def _upload_name(rng: random.Random) -> str:
+    return f"upload-{rng.randrange(16**8):08x}.txt"
+
+
+def _make(
+    rng: random.Random,
+    kind: str,
+    guest: LabGuest,
+    window: tuple[float, float],
+    duration: tuple[float, float],
+    **params: Any,
+) -> BenignAction:
+    duration_value = round(rng.uniform(*duration), 3)
+    start_value = round(rng.uniform(*window), 3)
+    latest = max(0.0, round(DAY_SECONDS - duration_value, 3))
+    return BenignAction(
+        kind=kind,
+        start_offset=min(start_value, latest),
+        duration=duration_value,
+        params={"guest": guest.vmid, **params},
+    )
+
+
+def _client_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
+    clients = [LAB_GUESTS[name] for name in CLIENT_NAMES]
+    victim = LAB_GUESTS["victim"]
+    service = LAB_GUESTS["service"]
+    windows = LAB_GUESTS["windows"]
+    weekend = _is_weekend(day_start)
+    actions: list[BenignAction] = []
+
+    web_window = DAYLIGHT if weekend else BUSINESS
+    for _ in range(rng.randint(24, 36) + (8 if weekend else 0)):
+        pool = INTERNAL_WEB_URLS if rng.random() < 0.2 else WEB_URLS
+        actions.append(
+            _make(
+                rng,
+                "web",
+                rng.choice(clients),
+                web_window,
+                (60.0, 240.0),
+                url=rng.choice(pool),
+            )
+        )
+
+    apt_count = rng.randint(1, 2) if weekend else rng.randint(3, 5)
+    for _ in range(apt_count):
+        actions.append(
+            _make(
+                rng,
+                "apt",
+                rng.choice(clients),
+                (7 * 3600, 20 * 3600),
+                (180.0, 540.0),
+            )
+        )
+
+    for _ in range(rng.randint(12, 16)):
+        actions.append(
+            _make(
+                rng,
+                "ntp",
+                rng.choice(clients),
+                FULL_DAY,
+                (5.0, 20.0),
+                server="pool.ntp.org",
+            )
+        )
+
+    for _ in range(rng.randint(6, 10)):
+        guest = rng.choice(clients)
+        target = rng.choice((victim, service))
+        actions.append(
+            _make(
+                rng,
+                "ssh_admin",
+                guest,
+                BUSINESS,
+                (30.0, 120.0),
+                target=target.address,
+                user=SSH_USER,
+                wrong_password=rng.randint(1, 3),
+            )
+        )
+
+    for _ in range(rng.randint(12, 18)):
+        guest = rng.choice(clients)
+        names = tuple(rng.sample(DNS_LONG_NAMES, k=rng.randint(2, 4)))
+        actions.append(
+            _make(
+                rng,
+                "dns_long",
+                guest,
+                DAYLIGHT,
+                (60.0, 240.0),
+                names=names,
+                resolver=service.address,
+            )
+        )
+
+    for _ in range(rng.randint(5, 8)):
+        guest = rng.choice(clients)
+        actions.append(
+            _make(
+                rng,
+                "smb",
+                guest,
+                BUSINESS,
+                (30.0, 180.0),
+                server=windows.address,
+                share=WINDOWS_SHARE,
+                upload=_upload_name(rng),
+            )
+        )
+
+    for _ in range(rng.randint(5, 8)):
+        guest = rng.choice(clients)
+        actions.append(
+            _make(
+                rng,
+                "ftp",
+                guest,
+                BUSINESS,
+                (60.0, 240.0),
+                server=victim.address,
+                upload=_upload_name(rng),
+            )
+        )
+
+    for guest in clients:
+        actions.append(
+            _make(
+                rng,
+                "backup",
+                guest,
+                NIGHT,
+                (300.0, 540.0),
+                destination=service.address,
+                source=BACKUP_SOURCE,
+                path=f"{BACKUP_ROOT}{guest.name}/",
+            )
+        )
+    return sorted(actions, key=lambda action: action.start_offset)
+
+
+def _victim_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
+    victim = LAB_GUESTS["victim"]
+    service = LAB_GUESTS["service"]
+    weekend = _is_weekend(day_start)
+    actions: list[BenignAction] = []
+
+    internal = (f"http://{service.address}/",)
+    for _ in range(rng.randint(10, 16) + (4 if weekend else 0)):
+        pool = internal if rng.random() < 0.3 else WEB_URLS
+        actions.append(
+            _make(
+                rng,
+                "web",
+                victim,
+                DAYLIGHT,
+                (60.0, 240.0),
+                url=rng.choice(pool),
+            )
+        )
+
+    for _ in range(rng.randint(2, 3)):
+        actions.append(
+            _make(rng, "apt", victim, (7 * 3600, 20 * 3600), (180.0, 540.0))
+        )
+
+    for _ in range(rng.randint(8, 12)):
+        actions.append(
+            _make(
+                rng,
+                "ntp",
+                victim,
+                FULL_DAY,
+                (5.0, 20.0),
+                server="pool.ntp.org",
+            )
+        )
+
+    actions.append(
+        _make(
+            rng,
+            "backup",
+            victim,
+            NIGHT,
+            (300.0, 540.0),
+            destination=service.address,
+            source=BACKUP_SOURCE,
+            path=f"{BACKUP_ROOT}victim/",
+        )
+    )
+    return sorted(actions, key=lambda action: action.start_offset)
+
+
+def _service_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
+    service = LAB_GUESTS["service"]
+    actions = [
+        BenignAction(
+            kind="monitor",
+            start_offset=0.0,
+            duration=DAY_SECONDS,
+            params={
+                "guest": service.vmid,
+                "interval": interval,
+                "targets": MONITOR_URLS,
+            },
+        )
+        for interval in (15, 30, 60)
+    ]
+    actions.append(
+        _make(
+            rng,
+            "inventory",
+            service,
+            (9 * 3600, 11 * 3600),
+            (60.0, 240.0),
+            targets=INVENTORY_TARGETS,
+        )
+    )
+    return sorted(actions, key=lambda action: action.start_offset)
+
+
+def _windows_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
+    windows = LAB_GUESTS["windows"]
+    victim = LAB_GUESTS["victim"]
+    service = LAB_GUESTS["service"]
+    actions: list[BenignAction] = []
+
+    for _ in range(rng.randint(3, 5)):
+        actions.append(
+            _make(rng, "windows_update", windows, BUSINESS, (60.0, 300.0))
+        )
+
+    for _ in range(rng.randint(4, 7)):
+        actions.append(
+            _make(
+                rng,
+                "smb",
+                windows,
+                BUSINESS,
+                (30.0, 180.0),
+                target=victim.address,
+                share=WINDOWS_SHARE,
+                upload=_upload_name(rng),
+            )
+        )
+
+    web_pool = WEB_URLS + INTERNAL_WEB_URLS
+    for _ in range(rng.randint(8, 12)):
+        actions.append(
+            _make(
+                rng,
+                "web",
+                windows,
+                DAYLIGHT,
+                (60.0, 240.0),
+                url=rng.choice(web_pool),
+            )
+        )
+
+    for _ in range(rng.randint(8, 12)):
+        names = tuple(rng.sample(DNS_LONG_NAMES, k=rng.randint(2, 4)))
+        actions.append(
+            _make(
+                rng,
+                "dns",
+                windows,
+                DAYLIGHT,
+                (60.0, 180.0),
+                names=names,
+                resolver=service.address,
+            )
+        )
+
+    for _ in range(rng.randint(2, 4)):
+        actions.append(
+            _make(
+                rng,
+                "ntp",
+                windows,
+                FULL_DAY,
+                (10.0, 30.0),
+                server="time.windows.com",
+            )
+        )
+    return sorted(actions, key=lambda action: action.start_offset)
+
+
+_PLANNERS = {
+    "client": _client_actions,
+    "victim": _victim_actions,
+    "service": _service_actions,
+    "windows": _windows_actions,
+}
+
+
+def plan_day(profile: str, *, day_start: float, seed: int) -> list[BenignAction]:
+    """Plan one seeded day of benign activity for ``profile``.
+
+    ``day_start`` is the epoch second of the day's start; returned offsets are
+    relative to it. The plan is pure: the same arguments always produce the
+    same actions.
+    """
+
+    try:
+        planner = _PLANNERS[profile]
+    except KeyError:
+        raise ValueError(f"unknown benign profile: {profile!r}") from None
+    return planner(random.Random(seed), day_start)
+
+
+def _action_guest(action: BenignAction) -> LabGuest:
+    vmid = action.params.get("guest")
+    if not isinstance(vmid, int) or isinstance(vmid, bool) or vmid not in GUEST_BY_VMID:
+        raise ValueError(f"unknown guest vmid in action params: {vmid!r}")
+    return GUEST_BY_VMID[vmid]
+
+
+def action_argv(action: BenignAction) -> list[str]:
+    """Build the full host argv, prefixing the guest executor."""
+
+    guest = _action_guest(action)
+    if guest.executor == "qm":
+        return ["qm", "guest", "exec", str(guest.vmid), "--", *_windows_command(action)]
+    return ["pct", "exec", str(guest.vmid), "--", *_linux_command(action)]
+
+
+def _linux_command(action: BenignAction) -> list[str]:
+    match action.kind:
+        case "web":
+            return [
+                "curl",
+                "-fsS",
+                "--max-time",
+                "60",
+                "-o",
+                "/dev/null",
+                str(action.params["url"]),
+            ]
+        case "apt":
+            return ["apt-get", "-qq", "update"]
+        case "ntp":
+            return ["ntpdate", "-q", str(action.params.get("server", "pool.ntp.org"))]
+        case "ssh_admin":
+            return _ssh_admin_command(action)
+        case "dns_long":
+            return _dig_command(action)
+        case "smb":
+            return _smb_command(action)
+        case "ftp":
+            return _ftp_command(action)
+        case "backup":
+            return _backup_command(action)
+        case "monitor":
+            return _monitor_command(action)
+        case "inventory":
+            return _inventory_command(action)
+        case _:
+            raise ValueError(f"unsupported guest action kind: {action.kind!r}")
+
+
+def _windows_command(action: BenignAction) -> list[str]:
+    match action.kind:
+        case "windows_update":
+            return [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(New-Object -ComObject Microsoft.Update.AutoUpdate).DetectNow()",
+            ]
+        case "smb":
+            target = str(action.params["target"])
+            share = str(action.params["share"])
+            upload = str(action.params["upload"])
+            script = (
+                f"dir \\\\{target}\\{share} && "
+                f"echo lab-{upload} > \\\\{target}\\{share}\\{upload} && "
+                f"type \\\\{target}\\{share}\\{upload}"
+            )
+            return ["cmd.exe", "/c", script]
+        case "web":
+            url = str(action.params["url"])
+            return [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Invoke-WebRequest -UseBasicParsing -Uri "
+                f"'{url}' -TimeoutSec 60 | Out-Null",
+            ]
+        case "dns":
+            names = [str(name) for name in action.params["names"]]
+            script = "; ".join(
+                f"Resolve-DnsName -Name '{name}' -Type A -ErrorAction SilentlyContinue "
+                "| Out-Null"
+                for name in names
+            )
+            return ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+        case "ntp":
+            return ["w32tm", "/resync", "/force"]
+        case _:
+            raise ValueError(f"unsupported Windows action kind: {action.kind!r}")
+
+
+def _ssh_admin_command(action: BenignAction) -> list[str]:
+    target = str(action.params["target"])
+    user = str(action.params["user"])
+    attempts = int(action.params["wrong_password"])
+    lines = [
+        f"sshpass -p {shlex.quote(SSH_WRONG_PASSWORD)} ssh {SSH_OPTIONS} "
+        f"{user}@{target} true || true"
+        for _ in range(attempts)
+    ]
+    lines.append(
+        f'sshpass -p "${SSH_PASSWORD_ENV}" ssh {SSH_OPTIONS} {user}@{target} true'
+    )
+    return ["sh", "-c", "\n".join(lines)]
+
+
+def _dig_command(action: BenignAction) -> list[str]:
+    names = " ".join(
+        shlex.quote(str(name)) for name in action.params["names"]
+    )
+    resolver = str(action.params["resolver"])
+    script = (
+        f'for name in {names}; do '
+        f'dig +short +time=5 +tries=1 @{resolver} "$name" >/dev/null || true; done'
+    )
+    return ["sh", "-c", script]
+
+
+def _smb_command(action: BenignAction) -> list[str]:
+    server = str(action.params["server"])
+    share = str(action.params["share"])
+    upload = str(action.params["upload"])
+    account = f'"LAB\\\\{SMB_USER}%${SMB_PASSWORD_ENV}"'
+    script = (
+        f'smbclient //{server}/{share} -U {account} '
+        f'-c "ls; put /etc/hostname {upload}; get {upload} /tmp/{upload}"'
+    )
+    return ["sh", "-c", script]
+
+
+def _ftp_command(action: BenignAction) -> list[str]:
+    server = str(action.params["server"])
+    upload = str(action.params["upload"])
+    url = f"ftp://{server}/{upload}"
+    script = (
+        f"curl -sS --max-time 60 --user anonymous:anonymous -T /etc/hostname {url}\n"
+        f"curl -sS --max-time 60 --user anonymous:anonymous -o /dev/null {url}"
+    )
+    return ["sh", "-c", script]
+
+
+def _backup_command(action: BenignAction) -> list[str]:
+    destination = str(action.params["destination"])
+    source = shlex.quote(str(action.params["source"]))
+    path = shlex.quote(str(action.params["path"]))
+    script = (
+        f'sshpass -p "${SSH_PASSWORD_ENV}" rsync -a --timeout=120 '
+        f"{source} {SSH_USER}@{destination}:{path}"
+    )
+    return ["sh", "-c", script]
+
+
+def _monitor_command(action: BenignAction) -> list[str]:
+    interval = int(action.params["interval"])
+    targets = " ".join(
+        shlex.quote(str(target)) for target in action.params["targets"]
+    )
+    iterations = max(1, int(action.duration // interval))
+    script = (
+        f"i=0\nwhile [ $i -lt {iterations} ]; do\n"
+        f'  for url in {targets}; do '
+        f'curl -fsS --max-time 5 -o /dev/null "$url" || true; done\n'
+        f"  sleep {interval}\n  i=$((i+1))\ndone"
+    )
+    return ["sh", "-c", script]
+
+
+def _inventory_command(action: BenignAction) -> list[str]:
+    targets = [str(target) for target in action.params["targets"]]
+    return [
+        "nmap",
+        "-Pn",
+        "-T2",
+        "--host-timeout",
+        "60s",
+        "-p",
+        "22,80,443,445,3389",
+        *targets,
+    ]
+
+
+def run_action(action: BenignAction, *, timeout: float = 600.0) -> int:
+    """Run one action on the host and return its exit code.
+
+    Non-zero guest command exits are returned, not raised. A command that
+    exceeds ``timeout`` returns 124 (the usual timeout exit code).
+    """
+
+    argv = action_argv(action)
+    try:
+        completed = subprocess.run(argv, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124
+    return int(completed.returncode)
