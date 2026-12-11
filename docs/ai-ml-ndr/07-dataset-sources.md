@@ -77,7 +77,12 @@ PCAP MTA có thể chứa malware sống. Chỉ xử lý trong VM dataset cô l�
 
 ## Artifact của đồ án
 
-- Không commit model: `models/`, `models-lab/`, `artifacts/smoke/` đều gitignore.
+- `models-public/` (gitignore) build bằng `ndr public-train` từ `data/runs-v3` +
+  `configs/public/D1..D7.json`; do report D2 có run IoT-23 1.9 GB vượt guard 7 GB, mỗi
+  detector được build riêng (`--detectors Dx`) rồi ghép cây cuối, sinh lại
+  `MANIFEST.json`/`public-eval.json`/`SHA256SUMS`. `public-eval.json` là số report
+  authoritative; audit doc tương ứng đã cập nhật theo.
+- Không commit model: `models/`, `models-lab/`, `models-public/`, `artifacts/smoke/` đều gitignore.
 - `configs/lab-splits.json` v0 chỉ để smoke pipeline (benign laptop vs attack PVE, D3 lấy từ CIC), chưa dùng để báo cáo.
 - Model lab sinh bằng `uv run ndr lab-train --runs data/lab --splits configs/lab-splits.json --out models-lab`; đánh giá bằng `lab-eval` trên đúng tập Report.
 

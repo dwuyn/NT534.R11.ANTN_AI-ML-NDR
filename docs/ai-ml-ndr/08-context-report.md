@@ -432,11 +432,31 @@ UWF full Parquet sampled: **conn-only**, 27 cột, 50,444 rows/tuần. Không c�
 
 ## 12. Kết quả hiện tại
 
-Chưa có số liệu v2. Các bảng recall/FP/PR-AUC của v1 (isotonic + threshold guard, synthetic 1.0, public baseline) chỉ là lịch sử, không dùng để claim.
+### 12.1 Model public D1–D7 (2026-12-11)
+
+`models-public/` có đủ 7 model, calibration public theo ngân sách và report split
+riêng. Scorer: D1 iforest (corroboration-only), D2–D7 heuristic. Alert-level từ
+`public-eval.json` (D8 dedup; CI 95%):
+
+| Detector | Model | Run recall | Alert FP/ngày | Ngân sách |
+|---|---|---|---:|---:|
+| D1 | `anomaly_iforest` | 0/11 (không phải alert rule) | 0.00 | 5.0 |
+| D2 | `scan_heuristic` | 3/3 = 1.000 | 1.12 | 24.0 |
+| D3 | `brute_heuristic` | 3/3 = 1.000 | 0.00 (CI 0–23.82) | 24.0 |
+| D4 | `malware_heuristic` | 28/32 = 0.875 | 25.25 | 24.0 |
+| D5 | `beaconing_heuristic` | 10/20 = 0.500 | 71.03 (union 2 mức) | 24.0 |
+| D6 | `lateral_rule` | 15/20 = 0.750 | 0.00 (CI 0–18.63) | 24.0 |
+| D7 | `dns_tunnel_heuristic` | 51/51 = 1.000 | 659.30 (university) | 24.0 |
+
+Chi tiết nguồn, lý do scorer, CI và hạn chế: [`10-public-models.md`](./10-public-models.md)
+và [`audits/`](./audits/). Đây là số **public**; ngưỡng triển khai phải lấy từ benign
+PVE của mạng đích.
+
+### 12.2 Lab/PVE
 
 - Trên `configs/lab-splits.json` v0, `ndr lab-train` skip cả 5 detector (D1/D2/D3/D5/D7) vì thiếu benign calibration window ở ngân sách production; D4/D6 chưa có split lab.
 - Synthetic test xanh, xác nhận pipeline/hợp đồng, không phải kết quả lab.
-- Số liệu v2 chỉ báo cáo sau khi có benign PVE ≥ 7 ngày + attack chồng benign (§6.2 của 09) và chạy `lab-eval` trên Report.
+- Số liệu v2 cho triển khai chỉ báo cáo sau khi có benign PVE ≥ 7 ngày + attack chồng benign (§6.2 của 09) và chạy `lab-eval` trên Report sau `ndr recalibrate`.
 
 ## 13. Runtime và CLI
 
