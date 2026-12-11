@@ -504,19 +504,6 @@ def _train_one(
     return metadata
 
 
-def _stage_report_runs(
-    split: RunSplit, detector: str, workdir: Path
-) -> Path:
-    stage = workdir / detector
-    stage.mkdir(parents=True)
-    for run_dir in split.report:
-        destination = stage / run_dir.name
-        if destination.exists():
-            raise ValueError(f"{detector}: duplicate report run {run_dir.name}")
-        destination.symlink_to(run_dir.resolve())
-    return stage
-
-
 def _evaluate(
     config: PublicConfig,
     split: RunSplit,
@@ -525,17 +512,32 @@ def _evaluate(
     workdir: Path,
 ) -> dict:
     detector = config.detector
-    stage = _stage_report_runs(split, detector, workdir / "report-runs")
     detections_dir = workdir / "detections"
     detections_dir.mkdir(parents=True, exist_ok=True)
     records = load_runs(split.report, DETECTOR_LOGS[detector])
-    events = SCORERS[detector](
-        input_dir=stage,
-        model_dir=model_dir,
-        out_path=detections_dir / f"{detector}.jsonl",
-    )
+    events = []
+    origins: dict[str, set[str]] = {}
+    seen: set[str] = set()
+    for run, log_path in records:
+        run_dir = log_path.parent
+        if run_dir.name in seen:
+            raise ValueError(f"{detector}: duplicate report run {run_dir.name}")
+        seen.add(run_dir.name)
+        stage = workdir / "report-runs" / detector / run_dir.name
+        stage.mkdir(parents=True)
+        (stage / run_dir.name).symlink_to(run_dir.resolve())
+        run_events = SCORERS[detector](
+            input_dir=stage,
+            model_dir=model_dir,
+            out_path=detections_dir / f"{detector}-{run.run_id}.jsonl",
+        )
+        events.extend(run_events)
+        for event in run_events:
+            origins.setdefault(event.snapshot_id, set()).add(run.kind)
     alerts = build_alerts(events, {})
-    metrics = evaluate(alerts, events, [run for run, _ in records])
+    metrics = evaluate(
+        alerts, events, [run for run, _ in records], detection_run_kinds=origins
+    )
     metrics.update(
         {
             "model": metadata.model_name,

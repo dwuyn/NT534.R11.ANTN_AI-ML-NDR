@@ -218,10 +218,24 @@ def _runs_by_attacker(runs: Sequence[GroundTruthRun]) -> dict[str, list[GroundTr
     return grouped
 
 
+def _origin_kinds(alert: AlertEvent, kinds: Mapping[str, str | Sequence[str]]) -> set[str]:
+    result: set[str] = set()
+    for snapshot_id in alert.evidence.get("detections") or []:
+        value = kinds.get(snapshot_id)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            result.add(value)
+        else:
+            result.update(value)
+    return result
+
+
 def evaluate(
     alerts: Sequence[AlertEvent],
     detections: Sequence[DetectionEvent],
     runs: Sequence[GroundTruthRun],
+    detection_run_kinds: Mapping[str, str | Sequence[str]] | None = None,
 ) -> dict:
     """Compute §7.2 metrics over report-split runs; see the module docstring."""
 
@@ -269,6 +283,7 @@ def evaluate(
         mttds.append(max(0.0, (first_seen - run.start_ts).total_seconds()))
 
     fp_alerts = 0
+    attack_unmatched = 0
     for alert in alerts:
         candidates = runs_by_attacker.get(alert.entities.get("src_ip") or "", ())
         if any(
@@ -283,7 +298,16 @@ def evaluate(
             for run in candidates
         ):
             continue
-        fp_alerts += 1
+        if detection_run_kinds is None:
+            fp_alerts += 1
+            continue
+        kinds = _origin_kinds(alert, detection_run_kinds)
+        if "benign" in kinds or not kinds:
+            fp_alerts += 1
+        else:
+            # Traffic from another attacker active inside an attack run is
+            # not benign FP; report it separately, never over benign days.
+            attack_unmatched += 1
 
     detector_counts: dict[str, int] = {}
     for detection in detections:
@@ -292,8 +316,14 @@ def evaluate(
         rule_id = detection.rule.id
         detector_counts.setdefault(rule_id, 0)
         candidates = runs_by_attacker.get(detection.entity.src_ip, ())
-        if not any(detection_matches_run(detection, run) for run in candidates):
-            detector_counts[rule_id] += 1
+        if any(detection_matches_run(detection, run) for run in candidates):
+            continue
+        if detection_run_kinds is not None:
+            kind = detection_run_kinds.get(detection.snapshot_id)
+            kinds = {kind} if isinstance(kind, str) else set(kind or ())
+            if kinds and "benign" not in kinds:
+                continue
+        detector_counts[rule_id] += 1
 
     recall_low, recall_high = wilson_interval(detected, len(attack_runs))
     fp_low, fp_high = poisson_rate_interval(fp_alerts, report_days)
@@ -317,6 +347,7 @@ def evaluate(
             "ci_low": fp_low,
             "ci_high": fp_high,
         },
+        "attack_unmatched_alerts": {"count": attack_unmatched},
         "detector_fp_per_day": {
             rule_id: {"count": count, "value": count / report_days}
             for rule_id, count in sorted(detector_counts.items())

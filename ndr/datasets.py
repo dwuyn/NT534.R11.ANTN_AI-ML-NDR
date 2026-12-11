@@ -754,35 +754,34 @@ def _bot_runs(labels: Sequence[dict]) -> list[GroundTruthRun]:
         if len(rows) < 10:
             continue
         rows.sort(key=lambda row: row["ts"])
-        blocks = _blocks(
-            rows[0]["ts"],
-            rows[-1]["ts"] + 1.0,
-            CIC_ATTACK_BLOCK_SECONDS,
-            margin=CIC_ATTACK_MARGIN_SECONDS,
-        )
-        for start, end in blocks:
-            group = [row for row in rows if start <= row["ts"] < end]
-            if len(group) < 10:
-                continue
-            victim = Counter(row["dst"] for row in group).most_common(1)[0][0]
-            runs.append(
-                _run(
-                    f"cic-bot-{int(start)}-{src}",
-                    "c2_beaconing",
-                    "attack",
-                    "cic-bot",
-                    start,
-                    end,
-                    src,
-                    victim,
-                    "cic-botnet",
-                    ["TA0011"],
-                    ["T1071"],
-                    ["D5"],
-                    "CIC botnet",
-                    source="cic-ids-2017",
-                )
+        # One run per bot over its whole active interval: the Friday capture
+        # has several bots online at once, so per-hour slices labelled with a
+        # single bot turned the other bots' C2 traffic into unmatched alerts
+        # and counted the same capture once per slice. Merging per bot keeps
+        # each physical bot as one report run; overlapping bots are handled by
+        # the evaluator, which only charges unmatched alerts whose seeds come
+        # from benign report runs.
+        start = rows[0]["ts"] - CIC_ATTACK_MARGIN_SECONDS
+        end = rows[-1]["ts"] + 1.0 + CIC_ATTACK_MARGIN_SECONDS
+        victim = Counter(row["dst"] for row in rows).most_common(1)[0][0]
+        runs.append(
+            _run(
+                f"cic-bot-{int(start)}-{src}",
+                "c2_beaconing",
+                "attack",
+                "cic-bot",
+                start,
+                end,
+                src,
+                victim,
+                "cic-botnet",
+                ["TA0011"],
+                ["T1071"],
+                ["D5"],
+                "CIC botnet",
+                source="cic-ids-2017",
             )
+        )
     return runs
 
 

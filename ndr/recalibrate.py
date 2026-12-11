@@ -44,7 +44,6 @@ MODEL_NAMES = {
     "beaconing_heuristic_iforest": "D5",
     "lateral_rule": "D6",
     "beaconing_heuristic": "D5",
-    "lateral_lgbm": "D6",
     "dns_tunnel_lgbm": "D7",
     "dns_tunnel_heuristic": "D7",
 }
