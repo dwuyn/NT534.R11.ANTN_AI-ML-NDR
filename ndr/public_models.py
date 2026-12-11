@@ -507,6 +507,8 @@ def _write_evaluation(
                 "",
                 f"## {detector} — {entry['model']}",
                 "",
+                f"Audit doc: `{entry.get('audit_doc', '—')}`",
+                "",
                 "| variant | detected | total |",
                 "|---|---:|---:|",
             ]
@@ -663,6 +665,9 @@ def train_public_models(
             )
             evaluations[detector] = _evaluate(
                 config, split, metadata, model_dir, workdir / detector
+            )
+            evaluations[detector]["audit_doc"] = str(
+                audits[detector].path
             )
             sources = _source_counts(config, split, cache)
             cards.append((config, metadata, sources))
