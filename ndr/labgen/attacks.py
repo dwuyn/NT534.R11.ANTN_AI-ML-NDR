@@ -40,6 +40,12 @@ from ndr.labgen.benign import (
 BUSINESS = (8 * 3600.0, 19 * 3600.0)
 MIN_DURATION = 60.0
 MAX_DURATION = 900.0
+# The CT 201 listener runs under a guest-side timeout of planned end + 15 s and
+# still needs launch time, so back-to-back same-port runs leave a real gap.
+SERVER_GAP = 30.0
+PORT_WAIT_ATTEMPTS = 12
+PORT_WAIT_SEC = 5
+PORT_BUSY_EXIT = 75
 SMB_DOMAIN = "LAB"
 
 SIM_DIR = "/opt/ndr-sim"
@@ -216,7 +222,7 @@ def load_variant_splits(path: Path = DEFAULT_SPLITS_PATH) -> dict[str, str]:
         raise ValueError(f"{path}: missing variants: {', '.join(missing)}")
     splits: dict[str, str] = {}
     for variant_id, split in variants.items():
-        if split not in SPLIT_VALUES:
+        if not isinstance(split, str) or split not in SPLIT_VALUES:
             raise ValueError(f"{path}: {variant_id}: invalid split {split!r}")
         splits[str(variant_id)] = split
     return splits
@@ -255,6 +261,7 @@ def _serialise_server_runs(
     for port in sorted(groups):
         group = sorted(groups[port], key=lambda run: run.start_ts)
         total = sum(run.end_ts - run.start_ts for run in group)
+        total += SERVER_GAP * (len(group) - 1)
         first = group[0].start_ts - day_start
         offset = min(
             max(first, BUSINESS[0]),
@@ -266,7 +273,7 @@ def _serialise_server_runs(
             result[run.variant_id] = replace(
                 run, start_ts=start, end_ts=start + duration
             )
-            start += duration
+            start += duration + SERVER_GAP
     return list(result.values())
 
 
@@ -343,7 +350,8 @@ def _require_env(name: str) -> str:
 
 
 def _guest_timeout(run: AttackRun) -> float:
-    return run.end_ts - run.start_ts + 60.0
+    # Includes the bounded port-free wait before a CT 201 listener starts.
+    return run.end_ts - run.start_ts + 90.0
 
 
 # --- command builders -------------------------------------------------------
@@ -531,13 +539,10 @@ def _beacon_command(run: AttackRun) -> list[str]:
 
 
 def _c2_server_command(run: AttackRun) -> tuple[list[str] | None, list[str]]:
-    """Return the optional TLS setup argv and the listener argv."""
+    """Return the optional TLS setup argv and the bare listener argv."""
 
-    duration = int(float(run.params["duration"])) + 15
     if run.variant_id != "beacon_https":
         return None, [
-            "timeout",
-            f"{duration}s",
             "python3",
             C2_LISTENER,
             "--port",
@@ -551,8 +556,6 @@ def _c2_server_command(run: AttackRun) -> tuple[list[str] | None, list[str]]:
         "-days 2 >/dev/null 2>&1",
     ]
     return setup, [
-        "timeout",
-        f"{duration}s",
         "python3",
         C2_LISTENER,
         "--port",
@@ -587,14 +590,17 @@ def _dns_exfil_command(run: AttackRun) -> list[str]:
 
 
 def _tunnel_server_command(run: AttackRun) -> tuple[list[str] | None, list[str]]:
-    duration = int(float(run.params["duration"])) + 15
+    """Return the optional setup argv and the bare CT 201 server argv.
+
+    ``_execute_tunnel`` adds the single guest-side timeout; keeping it here
+    out would produce ``timeout timeout`` for the D7 servers.
+    """
+
     match run.variant_id:
         case "beacon_fast" | "beacon_jitter" | "beacon_https":
             return _c2_server_command(run)
         case "dns_fast" | "dns_slow":
             return None, [
-                "timeout",
-                f"{duration}s",
                 "python3",
                 DNS_SERVER,
                 "--port",
@@ -604,8 +610,6 @@ def _tunnel_server_command(run: AttackRun) -> tuple[list[str] | None, list[str]]
             ]
         case "iodine":
             return None, [
-                "timeout",
-                f"{duration}s",
                 "iodined",
                 "-f",
                 "-n",
@@ -615,8 +619,6 @@ def _tunnel_server_command(run: AttackRun) -> tuple[list[str] | None, list[str]]
             ]
         case "dnscat2":
             return None, [
-                "timeout",
-                f"{duration}s",
                 "dnscat2-server",
                 DNS_DOMAIN,
             ]
@@ -680,6 +682,8 @@ def _execute_tunnel(run: AttackRun, out: Path) -> int:
         ["timeout", f"{duration + 5}s", *_tunnel_client_command(run)],
         timeout=timeout,
     )
+    port = _server_port(run)
+    probe = shlex.join(executor_argv(server, ["ss", "-ltnu"], timeout=timeout))
     lines: list[str] = []
     if setup_command is not None:
         lines.append(
@@ -687,6 +691,18 @@ def _execute_tunnel(run: AttackRun, out: Path) -> int:
         )
     lines.extend(
         [
+            "ready=0",
+            f"for _ in $(seq 1 {PORT_WAIT_ATTEMPTS}); do",
+            f"  if ! {probe} | grep -qE '[:.]{port}[[:space:]]'; then",
+            "    ready=1; break",
+            "  fi",
+            f"  sleep {PORT_WAIT_SEC}",
+            "done",
+            'if [ "$ready" -ne 1 ]; then',
+            f'  echo "CT 201 port {port} stayed busy for '
+            f'{PORT_WAIT_ATTEMPTS * PORT_WAIT_SEC}s" >&2',
+            f"  exit {PORT_BUSY_EXIT}",
+            "fi",
             f"{shlex.join(server_argv)} > {shlex.quote(str(out / 'server.log'))} "
             "2>&1 &",
             "server_pid=$!",

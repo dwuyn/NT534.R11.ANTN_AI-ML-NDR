@@ -142,6 +142,13 @@ def test_load_variant_splits_rejects_missing_file_and_bad_maps(tmp_path):
     with pytest.raises(ValueError):
         load_variant_splits(_write_splits(tmp_path / "bad.json", bad_value))
 
+    numeric_value = dict(DEFAULT_VARIANT_SPLITS)
+    numeric_value["dns_slow"] = 1
+    with pytest.raises(ValueError):
+        load_variant_splits(
+            _write_splits(tmp_path / "numeric.json", numeric_value)
+        )
+
     path = tmp_path / "wrong-shape.json"
     path.write_text(json.dumps({"splits": DEFAULT_VARIANT_SPLITS}), encoding="utf-8")
     with pytest.raises(ValueError):
@@ -218,7 +225,7 @@ def test_planner_pairs_attacks_with_the_right_on_wire_peer():
             assert run.victim_ip == "10.77.0.10"
 
 
-def test_server_bound_runs_never_overlap(tmp_path, monkeypatch):
+def test_server_bound_runs_leave_a_safe_gap(tmp_path, monkeypatch):
     mapping = {variant_id: "train" for variant_id in DEFAULT_VARIANT_SPLITS}
     monkeypatch.setattr(
         attacks,
@@ -236,12 +243,15 @@ def test_server_bound_runs_never_overlap(tmp_path, monkeypatch):
             continue
         by_port.setdefault(port, []).append(run)
     assert set(by_port) == {8080, 8443, 53}
+    gaps: list[float] = []
     for group in by_port.values():
         group.sort(key=lambda run: run.start_ts)
-        assert all(
-            left.end_ts <= right.start_ts
+        gaps.extend(
+            right.start_ts - left.end_ts
             for left, right in zip(group, group[1:])
         )
+    assert gaps
+    assert all(gap >= 30.0 for gap in gaps), gaps
 
 
 def test_beacon_jitter_command_reaches_wan_c2(monkeypatch, tmp_path):
@@ -267,6 +277,8 @@ def test_beacon_jitter_command_reaches_wan_c2(monkeypatch, tmp_path):
     assert "10.88.0.20" in script
     assert "--interval 600" in script
     assert "--jitter 300" in script
+    assert "ss -ltnu" in script
+    assert "exit 75" in script
     assert ground_truth.notes.startswith("evasive=true")
     run_json = json.loads(
         (tmp_path / ground_truth.run_id / "run.json").read_text(encoding="utf-8")
