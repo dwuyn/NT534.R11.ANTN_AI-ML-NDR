@@ -20,7 +20,7 @@ from ndr.zeek import iter_conn_jsonl, iter_ftp_jsonl, iter_ssh_jsonl
 BRUTE_WINDOW_SECONDS = 300
 BRUTE_WINDOW_HOP_SECONDS = 60
 BRUTE_MIN_EVENTS = 5
-BRUTE_FEATURE_SET_VERSION = "v0.7.0"
+BRUTE_FEATURE_SET_VERSION = "v0.7.1"
 
 BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "auth_fail_count",
@@ -66,8 +66,14 @@ class AuthRecord:
         carry many password guesses. Counting a failed connection as one
         attempt undercounts guessing by orders of magnitude, so the failed
         attempts are ``attempts`` minus the one that succeeded (if any).
+
+        FTP commands are single-shot (``USER``/``PASS``): a ``USER`` answered
+        with 331 is not a failure and a ``PASS`` answered with 421 is not a
+        530, so the per-record failure bit is the only correct source.
         """
 
+        if self.service == FTP_SERVICE:
+            return float(self.failed)
         return float(max(0, self.attempts - (1 if self.success else 0)))
 
 

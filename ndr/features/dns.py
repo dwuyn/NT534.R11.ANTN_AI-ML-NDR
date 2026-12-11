@@ -27,7 +27,7 @@ from ndr.zeek import DnsRecord
 if TYPE_CHECKING:
     from ndr.features.dns_baseline import DnsBaselineProfile
 
-DNS_FEATURE_SET_VERSION = "v0.5.0"
+DNS_FEATURE_SET_VERSION = "v0.5.1"
 
 DNS_FEATURE_NAMES: tuple[str, ...] = (
     "query_count",
@@ -90,9 +90,12 @@ def parent_domain(query: str) -> str:
     labels = query_labels(query)
     if len(labels) < 2:
         return _normalize(query)
-    registered = _PSL.get_sld(_normalize(query), strict=False)
+    registered = _PSL.get_sld(_normalize(query), strict=True)
     if registered:
         return registered.lower()
+    # Unknown/no public suffix (private TLDs such as ``corp``/``lan`` or an
+    # IP literal): strict mode returns None instead of collapsing to the bare
+    # last label, so fall back to the last two labels.
     return ".".join(labels[-2:])
 
 

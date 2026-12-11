@@ -113,7 +113,7 @@ def test_build_brute_snapshots_drops_small_windows() -> None:
     assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 5
     snapshot = snapshots[0]
-    assert snapshot.feature_set_version == "v0.7.0"
+    assert snapshot.feature_set_version == "v0.7.1"
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"
     assert snapshot.context["service"] == "ssh"
@@ -300,6 +300,8 @@ def test_ftp_only_user_and_pass_commands_are_attempts(tmp_path: Path) -> None:
     assert [record.command for record in records] == ["USER", "PASS"]
     assert [record.failed for record in records] == [False, True]
     assert [record.attempts for record in records] == [1, 1]
+    # USER/331 is not a failure; only the PASS/530 is.
+    assert [record.failed_attempts for record in records] == [0.0, 1.0]
 
 
 def test_success_after_burst_needs_three_failures() -> None:

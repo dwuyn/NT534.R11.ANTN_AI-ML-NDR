@@ -86,6 +86,11 @@ def test_query_normalization_helpers() -> None:
     assert parent_domain("foo.bar.s3.amazonaws.com") == "bar.s3.amazonaws.com"
     assert parent_domain("t.music.163.com") == "163.com"
     assert parent_domain("localhost") == "localhost"
+    # Unknown/private suffixes and IP literals must not collapse to the bare
+    # final label: fall back to the last two labels instead.
+    assert parent_domain("pc1.dept.lan") == "dept.lan"
+    assert parent_domain("x.y.corp") == "y.corp"
+    assert parent_domain("1.2.3.4") == "3.4"
     assert subdomain("a.b.example.com") == "a.b"
     assert subdomain("a.b.example.co.uk") == "a.b"
     assert subdomain("example.com") == ""
@@ -100,7 +105,7 @@ def test_build_dns_snapshots_drops_small_windows() -> None:
     assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
-    assert snapshot.feature_set_version == "v0.5.0"
+    assert snapshot.feature_set_version == "v0.5.1"
     assert snapshot.entity.type == "host_domain"
     assert snapshot.entity.domain == "example.com"
     assert snapshot.entity.src_ip == "10.0.0.1"
