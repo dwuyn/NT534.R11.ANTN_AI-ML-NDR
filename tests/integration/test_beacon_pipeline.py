@@ -141,3 +141,60 @@ def test_beacon_pipeline_end_to_end(tmp_path: Path) -> None:
     assert "D5 beaconing report" in report_text
     assert "attack_beacon_60s_jitter35" in report_text
     assert "FP/day" in report_text
+
+
+def test_beacon_heuristic_only_scorer(tmp_path: Path) -> None:
+    corpus = tmp_path / "s"
+    generate_beacon_corpus(
+        corpus,
+        seed=7,
+        benign_runs=SYNTH_BENIGN_RUNS,
+        attack_runs=6,
+    )
+    model = tmp_path / "m"
+    metadata = train_beacon(
+        ordered_split(corpus),
+        model,
+        seed=7,
+        fp_budget_per_day=SYNTH_FP_BUDGET_PER_DAY,
+        scorer="heuristic",
+    )
+    assert metadata.scorer == "heuristic"
+    assert metadata.model_name == "beaconing_heuristic"
+    assert metadata.training["components"] == 1
+    assert metadata.training["allowlist"]["score_multiplier"] == 0.0
+    assert "udp/123" in metadata.training["allowlist"]["periodic_services"]
+    assert set(metadata.training["levels"]) == {"suspicion", "confirmed"}
+    assert not (model / "iforest.joblib").exists()
+    for level in ("suspicion", "confirmed"):
+        assert (model / f"calibration_{level}_heuristic.npz").is_file()
+        assert not (model / f"calibration_{level}_iforest.npz").exists()
+        assert not (model / f"calibration_{level}_novelty.npz").exists()
+
+    events = score_beacon(corpus, model, tmp_path / "d5.jsonl")
+    alerts = [event for event in events if event.is_alert]
+    assert alerts
+    heuristic_terms = {
+        "ts_skew",
+        "ts_madm",
+        "ts_conn",
+        "ds_skew",
+        "ds_madm",
+        "ds_smallness",
+    }
+    for event in alerts:
+        assert event.model.type == "classification"
+        assert event.model.name == "beaconing_heuristic"
+        assert event.top_features
+        assert event.top_features[0].name in heuristic_terms
+        assert event.rarity is not None
+    # The synthetic benign NTP beacon is a periodic-service allowlist match:
+    # its windows are still emitted, but the suppression keeps them below the
+    # calibrated alert threshold at both levels.
+    ntp_events = [
+        event
+        for event in events
+        if event.entity.dst_ip == "203.0.113.123"
+    ]
+    assert ntp_events
+    assert not any(event.is_alert for event in ntp_events)

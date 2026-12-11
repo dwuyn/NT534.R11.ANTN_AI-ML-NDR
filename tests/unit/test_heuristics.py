@@ -6,8 +6,12 @@ import pytest
 
 from ndr.beacon.model import component_contributions
 from ndr.features.heuristics import (
+    BEACON_ALLOWLIST_FANOUT,
+    BEACON_ALLOWLIST_MULTIPLIER,
     MALWARE_RARITY_CAP,
+    beacon_allowlist_factor,
     beacon_contributions,
+    beacon_heuristic_score,
     beacon_novelty,
     beacon_novelty_contributions,
     brute_contributions,
@@ -58,10 +62,18 @@ def test_brute_contributions_values() -> None:
 
 
 def test_beacon_contributions_weights() -> None:
-    f = {"ts_skew": 1.0, "ts_madm": 1.0, "ts_conn": 1.0, "ds_skew": 1.0, "ds_madm": 1.0}
+    f = {
+        "ts_skew": 1.0,
+        "ts_madm": 1.0,
+        "ts_conn": 1.0,
+        "ds_skew": 1.0,
+        "ds_madm": 1.0,
+        "ds_smallness": 1.0,
+    }
     assert raw_score(beacon_contributions(f)) == pytest.approx(1.0)
     assert beacon_contributions(f)["ts_skew"] == pytest.approx(0.7 / 3)
-    assert beacon_contributions(f)["ds_madm"] == pytest.approx(0.3 / 2)
+    assert beacon_contributions(f)["ds_madm"] == pytest.approx(0.3 / 3)
+    assert beacon_contributions(f)["ds_smallness"] == pytest.approx(0.3 / 3)
 
 
 def test_beacon_novelty_sums_environment_rarity() -> None:
@@ -174,3 +186,39 @@ def test_lateral_contributions_chain_dominates_and_guard() -> None:
         svc_creation_count=0.0, psexec_pipe=0.0,
     )
     assert lateral_guard(benign) is False
+
+
+def _perfect_beacon() -> dict[str, float]:
+    return {
+        "ts_skew": 1.0,
+        "ts_madm": 1.0,
+        "ts_conn": 1.0,
+        "ds_skew": 1.0,
+        "ds_madm": 1.0,
+        "ds_smallness": 1.0,
+        "periodic_service": 0.0,
+        "dst_source_fanout": 1.0,
+    }
+
+
+def test_beacon_allowlist_suppresses_periodic_services() -> None:
+    features = _perfect_beacon()
+    full = raw_score(beacon_contributions(features))
+    assert beacon_heuristic_score(features) == pytest.approx(full)
+
+    features["periodic_service"] = 1.0
+    assert beacon_allowlist_factor(features) == pytest.approx(
+        BEACON_ALLOWLIST_MULTIPLIER
+    )
+    # The allowlist demotes the window to zero; the event is still emitted.
+    assert beacon_heuristic_score(features) == pytest.approx(0.0)
+
+
+def test_beacon_allowlist_suppresses_popular_destinations() -> None:
+    features = _perfect_beacon()
+    features["dst_source_fanout"] = float(BEACON_ALLOWLIST_FANOUT - 1)
+    assert beacon_allowlist_factor(features) == pytest.approx(1.0)
+    features["dst_source_fanout"] = float(BEACON_ALLOWLIST_FANOUT)
+    assert beacon_allowlist_factor(features) == pytest.approx(
+        BEACON_ALLOWLIST_MULTIPLIER
+    )

@@ -136,3 +136,52 @@ def test_first_contact_success_defaults_when_unknown() -> None:
         host_pairs=set(),
     )
     assert profile.first_contact_success() == pytest.approx(0.8)
+
+
+def test_dst_source_fanout_counts_distinct_baseline_sources() -> None:
+    profile = BaselineProfile(
+        feature_set_version="v0.5.0",
+        port_counts={},
+        total_conns=4,
+        num_ports=0,
+        host_pairs={
+            "10.0.0.1|10.0.0.2",
+            "10.0.0.3|10.0.0.2",
+            "10.0.0.3|10.0.0.2",
+            "10.0.0.3|10.0.0.9",
+        },
+    )
+    assert profile.dst_source_fanout("10.0.0.2") == 2
+    assert profile.dst_source_fanout("10.0.0.9") == 1
+    assert profile.dst_source_fanout("198.51.100.7") == 0
+
+
+def test_combine_baselines_keeps_destination_fanout_truthful() -> None:
+    from ndr.audit import combine_baselines
+    from ndr.features.baseline import build_raw_profile
+    from ndr.zeek import ConnRecord
+
+    def conn(src: str, dst: str) -> ConnRecord:
+        return ConnRecord(
+            ts=0.0,
+            uid=f"{src}-{dst}",
+            orig_h=src,
+            orig_p=50000,
+            resp_h=dst,
+            resp_p=443,
+            proto="tcp",
+            service=None,
+            duration=0.1,
+            orig_bytes=1,
+            resp_bytes=1,
+            orig_pkts=1,
+            resp_pkts=1,
+            conn_state="SF",
+        )
+
+    first = build_raw_profile([conn("10.0.0.1", "10.0.0.2")])
+    second = build_raw_profile([conn("10.0.0.3", "10.0.0.2")])
+    assert first.dst_source_fanout("10.0.0.2") == 1
+    merged = combine_baselines([first, second], lambda: build_raw_profile([]))
+    # The cached index of the first profile must not leak into the merge.
+    assert merged.dst_source_fanout("10.0.0.2") == 2

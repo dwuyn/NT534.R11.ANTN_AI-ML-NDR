@@ -37,7 +37,7 @@ import time
 import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -55,6 +55,9 @@ from ndr.features.baseline import BaselineProfile, build_raw_profile
 from ndr.features.beacon import (
     BEACON_FEATURE_NAMES,
     BEACON_FEATURE_SET_VERSION,
+    BEACON_IFOREST_FEATURES,
+    BEACON_LEVEL_HOP_SECONDS,
+    BEACON_LEVELS,
     build_beacon_snapshots,
 )
 from ndr.features.brute import (
@@ -82,8 +85,8 @@ from ndr.features.dns_baseline import (
     build_raw_dns_profile,
 )
 from ndr.features.heuristics import (
-    beacon_contributions,
     beacon_guard,
+    beacon_heuristic_score,
     brute_contributions,
     brute_guard,
     dns_contributions,
@@ -161,6 +164,7 @@ class DetectorSpec:
     baseline: Callable[[Path], object]
     empty_baseline: Callable[[], object]
     learned: str | None = None
+    learned_features: tuple[str, ...] | None = None
     behavioral_features: tuple[str, ...] | None = None
     hard_negative_patterns: tuple[str, ...] = HARD_NEGATIVE_PATTERNS
     default_fp_budget_per_day: float = 1.0
@@ -227,24 +231,32 @@ def _build_malware(
     )
 
 
-def _build_beacon(
-    run_dir: Path,
-    baseline,
-    limit: int | None = None,
-    seed: int = 0,
-    stats: dict | None = None,
-) -> list[FeatureSnapshot]:
-    return build_beacon_snapshots(
-        iter_conn_jsonl(run_dir / "conn.jsonl"),
+def _beacon_builder(level: str):
+    window_sec = BEACON_LEVELS[level]
+
+    def build(
+        run_dir: Path,
         baseline,
-        min_events=BEACON_MIN_EVENTS,
-        window_sec=BEACON_WINDOW_SECONDS,
-        hop_sec=BEACON_WINDOW_HOP_SECONDS,
-        level="suspicion",
-        limit=limit,
-        seed=seed,
-        stats=stats,
-    )
+        limit: int | None = None,
+        seed: int = 0,
+        stats: dict | None = None,
+    ) -> list[FeatureSnapshot]:
+        return build_beacon_snapshots(
+            iter_conn_jsonl(run_dir / "conn.jsonl"),
+            baseline,
+            min_events=BEACON_MIN_EVENTS,
+            window_sec=window_sec,
+            hop_sec=BEACON_LEVEL_HOP_SECONDS,
+            level=level,
+            limit=limit,
+            seed=seed,
+            stats=stats,
+        )
+
+    return build
+
+
+_build_beacon = _beacon_builder("suspicion")
 
 
 def _build_lateral(
@@ -445,7 +457,7 @@ DETECTORS: dict[str, DetectorSpec] = {
     ),
     "D5": DetectorSpec(
         detector="D5",
-        name="beaconing (host pair, suspicion level)",
+        name="beaconing (host pair)",
         run_filename="conn.jsonl",
         window_seconds=BEACON_WINDOW_SECONDS,
         hop_seconds=BEACON_WINDOW_HOP_SECONDS,
@@ -473,18 +485,25 @@ DETECTORS: dict[str, DetectorSpec] = {
             "bytes_out_mean",
             "bytes_in_mean",
         ),
-        heuristic=lambda f: raw_score(beacon_contributions(f)),
+        heuristic=beacon_heuristic_score,
         guard=beacon_guard,
         build=_build_beacon,
         baseline=_conn_baseline,
         empty_baseline=lambda: build_raw_profile([]),
+        learned="iforest",
+        learned_features=BEACON_IFOREST_FEATURES,
         behavioral_features=(
             "interval_cv",
             "autocorr_lag1",
             "fft_peak_ratio",
             "fft_entropy",
+            "acf_peak",
+            "acf_multi",
+            "n_periods",
+            "coverage",
             "same_size_ratio",
             "bytes_cv",
+            "orig_share",
             "duration_cv",
             "periodicity_score",
             "ts_skew",
@@ -492,9 +511,10 @@ DETECTORS: dict[str, DetectorSpec] = {
             "ts_conn",
             "ds_skew",
             "ds_madm",
+            "ds_smallness",
         ),
         default_fp_budget_per_day=1.0,
-        notes="audit uses the 15 min suspicion level; Task 5 extends the confirmed level",
+        notes="audit arms are single scorers (m=1); --level selects suspicion (900 s) or confirmed (3600 s)",
     ),
     "D6": DetectorSpec(
         detector="D6",
@@ -624,7 +644,7 @@ def combine_baselines(
         for item in fields(base):
             current = getattr(base, item.name)
             incoming = getattr(other, item.name)
-            if item.name in {"feature_mean", "feature_std"}:
+            if item.name in {"feature_mean", "feature_std", "_dst_source_index"}:
                 continue
             if isinstance(current, dict):
                 _merge_counts(current, incoming)
@@ -634,6 +654,7 @@ def combine_baselines(
                 setattr(base, item.name, current + int(incoming))
     if isinstance(base, BaselineProfile):
         base.num_ports = len(base.port_counts)
+        base._dst_source_index = None
     return base
 
 
@@ -969,9 +990,20 @@ def _fit_learned(
     x_train: np.ndarray,
     y_train: np.ndarray,
     seed: int,
+    drop_volume: bool = False,
 ) -> Callable[[np.ndarray], np.ndarray] | None:
     if spec.learned is None or x_train.size == 0:
         return None
+    names = spec.learned_features or spec.feature_names
+    dropped = set(spec.volume_features) if drop_volume else set()
+    columns = [
+        spec.feature_names.index(name)
+        for name in names
+        if name not in dropped
+    ]
+    if not columns:
+        return None
+    x_train = x_train[:, columns]
     if spec.learned == "iforest":
         pipeline = Pipeline(
             steps=[
@@ -988,11 +1020,13 @@ def _fit_learned(
             ]
         )
         pipeline.fit(x_train)
-        return lambda matrix: -pipeline.decision_function(matrix)
+        return lambda matrix: -pipeline.decision_function(
+            matrix[:, columns]
+        )
     if len(np.unique(y_train)) < 2:
         return None
     model, _ = fit_lgbm(x_train, y_train, seed)
-    return lambda matrix: lgbm_raw_scores(model, matrix)
+    return lambda matrix: lgbm_raw_scores(model, matrix[:, columns])
 
 
 def _p_values(calibrator: BenignCalibrator, raw: np.ndarray) -> np.ndarray:
@@ -1187,13 +1221,19 @@ def _probe_sets(spec: DetectorSpec) -> dict[str, tuple[tuple[str, ...], bool]]:
         or [name for name in names if name not in set(spec.env_features)]
     )
     no_volume = [name for name in names if name not in set(spec.volume_features)]
-    return {
+    sets = {
         "raw": (tuple(names), False),
         "env_normalized": (tuple(names), True),
         "behavioral": (tuple(behavioral), False),
         "behavioral_env": (tuple(behavioral), True),
         "no_volume": (tuple(no_volume), True),
     }
+    if (
+        spec.learned_features is not None
+        and tuple(spec.learned_features) != tuple(names)
+    ):
+        sets["learned"] = (tuple(spec.learned_features), False)
+    return sets
 
 
 def _fit_normalizer(
@@ -1287,6 +1327,28 @@ def _mean_abs_shap(model, matrix: np.ndarray, names: Sequence[str]) -> list[dict
     ]
 
 
+def _macro_ovr_auc(encoded: np.ndarray, scores: np.ndarray) -> float:
+    """Macro one-vs-rest AUC over the environments present in the fold.
+
+    ``scores`` has one column per known environment, but a grouped fold need
+    not contain every environment; sklearn's multiclass ``roc_auc_score``
+    rejects that shape mismatch. Averaging binary AUCs over the present
+    classes keeps the source-recovery gate defined.
+    """
+
+    encoded = np.asarray(encoded, dtype=int)
+    classes = sorted(set(int(value) for value in encoded))
+    if len(classes) < 2:
+        return float("nan")
+    aucs: list[float] = []
+    for environment in classes:
+        binary = (encoded == environment).astype(int)
+        if binary.min() == binary.max():
+            return float("nan")
+        aucs.append(float(roc_auc_score(binary, scores[:, environment])))
+    return float(np.mean(aucs))
+
+
 def _environment_probe(
     spec: DetectorSpec,
     benign_runs: Sequence[RunFeatures],
@@ -1374,16 +1436,7 @@ def _environment_probe(
                 [environment_index[str(name)] for name in y_test], dtype=int
             )
             try:
-                if len(set(encoded.tolist())) < 2:
-                    fold_auc = float("nan")
-                elif aligned.shape[1] == 2:
-                    fold_auc = float(roc_auc_score(encoded, aligned[:, 1]))
-                else:
-                    fold_auc = float(
-                        roc_auc_score(
-                            encoded, aligned, multi_class="ovr", average="macro"
-                        )
-                    )
+                fold_auc = _macro_ovr_auc(encoded, aligned)
             except ValueError:
                 fold_auc = float("nan")
             fold_aucs.append(fold_auc)
@@ -1403,20 +1456,10 @@ def _environment_probe(
             continue
         stacked = np.vstack(proba_all)
         try:
-            if len(set(y_all)) < 2:
-                pooled = float(np.mean(finite))
-            elif stacked.shape[1] == 2:
-                pooled = float(roc_auc_score(np.asarray(y_all), stacked[:, 1]))
-            else:
-                pooled = float(
-                    roc_auc_score(
-                        np.asarray(y_all),
-                        stacked,
-                        multi_class="ovr",
-                        average="macro",
-                    )
-                )
+            pooled = _macro_ovr_auc(np.asarray(y_all), stacked)
         except ValueError:
+            pooled = float("nan")
+        if not math.isfinite(pooled):
             pooled = float(np.mean(finite))
         top_shap: list[dict] = []
         if shap_rows:
@@ -1603,28 +1646,22 @@ def _held_out_arm(
                     f"{spec.detector}-learned-{held_value}",
                 )
                 if spec.volume_features:
-                    keep = [
-                        index
-                        for index, name in enumerate(spec.feature_names)
-                        if name not in set(spec.volume_features)
-                    ]
                     if spec.learned == "iforest":
                         base_scorer = _fit_learned(
-                            spec, _stack(train_benign)[:, keep], None, seed
+                            spec,
+                            _stack(train_benign),
+                            None,
+                            seed,
+                            drop_volume=True,
                         )
                     else:
                         base_scorer = _fit_learned(
-                            spec, x_train[:, keep], y_train, seed
+                            spec, x_train, y_train, seed, drop_volume=True
                         )
                     if base_scorer is not None:
-                        no_vol_scorer = (
-                            lambda matrix, base=base_scorer, columns=keep: base(
-                                matrix[:, columns]
-                            )
-                        )
                         result["learned_no_volume"] = _evaluate_arm(
                             spec,
-                            no_vol_scorer,
+                            base_scorer,
                             calibration,
                             test_benign,
                             test_attack,
@@ -1911,7 +1948,8 @@ def _decision(
 ) -> dict:
     raw_pass = None
     if probe.get("available"):
-        raw_pass = probe.get("sets", {}).get("raw", {}).get("pass")
+        sets = probe.get("sets", {})
+        raw_pass = sets.get("learned", sets.get("raw", {})).get("pass")
     lofo_heuristic = _aggregate_arms(
         list((lofo.get("families") or {}).values()),
         "heuristic",
@@ -1966,7 +2004,7 @@ def _decision(
         recommendation = "heuristic"
         failures = []
         if raw_pass is not True:
-            failures.append("environment probe not passed on raw features")
+            failures.append("environment probe not passed on the scorer feature set")
         if lofo_wins is not True:
             failures.append("learned does not beat heuristic across families")
         if loso_wins is not True:
@@ -1995,8 +2033,14 @@ def run_audit(
     seed: int = 42,
     fp_budget_per_day: float | None = None,
     max_windows_per_run: int | None = DEFAULT_MAX_WINDOWS_PER_RUN,
+    level: str | None = None,
 ) -> dict:
-    """Run every §6.4 audit experiment for ``detector`` and write the report."""
+    """Run every §6.4 audit experiment for ``detector`` and write the report.
+
+    ``level`` selects D5's window level (``suspicion`` 900 s or ``confirmed``
+    3600 s); the two levels are separate detectors at runtime and must be
+    audited separately.
+    """
 
     started = time.perf_counter()
     spec = DETECTORS.get(detector)
@@ -2004,6 +2048,19 @@ def run_audit(
         raise ValueError(
             f"unknown detector {detector!r}; choose one of "
             f"{', '.join(sorted(DETECTORS))}"
+        )
+    if level is not None:
+        if detector != "D5" or level not in BEACON_LEVELS:
+            raise ValueError(
+                f"level {level!r} is only supported for D5 "
+                f"({', '.join(BEACON_LEVELS)})"
+            )
+        spec = replace(
+            spec,
+            name=f"{spec.name} [{level}]",
+            window_seconds=BEACON_LEVELS[level],
+            hop_seconds=BEACON_LEVEL_HOP_SECONDS,
+            build=_beacon_builder(level),
         )
     if folds < 2:
         raise ValueError(f"folds must be >= 2, got {folds}")
@@ -2111,10 +2168,24 @@ def run_audit(
             )
             info["benign_role"] = False
             info["exclusions"].append("no_benign_windows")
-            for run in source_benign:
-                run.entry.role = "excluded"
+            for run in benign_runs:
+                if run.source == source:
+                    run.entry.role = "excluded"
+    empty_benign = [
+        run
+        for run in benign_runs
+        if run.entry.role == "benign" and run.x.shape[0] == 0
+    ]
+    for run in empty_benign:
+        run.entry.role = "excluded"
+        warnings.append(
+            f"{run.run_id}: benign run produced no window at the "
+            f"{spec.detector} defaults; excluded from benign roles"
+        )
     benign_runs = [
-        run for run in benign_runs if run.entry.role == "benign"
+        run
+        for run in benign_runs
+        if run.entry.role == "benign" and run.x.shape[0] > 0
     ]
 
     benign_folds, fold_method = _make_folds(benign_runs, folds, seed, stratify=True)
@@ -2458,6 +2529,7 @@ def run_audit(
         "schema_version": AUDIT_VERSION,
         "generated_at": datetime.now(UTC).isoformat(),
         "detector": detector,
+        "level": level,
         "name": spec.name,
         "run_filename": spec.run_filename,
         "window_seconds": spec.window_seconds,

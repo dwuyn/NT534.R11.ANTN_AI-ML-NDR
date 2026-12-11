@@ -113,6 +113,8 @@ def test_golden_beacon_window_features() -> None:
     assert features["fft_peak_ratio"] > 0.25
     assert features["fft_entropy"] < 0.9
     assert 0.3 < features["periodicity_score"] <= 1.0
+    assert features["periodic_service"] == pytest.approx(0)
+    assert features["dst_source_fanout"] == pytest.approx(1)
 
 
 def test_beacon_features_default_to_fifteen_minute_windows() -> None:
@@ -138,7 +140,7 @@ def test_build_beacon_snapshots_entity_and_min_events() -> None:
     assert entity.dst_ip == "10.0.0.2"
     assert entity.dst_port == 443
     assert entity.proto == "tcp"
-    assert snapshots[0].feature_set_version == "v0.3.0"
+    assert snapshots[0].feature_set_version == "v0.5.0"
     assert snapshots[0].window.size_sec == 900
 
 
@@ -188,7 +190,10 @@ def test_perfect_beacon_scores_one(baseline: BaselineProfile) -> None:
     )
     assert f["ts_skew"] == pytest.approx(1.0) and f["ts_madm"] == pytest.approx(1.0)
     assert f["ts_conn"] == pytest.approx(1.0) and f["ds_madm"] == pytest.approx(1.0)
-    assert raw_score(beacon_contributions(f)) == pytest.approx(1.0)
+    assert f["ds_smallness"] == pytest.approx(1.0 - 512 / 65535)
+    assert raw_score(beacon_contributions(f)) == pytest.approx(
+        0.7 + 0.3 * (1.0 + 1.0 + (1.0 - 512 / 65535)) / 3.0
+    )
 
 
 def test_jittered_beacon_below_perfect(baseline: BaselineProfile) -> None:
@@ -196,3 +201,114 @@ def test_jittered_beacon_below_perfect(baseline: BaselineProfile) -> None:
         records_jitter(60.0, 0.5, n=60, seed=1), baseline, 0.0, window_sec=3600
     )
     assert 0.3 < raw_score(beacon_contributions(f)) < 1.0
+
+
+def test_ds_uses_both_directions_and_smallness(
+    baseline: BaselineProfile,
+) -> None:
+    records = [
+        _conn(
+            index * 60.0,
+            f"R{index}",
+            100,
+            resp_bytes=2000 if index % 2 else 800,
+        )
+        for index in range(10)
+    ]
+    features = compute_beacon_features(records, baseline, 0.0, window_sec=900)
+    sizes = sorted(100 + (2000 if index % 2 else 800) for index in range(10))
+    center = (sizes[4] + sizes[5]) / 2.0
+    mad = sorted(abs(size - center) for size in sizes)
+    expected_mad = (mad[4] + mad[5]) / 2.0
+    assert features["ds_madm"] == pytest.approx(
+        1.0 - min(1.0, expected_mad / 32.0)
+    )
+    assert features["ds_smallness"] == pytest.approx(
+        1.0 - min(1.0, center / 65535.0)
+    )
+    expected_share = sum(
+        100 / (100 + (2000 if index % 2 else 800)) for index in range(10)
+    ) / 10.0
+    assert features["orig_share"] == pytest.approx(expected_share)
+
+
+def test_acf_peak_survives_jitter(baseline: BaselineProfile) -> None:
+    features = compute_beacon_features(
+        records_jitter(60.0, 0.1, n=50, seed=3),
+        baseline,
+        0.0,
+        window_sec=3600,
+    )
+    assert features["n_periods"] >= 40
+    assert features["acf_peak"] >= 0.35
+    assert features["acf_multi"] >= 1
+
+
+def test_ts_conn_requires_window_coverage(baseline: BaselineProfile) -> None:
+    records = [_conn(index * 10.0, f"B{index}", 100) for index in range(8)]
+    features = compute_beacon_features(records, baseline, 0.0, window_sec=900)
+    expected_coverage = 70.0 / (900.0 - 10.0)
+    assert features["coverage"] == pytest.approx(expected_coverage)
+    assert features["ts_conn"] == pytest.approx(expected_coverage)
+
+
+def test_periodic_service_and_destination_fanout_features() -> None:
+    baseline = BaselineProfile(
+        feature_set_version="v0.5.0",
+        port_counts={123: 100},
+        total_conns=100,
+        num_ports=1,
+        host_pairs={
+            "10.0.0.1|10.0.0.2",
+            "10.0.0.3|10.0.0.2",
+            "10.0.0.4|10.0.0.2",
+            "10.0.0.1|10.0.0.9",
+        },
+        dst_host_counts={"10.0.0.2": 300, "10.0.0.9": 1},
+    )
+    ntp = [
+        ConnRecord(
+            ts=index * 60.0,
+            uid=f"N{index}",
+            orig_h="10.0.0.1",
+            orig_p=123,
+            resp_h="10.0.0.2",
+            resp_p=123,
+            proto="udp",
+            service="ntp",
+            duration=0.01,
+            orig_bytes=48,
+            resp_bytes=48,
+            orig_pkts=1,
+            resp_pkts=1,
+            conn_state="SF",
+        )
+        for index in range(8)
+    ]
+    features = compute_beacon_features(ntp, baseline, 0.0, window_sec=900)
+    assert features["periodic_service"] == pytest.approx(1.0)
+    # Three benign sources contact 10.0.0.2, one contacts 10.0.0.9.
+    assert features["dst_source_fanout"] == pytest.approx(3)
+
+    c2 = [
+        ConnRecord(
+            ts=index * 60.0,
+            uid=f"C{index}",
+            orig_h="10.0.0.1",
+            orig_p=50000,
+            resp_h="10.0.0.9",
+            resp_p=8443,
+            proto="tcp",
+            service=None,
+            duration=0.1,
+            orig_bytes=100,
+            resp_bytes=100,
+            orig_pkts=1,
+            resp_pkts=1,
+            conn_state="SF",
+        )
+        for index in range(8)
+    ]
+    c2_features = compute_beacon_features(c2, baseline, 0.0, window_sec=900)
+    assert c2_features["periodic_service"] == pytest.approx(0.0)
+    assert c2_features["dst_source_fanout"] == pytest.approx(1)

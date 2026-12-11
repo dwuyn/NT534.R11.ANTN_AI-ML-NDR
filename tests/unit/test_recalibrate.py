@@ -290,3 +290,197 @@ def test_recalibrate_d7_heuristic_model_round_trip(tmp_path: Path) -> None:
     assert "heuristic_n_benign" in loaded.calibration
     assert not (tmp_path / "d7-h-out" / "calibration_lgbm.npz").exists()
     BenignCalibrator.load(tmp_path / "d7-h-out" / "calibration_heuristic.npz")
+
+
+def test_recalibrate_d5_heuristic_only_round_trip(tmp_path: Path) -> None:
+    from ndr.beacon.train import train_beacon
+    from ndr.splits import ordered_split
+    from ndr.synth.beacon import generate_beacon_corpus
+
+    corpus = tmp_path / "beacon"
+    model = tmp_path / "model-d5-heuristic"
+    generate_beacon_corpus(corpus, seed=7, benign_runs=10, attack_runs=6)
+    train_beacon(
+        ordered_split(corpus),
+        model,
+        fp_budget_per_day=1000.0,
+        scorer="heuristic",
+    )
+    target = _target_dirs(corpus)
+
+    metadata = recalibrate_model(
+        model, target, tmp_path / "d5-heuristic-out", fp_budget_per_day=1000.0
+    )
+
+    assert metadata.scorer == "heuristic"
+    assert not (tmp_path / "d5-heuristic-out" / "iforest.joblib").exists()
+    for level in ("suspicion", "confirmed"):
+        BenignCalibrator.load(
+            tmp_path / "d5-heuristic-out" / f"calibration_{level}_heuristic.npz"
+        )
+        assert not (
+            tmp_path / "d5-heuristic-out" / f"calibration_{level}_iforest.npz"
+        ).exists()
+
+
+def _write_target_beacon_run(
+    root: Path,
+    run_id: str,
+    *,
+    src: str,
+    dst: str,
+    dst_port: int,
+    seconds: float = 4 * HOUR,
+    step: float = 60.0,
+) -> Path:
+    run_dir = root / run_id
+    run_dir.mkdir(parents=True)
+    run = GroundTruthRun(
+        run_id=run_id,
+        scenario="target-beacon",
+        kind="benign",
+        variant="target-beacon",
+        start_ts=_utc(BASE_TS),
+        end_ts=_utc(BASE_TS + seconds),
+        tool="benign",
+        expected_detection=["D5"],
+        source="target",
+    )
+    (run_dir / "run.json").write_text(
+        run.model_dump_json(indent=2), encoding="utf-8"
+    )
+    rows = []
+    timestamp = BASE_TS
+    index = 0
+    while timestamp < BASE_TS + seconds:
+        rows.append(
+            {
+                "ts": timestamp,
+                "uid": f"{run_id}-{index}",
+                "id": {
+                    "orig_h": src,
+                    "orig_p": 50000 + index,
+                    "resp_h": dst,
+                    "resp_p": dst_port,
+                },
+                "proto": "tcp",
+                "service": "ssl" if dst_port == 443 else "-",
+                "duration": 0.2,
+                "orig_bytes": 400,
+                "resp_bytes": 400,
+                "orig_pkts": 2,
+                "resp_pkts": 2,
+                "conn_state": "SF",
+            }
+        )
+        timestamp += step
+        index += 1
+    (run_dir / "conn.jsonl").write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    return run_dir
+
+
+def _max_beacon_score(
+    tmp_path: Path,
+    model: Path,
+    run_dir: Path,
+    dst: str,
+    size_sec: int,
+) -> float | None:
+    from ndr.beacon.score import score_beacon
+
+    one = tmp_path / f"score-{model.name}-{run_dir.name}"
+    one.mkdir()
+    (one / run_dir.name).symlink_to(run_dir, target_is_directory=True)
+    events = score_beacon(one, model, tmp_path / f"{one.name}.jsonl")
+    scores = [
+        event.score
+        for event in events
+        if event.entity.dst_ip == dst and event.window.size_sec == size_sec
+    ]
+    return max(scores) if scores else None
+
+
+def test_recalibrate_d5_refreshes_popularity_allowlist(tmp_path: Path) -> None:
+    from ndr.beacon.train import train_beacon
+    from ndr.features.baseline import load_profile
+    from ndr.splits import ordered_split
+    from ndr.synth.beacon import generate_beacon_corpus
+
+    corpus = tmp_path / "beacon"
+    model = tmp_path / "model-d5-popularity"
+    generate_beacon_corpus(corpus, seed=7, benign_runs=8, attack_runs=5)
+    train_beacon(
+        ordered_split(corpus),
+        model,
+        fp_budget_per_day=1000.0,
+        scorer="heuristic",
+    )
+
+    target_popular = "10.9.0.200"  # contacted by all three target sources
+    public_popular = "198.51.100.10"  # benign_update destination in the public corpus
+    target = tmp_path / "target"
+    target_runs = [
+        _write_target_beacon_run(
+            target,
+            f"target-popular-{index}",
+            src=f"10.9.0.{index + 1}",
+            dst=target_popular,
+            dst_port=8443,
+        )
+        for index in range(3)
+    ]
+    target_runs += [
+        _write_target_beacon_run(
+            target,
+            f"target-public-{index}",
+            src=f"10.9.0.{index + 4}",
+            dst=public_popular,
+            dst_port=443,
+        )
+        for index in range(2)
+    ]
+
+    # Before recalibration the public popularity baseline drives the allowlist:
+    # the public-only popular destination is zeroed, the target-only one is not.
+    assert (
+        _max_beacon_score(
+            tmp_path, model, target_runs[3], public_popular, 900
+        )
+        == 0.0
+    )
+    assert (
+        _max_beacon_score(
+            tmp_path, model, target_runs[0], target_popular, 900
+        )
+        > 0.5
+    )
+
+    out = tmp_path / "recalibrated"
+    metadata = recalibrate_model(
+        model, target_runs, out, fp_budget_per_day=1000.0
+    )
+    popularity = load_profile(out / "popularity.json")
+    assert popularity.dst_source_fanout(target_popular) == 3
+    assert popularity.dst_source_fanout(public_popular) == 2
+    assert metadata.training["allowlist"]["popularity_source"] == "target"
+    assert metadata.training["allowlist"]["popularity_runs"] == [
+        run.name for run in target_runs
+    ]
+
+    # After recalibration the target baseline drives the allowlist: the
+    # target-popular destination is zeroed and the public-only one is not.
+    assert (
+        _max_beacon_score(
+            tmp_path, out, target_runs[0], target_popular, 900
+        )
+        == 0.0
+    )
+    assert (
+        _max_beacon_score(
+            tmp_path, out, target_runs[3], public_popular, 900
+        )
+        > 0.5
+    )

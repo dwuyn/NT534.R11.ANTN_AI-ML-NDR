@@ -22,9 +22,32 @@ from ndr.features.windows import (
 )
 from ndr.zeek import ConnRecord
 
-BEACON_FEATURE_SET_VERSION = "v0.3.0"
+BEACON_FEATURE_SET_VERSION = "v0.5.0"
 BEACON_BIN_SECONDS = 5
 BEACON_SIZE_MAD_SCALE = 32.0
+BEACON_SIZE_SMALLNESS_SCALE = 65535.0
+BEACON_ACF_MIN = 0.3
+BEACON_ACF_MAX_LAG = 64
+BEACON_ACF_MIN_BINS = 8
+BEACON_MIN_PERIODS = 2.0
+
+# Spec §5.3 allowlist hard negative: NTP, NetBIOS name service, DNS, mDNS,
+# SSDP and LLMNR are periodic by design and dominate the benign tail of the
+# heuristic score (see the D5 audit). Ports alone cannot allowlist update or
+# monitoring traffic over 443; that is the destination-fanout rule's job.
+BEACON_PERIODIC_SERVICES: frozenset[tuple[str, int]] = frozenset(
+    {
+        ("udp", 123),
+        ("udp", 137),
+        ("udp", 138),
+        ("tcp", 139),
+        ("udp", 53),
+        ("tcp", 53),
+        ("udp", 5353),
+        ("udp", 1900),
+        ("udp", 5355),
+    }
+)
 
 # D5 scores two window levels of the same host pair (spec §5.1): a short
 # ``suspicion`` window and a long ``confirmed`` window, both sliding.
@@ -38,14 +61,16 @@ BEACON_LEVEL_HOP_SECONDS = 300
 # are left to the heuristic terms and the guard.
 BEACON_IFOREST_FEATURES: tuple[str, ...] = (
     "interval_cv",
-    "fft_peak_ratio",
-    "fft_entropy",
+    "acf_peak",
+    "acf_multi",
     "same_size_ratio",
     "bytes_cv",
+    "orig_share",
     "dst_rarity",
     "host_pair_novelty_ratio",
     "ts_madm",
     "ds_madm",
+    "ds_smallness",
 )
 
 BEACON_FEATURE_NAMES: tuple[str, ...] = (
@@ -76,6 +101,14 @@ BEACON_FEATURE_NAMES: tuple[str, ...] = (
     "ts_conn",
     "ds_skew",
     "ds_madm",
+    "ds_smallness",
+    "orig_share",
+    "acf_peak",
+    "acf_multi",
+    "n_periods",
+    "coverage",
+    "periodic_service",
+    "dst_source_fanout",
 )
 
 
@@ -138,12 +171,83 @@ def fft_features(
     return peak_ratio, max(0.0, min(1.0, entropy))
 
 
+def acf_features(
+    timestamps: Sequence[float],
+    sizes: Sequence[float],
+    start_ts: float,
+    window_sec: int,
+    interval_median: float,
+) -> tuple[float, float, float, float, int]:
+    """Adaptive-bin autocorrelation of the byte-volume series.
+
+    A fixed 5 s grid is mostly empty for a 900 s or 3600 s beacon window, so
+    the spectrum is noise. Apruzzese et al. build an evenly spaced
+    byte-volume series with a sampling period proportional to the observed
+    inter-arrival and declare periodicity from local maxima of its ACF, which
+    tolerates jitter and missing periods. Returns ``(acf_peak, acf_multi,
+    n_periods, coverage, n_bins)``.
+    """
+    count = len(timestamps)
+    if count < 2 or interval_median <= 0.0:
+        return 0.0, 0.0, 0.0, 0.0, 0
+    span = float(timestamps[-1] - timestamps[0])
+    if span <= 0.0:
+        return 0.0, 0.0, 0.0, 0.0, 0
+    n_periods = span / interval_median
+    coverage = min(1.0, span / max(1.0, window_sec - interval_median))
+    bin_sec = min(300.0, max(5.0, interval_median / 4.0))
+    n_bins = int(window_sec // bin_sec)
+    if n_bins < BEACON_ACF_MIN_BINS:
+        return 0.0, 0.0, n_periods, coverage, n_bins
+
+    counts = np.zeros(n_bins, dtype=float)
+    for timestamp, size in zip(timestamps, sizes):
+        index = int((timestamp - start_ts) // bin_sec)
+        if 0 <= index < n_bins:
+            counts[index] += size
+    centered = counts - counts.mean()
+    denominator = float(np.dot(centered, centered))
+    if denominator <= 0.0 or n_periods < BEACON_MIN_PERIODS:
+        return 0.0, 0.0, n_periods, coverage, n_bins
+
+    lag_max = min(n_bins // 2, BEACON_ACF_MAX_LAG)
+    if lag_max < 2:
+        return 0.0, 0.0, n_periods, coverage, n_bins
+    size = 1 << (2 * n_bins - 1).bit_length()
+    spectrum = np.fft.rfft(centered, size)
+    acf = np.fft.irfft(spectrum * np.conjugate(spectrum), size)[:n_bins]
+    rho = acf / denominator
+    candidates = rho[2 : lag_max + 1]
+    if candidates.size == 0:
+        return 0.0, 0.0, n_periods, coverage, n_bins
+    acf_peak = max(0.0, min(1.0, float(candidates.max())))
+    local_maxima = 0
+    for index in range(1, candidates.size - 1):
+        value = candidates[index]
+        if (
+            value >= BEACON_ACF_MIN
+            and value >= candidates[index - 1]
+            and value >= candidates[index + 1]
+        ):
+            local_maxima += 1
+    return acf_peak, float(local_maxima), n_periods, coverage, n_bins
+
+
 def compute_beacon_features(
     records: Sequence[ConnRecord],
     baseline: BaselineProfile,
     start_ts: float,
     window_sec: int = BEACON_WINDOW_SECONDS,
+    popularity_baseline: BaselineProfile | None = None,
 ) -> dict[str, float]:
+    """Compute one beacon window.
+
+    ``baseline`` provides rarity/novelty terms. ``popularity_baseline``, when
+    set, provides the destination source-fanout used by the periodic-service
+    allowlist; recalibration passes the target benign baseline there while
+    keeping the public rarity baseline unchanged.
+    """
+
     if not records:
         raise ValueError("cannot compute beacon features for an empty window")
 
@@ -176,12 +280,12 @@ def compute_beacon_features(
 
     bytes_out_mean = float(fmean(record.orig_bytes for record in records))
     bytes_in_mean = float(fmean(record.resp_bytes for record in records))
-    total_bytes = [
+    sizes = [
         float(record.orig_bytes + record.resp_bytes) for record in records
     ]
-    total_bytes_mean = float(fmean(total_bytes))
-    if total_bytes_mean > 0.0 and len(total_bytes) > 1:
-        bytes_cv = float(pstdev(total_bytes) / total_bytes_mean)
+    total_bytes_mean = float(fmean(sizes))
+    if total_bytes_mean > 0.0 and len(sizes) > 1:
+        bytes_cv = float(pstdev(sizes) / total_bytes_mean)
     else:
         bytes_cv = 0.0
 
@@ -204,9 +308,24 @@ def compute_beacon_features(
         for record in records
         if f"{record.orig_h}|{record.resp_h}" not in baseline.host_pairs
     ) / count
+    periodic_service = sum(
+        1
+        for record in records
+        if (record.proto, record.resp_p) in BEACON_PERIODIC_SERVICES
+    ) / count
+    popularity = popularity_baseline or baseline
+    dst_source_fanout = float(
+        popularity.dst_source_fanout(records[0].resp_h)
+    )
+
+    acf_peak, acf_multi, n_periods, coverage, n_bins = acf_features(
+        timestamps, sizes, start_ts, window_sec, interval_median
+    )
+    if n_bins < 4.0 * n_periods:
+        fft_peak = fft_entropy = 0.0
 
     periodicity_score = (
-        0.5 * fft_peak
+        0.5 * acf_peak
         + 0.3 * max(0.0, autocorr)
         + 0.2 * max(0.0, 1.0 - min(interval_cv, 1.0))
     )
@@ -218,17 +337,26 @@ def compute_beacon_features(
         ts_madm = 1.0 - min(1.0, interval_mad / interval_median)
     else:
         ts_skew = ts_madm = 0.0
-    if interval_median > 0.0:
-        ts_conn = min(1.0, count / (window_sec / interval_median))
-    else:
-        ts_conn = 0.0
+    # A beacon must cover the window, not just burst early in it. The old
+    # count x median / W form credited a dense burst of a few seconds.
+    ts_conn = min(1.0, n_periods) * coverage
 
-    # RITA data size uses per-connection bytes; orig_bytes is the client payload.
-    sizes = [float(record.orig_bytes) for record in records]
+    # RITA's data-size score is the per-connection size in both directions:
+    # orig_bytes alone hides replies (polling) and exfiltration volume.
+    size_median = float(median(sizes))
     ds_skew = 1.0 - abs(bowley_skew(sizes)) if len(sizes) >= 2 else 0.0
     ds_madm = 1.0 - min(
         1.0, median_absolute_deviation(sizes) / BEACON_SIZE_MAD_SCALE
     )
+    ds_smallness = 1.0 - min(
+        1.0, size_median / BEACON_SIZE_SMALLNESS_SCALE
+    )
+    originals = [
+        record.orig_bytes / (record.orig_bytes + record.resp_bytes)
+        for record in records
+        if record.orig_bytes + record.resp_bytes > 0
+    ]
+    orig_share = float(fmean(originals)) if originals else 0.0
 
     return {
         "conn_count": count,
@@ -258,6 +386,14 @@ def compute_beacon_features(
         "ts_conn": ts_conn,
         "ds_skew": ds_skew,
         "ds_madm": ds_madm,
+        "ds_smallness": ds_smallness,
+        "orig_share": orig_share,
+        "acf_peak": acf_peak,
+        "acf_multi": acf_multi,
+        "n_periods": n_periods,
+        "coverage": coverage,
+        "periodic_service": periodic_service,
+        "dst_source_fanout": dst_source_fanout,
     }
 
 
@@ -275,15 +411,15 @@ def build_beacon_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    popularity_baseline: BaselineProfile | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
     pairs, total = select_window_pairs(
-        (
-            pair
-            for pair in group_host_pair_windows(
-                records, window_sec=window_sec, hop_sec=hop_sec
-            )
-            if len(pair[1]) >= min_events
+        group_host_pair_windows(
+            records,
+            window_sec=window_sec,
+            hop_sec=hop_sec,
+            min_events=min_events,
         ),
         limit,
         seed,
@@ -326,7 +462,11 @@ def build_beacon_snapshots(
                     proto=key.proto,
                 ),
                 features=compute_beacon_features(
-                    window_records, baseline, key.start_ts, window_sec
+                    window_records,
+                    baseline,
+                    key.start_ts,
+                    window_sec,
+                    popularity_baseline=popularity_baseline,
                 ),
                 context=context,
             )

@@ -174,13 +174,20 @@ Raw score heuristic trên chuỗi khoảng thời gian `Δt` và kích thước 
 ```text
 ts_skew   = 1 − |Bowley skew(Δt)|
 ts_madm   = 1 − min(1, MAD(Δt) / median(Δt))
-ts_conn   = min(1, conn_count / (W / median(Δt)))       # độ phủ: beacon thì đều suốt window
-ds_skew   = 1 − |Bowley skew(bytes)|
-ds_madm   = 1 − min(1, MAD(bytes) / 32)
-raw = (ts_skew + ts_madm + ts_conn) / 3 × 0.7 + (ds_skew + ds_madm) / 2 × 0.3
+span      = last_ts − first_ts
+ts_conn   = min(1, span / median(Δt)) × min(1, span / (W − median(Δt)))
+size      = orig_bytes + resp_bytes
+ds_skew   = 1 − |Bowley skew(size)|
+ds_madm   = 1 − min(1, MAD(size) / 32)
+ds_small  = 1 − min(1, median(size) / 65535)            # check-in nhỏ vs backup lớn
+raw = (ts_skew + ts_madm + ts_conn) / 3 × 0.7
+    + (ds_skew + ds_madm + ds_small) / 3 × 0.3
 ```
 
-- Ba thành phần: heuristic RITA ở trên; iforest train trên benign cùng môi trường với feature hiện có (`dst_rarity`, `fft_peak_ratio`, ...); và novelty đích `dst_rarity + host_pair_novelty_ratio`.
+`ts_conn` tính theo độ phủ window (burst ngắn đầu window không được điểm đầy đủ); `ds_*` dùng kích thước
+kết nối cả hai chiều theo công thức RITA ba số hạng.
+
+- Ba thành phần: heuristic RITA ở trên; iforest train trên benign cùng môi trường với feature hiện có (`dst_rarity`, `acf_peak`, ...); và novelty đích `dst_rarity + host_pair_novelty_ratio`.
 - Calibrate riêng từng thành phần theo §4.2 rồi gộp Bonferroni `m = 3` theo §4.3, ở cả hai mức.
 - Vì sao có novelty đích: C2 jitter không "đều" hơn dịch vụ benign định kỳ nên heuristic regularity không tách được; iforest cũng không xếp hạng nổi đích hiếm hơn toàn bộ dải benign (beyond-range). Novelty đích bù đúng phần đó.
 - Hai mức: window 15m → `suspicion`; window 1h → `confirmed`.
