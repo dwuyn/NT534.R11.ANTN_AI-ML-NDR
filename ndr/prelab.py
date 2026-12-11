@@ -51,10 +51,10 @@ D1_FP_PER_DAY = 5.0
 # and needs F >= 48 (and >= 200 benign windows), so the demo uses F = 50.
 # D3 needs 18 benign runs to put >= 200 auth windows in its calibration
 # quarter (the http-only benign scenario has no auth events); D4 needs 20
-# benign runs, D6 needs 140 (each run yields ~6 lateral windows), and D7
-# needs 60 benign runs so every DNS family lands in train and calibration.
-# D6 also trains on 18 attack runs so every variant, including credential
-# reuse, appears in the supervised split. D7's F = 8 keeps its synthetic
+# benign runs, D6 needs 140 (sliding 10-minute windows yield enough benign
+# windows in its calibration quarter), and D7 needs 60 benign runs so every
+# DNS family lands in train and calibration. D6 attack runs are the synthetic
+# rule-chain variants used by the pipeline fixture. D7's F = 8 keeps its synthetic
 # benign FP/day under the 10/day prelab gate; production training keeps the
 # per-detector budget on corpora spanning >= 2 days.
 SYNTH_FP_BUDGET_PER_DAY = 50.0

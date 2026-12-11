@@ -19,6 +19,14 @@ BRUTE_GUARD_THRESHOLD = 5
 BEACON_GUARD_THRESHOLD = 8
 DNS_GUARD_THRESHOLD = 10
 
+# Rarity saturates at ``log2(corpus)`` for an unseen value, so a busy
+# browsing capture would out-score a malicious host on rarity alone. Cap the
+# rarity terms and weight protocol evidence above them: they are semantic
+# (content type, payload existence), not corpus scale.
+MALWARE_RARITY_CAP = 4.0
+MALWARE_PAYLOAD_WEIGHT = 2.0
+MALWARE_NOVELTY_WEIGHT = 1.0
+
 
 def scan_contributions(f: Mapping[str, float]) -> dict[str, float]:
     """D2 terms: fan-out shape + 2·failed + syn + novelty + 3·TRW alert.
@@ -91,6 +99,60 @@ def dns_contributions(f: Mapping[str, float]) -> dict[str, float]:
     return {"unique_subdomains": half, "entropy_mean": half}
 
 
+def malware_contributions(f: Mapping[str, float]) -> dict[str, float]:
+    """D4 terms (spec §5.5) with the AMICO/Nazca prevalence corrections.
+
+    ``host_rarity``/``user_agent_rarity`` keep the spec terms but are capped:
+    their uncapped value grows with corpus size, so a benign one-off image
+    request would score like a malicious executable. Payload evidence
+    (executable MIME, extension, declared/inferred MIME mismatch, first-seen
+    hash) and prevalence novelty carry the decision.
+    """
+    return {
+        "host_rarity": min(MALWARE_RARITY_CAP, max(0.0, f["host_rarity"])),
+        "user_agent_rarity": min(
+            MALWARE_RARITY_CAP, max(0.0, f["user_agent_rarity"])
+        ),
+        "file_ext_executable": MALWARE_PAYLOAD_WEIGHT
+        * f["file_ext_executable"],
+        "file_ext_script": MALWARE_PAYLOAD_WEIGHT * f["file_ext_script"],
+        "mime_exec": MALWARE_PAYLOAD_WEIGHT * f["mime_exec"],
+        "content_type_mismatch": MALWARE_PAYLOAD_WEIGHT
+        * f["content_type_mismatch"],
+        "first_seen_file": MALWARE_PAYLOAD_WEIGHT * f["first_seen_file"],
+        "url_payload_novel": MALWARE_PAYLOAD_WEIGHT * f["url_payload_novel"],
+        "host_ip_novel": MALWARE_NOVELTY_WEIGHT * f["host_ip_novel"],
+        "ua_given_host_novel": MALWARE_NOVELTY_WEIGHT
+        * f["ua_given_host_novel"],
+    }
+
+
+def lateral_contributions(f: Mapping[str, float]) -> dict[str, float]:
+    """D6 rule chain (BZAR / ATT&CK DET0530) plus graph novelty.
+
+    The chain is the same-destination sequence SMB admin-share write or
+    IPC$/svcctl connect -> service, task or WMI execution within 10 minutes.
+    Half-chains score separately because real captures (OTRF) expose
+    svcctl/WMI execution without the file write in ``smb_files.log``.
+    """
+    return {
+        "psexec_chain": 3.0 * f["psexec_chain"],
+        "exec_without_write": 2.0 * f["exec_without_write"],
+        "service_binary_write": 2.0
+        * min(1.0, f["service_binary_write_count"]),
+        "admin_connect": 1.0 * f["admin_connect"],
+        "svc_creation_count": 2.0 * f["svc_creation_count"],
+        "task_creation_count": 2.0 * f["task_creation_count"],
+        "wmi_exec_count": 2.0 * f["wmi_exec_count"],
+        "wmi_event_count": 2.0 * f["wmi_event_count"],
+        "dcom_activate": 2.0 * f["dcom_activate"],
+        "atsvc_count": 1.0 * f["atsvc_count"],
+        "psexec_pipe": 1.0 * f["psexec_pipe"],
+        "new_host_pair_count": 0.5 * f["new_host_pair_count"],
+        "dst_criticality": 0.5 * f["dst_criticality"],
+    }
+
+
 def raw_score(contrib: Mapping[str, float]) -> float:
     return float(sum(contrib.values()))
 
@@ -123,3 +185,27 @@ def beacon_guard(f: Mapping[str, float]) -> bool:
 
 def dns_guard(f: Mapping[str, float]) -> bool:
     return f["unique_subdomains"] >= DNS_GUARD_THRESHOLD
+
+
+def malware_guard(f: Mapping[str, float]) -> bool:
+    """D4 windows are downloads by construction (``is_download`` gate).
+
+    A second executable-only guard would hide the benign download population
+    (images, archives, updates) that the FP budget must be measured on.
+    """
+    return True
+
+
+def lateral_guard(f: Mapping[str, float]) -> bool:
+    """Alert only when a DCE-RPC execution primitive is present."""
+    return (
+        f["psexec_chain"] > 0.0
+        or f["exec_without_write"] > 0.0
+        or f["service_binary_write_count"] > 0.0
+        or f["svc_creation_count"] > 0.0
+        or f["task_creation_count"] > 0.0
+        or f["wmi_exec_count"] > 0.0
+        or f["wmi_event_count"] > 0.0
+        or f["dcom_activate"] > 0.0
+        or f["atsvc_count"] > 0.0
+    )

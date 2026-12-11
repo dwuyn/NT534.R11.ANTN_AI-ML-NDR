@@ -88,6 +88,10 @@ from ndr.features.heuristics import (
     brute_guard,
     dns_contributions,
     dns_guard,
+    lateral_contributions,
+    lateral_guard,
+    malware_contributions,
+    malware_guard,
     raw_score,
     scan_contributions,
     scan_guard,
@@ -297,49 +301,6 @@ def _dns_baseline(run_dir: Path) -> DnsBaselineProfile:
     return build_raw_dns_profile(iter_dns_jsonl(run_dir / "dns.jsonl"))
 
 
-def _malware_heuristic(f: Mapping[str, float]) -> float:
-    return float(
-        f["host_rarity"]
-        + f["user_agent_rarity"]
-        + f["file_ext_executable"]
-        + f["file_ext_script"]
-        + f["content_type_mismatch"]
-        + f["first_seen_file"]
-    )
-
-
-def _malware_guard(f: Mapping[str, float]) -> bool:
-    return bool(
-        f["file_ext_executable"] > 0.0
-        or f["file_ext_script"] > 0.0
-        or f["file_ext_archive"] > 0.0
-    )
-
-
-def _lateral_heuristic(f: Mapping[str, float]) -> float:
-    chain = (
-        2.0 * f["smb_admin_share_count"]
-        + 2.0 * f["smb_exe_write_count"]
-        + 2.0 * (f["dce_rpc_svcctl_count"] + f["dce_rpc_atsvc_count"])
-        + f["smb_write_to_service_delta"]
-    )
-    graph = (
-        f["graph_new_edges"]
-        + f["graph_betweenness"]
-        + 0.5 * f["smb_mapping_rarity"]
-    )
-    return float(chain + graph)
-
-
-def _lateral_guard(f: Mapping[str, float]) -> bool:
-    return bool(
-        f["smb_admin_share_count"] > 0.0
-        or f["dce_rpc_svcctl_count"] > 0.0
-        or f["dce_rpc_atsvc_count"] > 0.0
-        or f["smb_write_to_service_delta"] > 0.0
-    )
-
-
 DETECTORS: dict[str, DetectorSpec] = {
     "D1": DetectorSpec(
         detector="D1",
@@ -446,14 +407,16 @@ DETECTORS: dict[str, DetectorSpec] = {
             "ja3_rarity",
             "ja4_rarity",
             "sni_rarity",
-            "download_source_rarity",
+            "struct_rarity",
+            "file_client_count",
+            "file_prevalence",
             "resp_body_len",
             "file_size",
             "uri_length",
         ),
         volume_features=("resp_body_len", "file_size", "uri_length"),
-        heuristic=_malware_heuristic,
-        guard=_malware_guard,
+        heuristic=lambda f: raw_score(malware_contributions(f)),
+        guard=malware_guard,
         build=_build_malware,
         baseline=_malware_baseline,
         empty_baseline=lambda: build_raw_download_profile([]),
@@ -461,16 +424,22 @@ DETECTORS: dict[str, DetectorSpec] = {
         behavioral_features=(
             "http_method_get",
             "http_method_post",
-            "http_status",
+            "http_status_class",
             "uri_entropy",
+            "uri_depth",
+            "uri_has_query",
+            "mime_exec",
             "file_ext_executable",
             "file_ext_script",
             "file_ext_archive",
             "file_ext_other",
-            "hash_intel_match",
-            "domain_intel_match",
             "content_type_mismatch",
+            "file_known",
             "first_seen_file",
+            "url_key_seen",
+            "url_payload_novel",
+            "host_ip_novel",
+            "ua_given_host_novel",
         ),
         default_fp_budget_per_day=0.5,
     ),
@@ -539,30 +508,36 @@ DETECTORS: dict[str, DetectorSpec] = {
         env_features=(
             "smb_mapping_rarity",
             "graph_out_degree",
-            "graph_betweenness",
-            "asset_criticality",
+            "dst_criticality",
         ),
         volume_features=(
             "smb_unique_dsts",
-            "smb_admin_share_count",
-            "smb_exe_write_count",
-            "dce_rpc_svcctl_count",
-            "dce_rpc_atsvc_count",
+            "svc_creation_count",
+            "task_creation_count",
+            "wmi_exec_count",
+            "atsvc_count",
             "graph_out_degree",
         ),
-        heuristic=_lateral_heuristic,
-        guard=_lateral_guard,
+        heuristic=lambda f: raw_score(lateral_contributions(f)),
+        guard=lateral_guard,
         build=_build_lateral,
         baseline=_lateral_baseline,
         empty_baseline=lambda: build_raw_lateral_profile([]),
         learned="lgbm",
         behavioral_features=(
             "smb_admin_share_count",
-            "smb_exe_write_count",
-            "dce_rpc_svcctl_count",
-            "dce_rpc_atsvc_count",
-            "service_creation_count",
-            "smb_write_to_service_delta",
+            "admin_connect",
+            "service_binary_write_count",
+            "svc_creation_count",
+            "task_creation_count",
+            "wmi_exec_count",
+            "wmi_event_count",
+            "dcom_activate",
+            "atsvc_count",
+            "psexec_pipe",
+            "psexec_chain",
+            "chain_delta",
+            "exec_without_write",
             "new_host_pair_count",
             "graph_new_edges",
         ),

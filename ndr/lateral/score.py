@@ -1,24 +1,29 @@
-"""Score lateral-movement windows with the D6 LightGBM model."""
+"""Score lateral-movement windows with the D6 rule-chain scorer."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import joblib
 import numpy as np
 
 from ndr.anomaly.train import discover_runs
-from ndr.beacon.model import shap_matrix, top_features
+from ndr.beacon.model import top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
 from ndr.features.calibration import BenignCalibrator, score_rows
+from ndr.features.heuristics import (
+    contribution_vector,
+    lateral_contributions,
+    lateral_guard,
+    raw_score,
+)
 from ndr.features.lateral import (
     LATERAL_FEATURE_NAMES,
     LATERAL_FEATURE_SET_VERSION,
+    LATERAL_MIN_EVENTS,
     build_lateral_snapshots,
     load_lateral_events,
     load_lateral_profile,
 )
-from ndr.features.lgbm import raw_scores
 
 
 def score_lateral(
@@ -38,33 +43,33 @@ def score_lateral(
         )
 
     baseline = load_lateral_profile(model_dir / "lateral_baseline.json")
-    lgbm = joblib.load(model_dir / "lgbm.joblib")
     calibrator = BenignCalibrator.load(model_dir / "calibration.npz")
+    min_events = int(metadata.training.get("min_events", LATERAL_MIN_EVENTS))
 
     events: list[DetectionEvent] = []
     for _, mapping_path in discover_runs(input_dir, "smb_mapping.jsonl"):
         snapshots = build_lateral_snapshots(
-            load_lateral_events(mapping_path.parent), baseline
+            load_lateral_events(mapping_path.parent),
+            baseline,
+            min_events=min_events,
         )
         if not snapshots:
             continue
-        matrix = np.asarray(
-            [
-                [snapshot.features[name] for name in LATERAL_FEATURE_NAMES]
-                for snapshot in snapshots
-            ],
-            dtype=float,
+        contributions = [
+            lateral_contributions(snapshot.features) for snapshot in snapshots
+        ]
+        raw = np.asarray(
+            [raw_score(row) for row in contributions], dtype=float
         )
         ids = [snapshot.snapshot_id for snapshot in snapshots]
         rows = score_rows(
             calibrator,
-            calibrator.p_values(raw_scores(lgbm, matrix), ids),
+            calibrator.p_values(raw, ids),
             metadata.threshold,
-            [True] * len(snapshots),
+            [lateral_guard(snapshot.features) for snapshot in snapshots],
         )
-        contributions = shap_matrix(lgbm, matrix)
 
-        for snapshot, row, contribution in zip(snapshots, rows, contributions):
+        for snapshot, contribution, row in zip(snapshots, contributions, rows):
             events.append(
                 DetectionEvent(
                     timestamp=snapshot.window.end,
@@ -76,7 +81,7 @@ def score_lateral(
                     model=ModelInfo(
                         name=metadata.model_name,
                         version=metadata.version,
-                        type="classification",
+                        type="scorecard",
                     ),
                     score=row.score,
                     threshold=metadata.threshold,
@@ -84,7 +89,7 @@ def score_lateral(
                     top_features=top_features(
                         snapshot,
                         baseline,
-                        contribution,
+                        contribution_vector(contribution, LATERAL_FEATURE_NAMES),
                         LATERAL_FEATURE_NAMES,
                     ),
                     entity=snapshot.entity,
