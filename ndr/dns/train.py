@@ -163,9 +163,18 @@ def train_dns(
         raise InsufficientBenignWindows(
             CALIBRATOR_NAME, zero_window_floor(components=COMPONENTS), 0
         )
+    guard_snapshots = [
+        snapshot
+        for snapshot in calibration_snapshots
+        if dns_guard(snapshot.features)
+    ]
+    if not guard_snapshots:
+        raise InsufficientBenignWindows(
+            CALIBRATOR_NAME, zero_window_floor(components=COMPONENTS), 0
+        )
 
-    raw_calibration_lgbm = raw_scores(lgbm, _matrix(calibration_snapshots))
-    raw_calibration_heuristic = heuristic_raw_scores(calibration_snapshots)
+    raw_calibration_lgbm = raw_scores(lgbm, _matrix(guard_snapshots))
+    raw_calibration_heuristic = heuristic_raw_scores(guard_snapshots)
     run_records = [run for run, _ in calibration_runs]
     calibrator_lgbm, threshold = calibrate_benign(
         raw_calibration_lgbm,
@@ -208,6 +217,7 @@ def train_dns(
             ).items()
         }
     )
+    calibration["guard_windows"] = float(len(guard_snapshots))
 
     metadata = ModelMetadata(
         model_name=DNS_MODEL_NAME,
@@ -227,6 +237,7 @@ def train_dns(
             "negative_windows": int(np.sum(y_train == 0)),
             "calibration_runs": [run.run_id for run, _ in calibration_runs],
             "calibration_windows": len(calibration_snapshots),
+            "calibration_guard_windows": len(guard_snapshots),
             "window_seconds": DNS_WINDOW_SECONDS,
             "min_events": min_events,
             "fp_budget_per_day": fp_budget_per_day,
@@ -310,7 +321,16 @@ def train_dns_heuristic(
         raise InsufficientBenignWindows(
             CALIBRATOR_NAME, zero_window_floor(), 0
         )
-    raw_calibration = heuristic_raw_scores(calibration_snapshots)
+    guard_snapshots = [
+        snapshot
+        for snapshot in calibration_snapshots
+        if dns_guard(snapshot.features)
+    ]
+    if not guard_snapshots:
+        raise InsufficientBenignWindows(
+            CALIBRATOR_NAME, zero_window_floor(), 0
+        )
+    raw_calibration = heuristic_raw_scores(guard_snapshots)
     run_records = [run for run, _ in calibration_runs]
     calibrator, threshold = calibrate_benign(
         raw_calibration,
@@ -338,12 +358,16 @@ def train_dns_heuristic(
         threshold=threshold,
         normalization={},
         scorer="heuristic",
-        calibration=calibrator.summary(fp_budget_per_day),
+        calibration={
+            **calibrator.summary(fp_budget_per_day),
+            "guard_windows": float(len(guard_snapshots)),
+        },
         training={
             "runs": [run.run_id for run, _ in benign_train],
             "windows": len(train_snapshots),
             "calibration_runs": [run.run_id for run, _ in calibration_runs],
             "calibration_windows": len(calibration_snapshots),
+            "calibration_guard_windows": len(guard_snapshots),
             "window_seconds": DNS_WINDOW_SECONDS,
             "min_events": min_events,
             "fp_budget_per_day": fp_budget_per_day,

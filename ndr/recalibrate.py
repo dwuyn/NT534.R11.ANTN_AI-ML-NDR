@@ -440,6 +440,7 @@ def _recalibrate_d5(
         save_profile,
     )
     from ndr.features.beacon import build_beacon_snapshots
+    from ndr.features.heuristics import beacon_guard
     from ndr.zeek import iter_conn_jsonl
 
     scorecard = metadata.scorer == BEACON_SCORER_SCORECARD
@@ -487,10 +488,19 @@ def _recalibrate_d5(
             raise InsufficientBenignWindows(
                 f"D5-{level}", zero_window_floor(components), 0
             )
+        eligible = [
+            snapshot
+            for snapshot in snapshots
+            if beacon_guard(snapshot.features)
+        ]
+        if not eligible:
+            raise InsufficientBenignWindows(
+                f"D5-{level}", zero_window_floor(components), 0
+            )
         windows += len(snapshots)
         calibrator_heuristic, threshold = _fit(
             f"D5-{level}-heuristic",
-            heuristic_raw_scores(snapshots),
+            heuristic_raw_scores(eligible),
             records,
             budget,
             components=components,
@@ -505,16 +515,18 @@ def _recalibrate_d5(
             "threshold": float(threshold),
             "fp_budget_per_day": float(budget),
             "calibration_windows": len(snapshots),
+            "guard_windows": len(eligible),
             "components": components,
             "heuristic": calibrator_heuristic.summary(budget),
         }
         calibration[f"{level}_threshold"] = float(threshold)
         calibration[f"{level}_window_seconds"] = float(window_sec)
         calibration[f"{level}_hop_seconds"] = float(hop_sec)
+        calibration[f"{level}_guard_windows"] = float(len(eligible))
         for key, value in calibrator_heuristic.summary(budget).items():
             calibration[f"{level}_heuristic_{key}"] = value
         if iforest is not None:
-            matrix = iforest_matrix(snapshots)
+            matrix = iforest_matrix(eligible)
             calibrator_iforest, _ = _fit(
                 f"D5-{level}-iforest",
                 anomaly_raw(iforest, matrix),
@@ -524,7 +536,7 @@ def _recalibrate_d5(
             )
             calibrator_novelty, _ = _fit(
                 f"D5-{level}-novelty",
-                novelty_raw_scores(snapshots),
+                novelty_raw_scores(eligible),
                 records,
                 budget,
                 components=components,
@@ -599,6 +611,7 @@ def _recalibrate_d7(
     from ndr.dns.train import COMPONENTS, heuristic_raw_scores
     from ndr.features.dns import DNS_FEATURE_NAMES, build_dns_snapshots
     from ndr.features.dns_baseline import load_dns_profile
+    from ndr.features.heuristics import dns_guard
     from ndr.features.lgbm import raw_scores
     from ndr.zeek import iter_dns_jsonl
 
@@ -620,10 +633,17 @@ def _recalibrate_d7(
             )
         )
     records = [run for run, _ in runs]
+    guard_snapshots = [
+        snapshot for snapshot in snapshots if dns_guard(snapshot.features)
+    ]
+    if not guard_snapshots:
+        raise InsufficientBenignWindows(
+            "D7", zero_window_floor(COMPONENTS if not heuristic_only else 1), 0
+        )
     if heuristic_only:
         calibrator_heuristic, threshold = _fit(
             "D7-heuristic",
-            heuristic_raw_scores(snapshots),
+            heuristic_raw_scores(guard_snapshots),
             records,
             budget,
         )
@@ -633,17 +653,18 @@ def _recalibrate_d7(
             for key, value in calibrator_heuristic.summary(budget).items()
         }
         calibration["threshold"] = float(threshold)
+        calibration["guard_windows"] = float(len(guard_snapshots))
     else:
         calibrator_lgbm, threshold = _fit(
             "D7-lgbm",
-            raw_scores(lgbm, _matrix(snapshots, DNS_FEATURE_NAMES)),
+            raw_scores(lgbm, _matrix(guard_snapshots, DNS_FEATURE_NAMES)),
             records,
             budget,
             components=COMPONENTS,
         )
         calibrator_heuristic, _ = _fit(
             "D7-heuristic",
-            heuristic_raw_scores(snapshots),
+            heuristic_raw_scores(guard_snapshots),
             records,
             budget,
             components=COMPONENTS,
@@ -661,10 +682,15 @@ def _recalibrate_d7(
             }
         )
         calibration["threshold"] = float(threshold)
+        calibration["guard_windows"] = float(len(guard_snapshots))
+    training = dict(metadata.training)
+    training["calibration_windows"] = len(snapshots)
+    training["calibration_guard_windows"] = len(guard_snapshots)
     metadata = metadata.model_copy(
         update={
             "threshold": float(threshold),
             "calibration": calibration,
+            "training": training,
         }
     )
     return metadata, len(snapshots)

@@ -232,9 +232,20 @@ def train_beacon(
                 zero_window_floor(components=components),
                 0,
             )
-        matrix = iforest_matrix(snapshots) if iforest is not None else None
+        eligible = [
+            snapshot
+            for snapshot in snapshots
+            if beacon_guard(snapshot.features)
+        ]
+        if not eligible:
+            raise InsufficientBenignWindows(
+                f"{CALIBRATOR_NAME}-{level}",
+                zero_window_floor(components=components),
+                0,
+            )
+        matrix = iforest_matrix(eligible) if iforest is not None else None
         calibrator_heuristic, threshold = calibrate_benign(
-            heuristic_raw_scores(snapshots),
+            heuristic_raw_scores(eligible),
             run_records,
             f"{CALIBRATOR_NAME}-{level}-heuristic",
             fp_budget_per_day,
@@ -251,7 +262,7 @@ def train_beacon(
                 components=components,
             )
             calibrator_novelty, _ = calibrate_benign(
-                novelty_raw_scores(snapshots),
+                novelty_raw_scores(eligible),
                 run_records,
                 f"{CALIBRATOR_NAME}-{level}-novelty",
                 fp_budget_per_day,
@@ -306,6 +317,7 @@ def train_beacon(
             "threshold": threshold,
             "fp_budget_per_day": fp_budget_per_day,
             "calibration_windows": len(snapshots),
+            "guard_windows": len(eligible),
             "components": components,
             "heuristic": calibrator_heuristic.summary(fp_budget_per_day),
         }
@@ -320,6 +332,7 @@ def train_beacon(
         calibration[f"{level}_threshold"] = threshold
         calibration[f"{level}_window_seconds"] = float(window_sec)
         calibration[f"{level}_hop_seconds"] = float(hop_sec)
+        calibration[f"{level}_guard_windows"] = float(len(eligible))
         for key, value in calibrator_heuristic.summary(
             fp_budget_per_day
         ).items():

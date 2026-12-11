@@ -60,6 +60,14 @@ def test_dns_combines_two_components(tmp_path: Path) -> None:
 
     assert meta.calibration["lgbm_fp_budget_per_day"] == FP_BUDGET_PER_DAY
     assert meta.calibration["heuristic_fp_budget_per_day"] == FP_BUDGET_PER_DAY
+    guard_windows = meta.training["calibration_guard_windows"]
+    assert guard_windows <= meta.training["calibration_windows"]
+    assert meta.calibration["guard_windows"] == guard_windows
+    for component in ("lgbm", "heuristic"):
+        assert meta.calibration[f"{component}_n_benign"] == guard_windows
+        assert meta.calibration[f"{component}_windows_per_day"] == pytest.approx(
+            guard_windows / meta.calibration[f"{component}_days"]
+        )
     assert 0.99 < meta.threshold < 1.0
 
 
@@ -143,7 +151,7 @@ def test_dns_heuristic_only_model_scores_without_lgbm(tmp_path: Path) -> None:
 
     corpus = tmp_path / "s"
     model = tmp_path / "m"
-    generate_dns_corpus(corpus, seed=7, benign_runs=8, attack_runs=5)
+    generate_dns_corpus(corpus, seed=7, benign_runs=12, attack_runs=5)
 
     meta = train_dns_heuristic(
         ordered_split(corpus), model, fp_budget_per_day=500.0

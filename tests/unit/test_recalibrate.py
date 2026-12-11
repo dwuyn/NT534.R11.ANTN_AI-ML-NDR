@@ -286,7 +286,7 @@ def test_recalibrate_d7_round_trip_uses_flat_calibration_keys(
 
     corpus = tmp_path / "dns"
     model = tmp_path / "model-d7"
-    generate_dns_corpus(corpus, seed=7, benign_runs=8, attack_runs=5)
+    generate_dns_corpus(corpus, seed=7, benign_runs=12, attack_runs=5)
     train_dns(ordered_split(corpus), model, fp_budget_per_day=500.0)
     target = _target_dirs(corpus)
 
@@ -302,6 +302,14 @@ def test_recalibrate_d7_round_trip_uses_flat_calibration_keys(
     assert all(isinstance(value, float) for value in loaded.calibration.values())
     assert "lgbm_n_benign" in loaded.calibration
     assert "heuristic_n_benign" in loaded.calibration
+    guard_windows = loaded.training["calibration_guard_windows"]
+    assert loaded.calibration["guard_windows"] == guard_windows
+    assert loaded.calibration["lgbm_n_benign"] == guard_windows
+    assert loaded.calibration["heuristic_n_benign"] == guard_windows
+    for prefix in ("lgbm", "heuristic"):
+        assert loaded.calibration[f"{prefix}_windows_per_day"] == pytest.approx(
+            guard_windows / loaded.calibration[f"{prefix}_days"]
+        )
     BenignCalibrator.load(tmp_path / "d7-out" / "calibration_lgbm.npz")
     BenignCalibrator.load(tmp_path / "d7-out" / "calibration_heuristic.npz")
 
@@ -329,6 +337,16 @@ def test_recalibrate_d5_round_trip_loads_every_level_calibrator(
     assert metadata == loaded
     assert all(isinstance(value, float) for value in loaded.calibration.values())
     for level in ("suspicion", "confirmed"):
+        info = loaded.training["levels"][level]
+        guard_windows = info["guard_windows"]
+        assert guard_windows == info["heuristic"]["n_benign"]
+        assert info["iforest"]["n_benign"] == guard_windows
+        assert info["novelty"]["n_benign"] == guard_windows
+        assert loaded.calibration[f"{level}_guard_windows"] == guard_windows
+        assert loaded.calibration[f"{level}_heuristic_n_benign"] == guard_windows
+        assert info["heuristic"]["windows_per_day"] == pytest.approx(
+            guard_windows / info["heuristic"]["days"]
+        )
         for component in ("heuristic", "iforest", "novelty"):
             BenignCalibrator.load(
                 tmp_path / "d5-out" / f"calibration_{level}_{component}.npz"
@@ -342,7 +360,7 @@ def test_recalibrate_d7_heuristic_model_round_trip(tmp_path: Path) -> None:
 
     corpus = tmp_path / "dns-h"
     model = tmp_path / "model-d7-h"
-    generate_dns_corpus(corpus, seed=7, benign_runs=8, attack_runs=5)
+    generate_dns_corpus(corpus, seed=7, benign_runs=12, attack_runs=5)
     train_dns_heuristic(ordered_split(corpus), model, fp_budget_per_day=500.0)
     target = _target_dirs(corpus)
 
@@ -356,6 +374,12 @@ def test_recalibrate_d7_heuristic_model_round_trip(tmp_path: Path) -> None:
     assert metadata == loaded
     assert loaded.scorer == "heuristic"
     assert "heuristic_n_benign" in loaded.calibration
+    guard_windows = loaded.training["calibration_guard_windows"]
+    assert loaded.calibration["guard_windows"] == guard_windows
+    assert loaded.calibration["heuristic_n_benign"] == guard_windows
+    assert loaded.calibration["heuristic_windows_per_day"] == pytest.approx(
+        guard_windows / loaded.calibration["heuristic_days"]
+    )
     assert not (tmp_path / "d7-h-out" / "calibration_lgbm.npz").exists()
     BenignCalibrator.load(tmp_path / "d7-h-out" / "calibration_heuristic.npz")
 

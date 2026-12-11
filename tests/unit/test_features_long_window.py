@@ -2,15 +2,21 @@ from __future__ import annotations
 
 import time
 
+import numpy as np
 import pytest
 
 from ndr.features.baseline import BaselineProfile
-from ndr.features.beacon import build_beacon_snapshots
+from ndr.features.beacon import (
+    BEACON_FEATURE_NAMES,
+    build_beacon_snapshots,
+)
+from ndr.features.calibration import BenignCalibrator, score_rows
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
     build_dns_snapshots,
 )
 from ndr.features.dns_baseline import DnsBaselineProfile
+from ndr.features.heuristics import beacon_guard, dns_guard
 from ndr.features.long_window import (
     DEFAULT_CONN_HORIZONS,
     LONG_WINDOW_CONN_FEATURES,
@@ -19,6 +25,7 @@ from ndr.features.long_window import (
     LONG_WINDOW_PAIR_FEATURES,
     LongWindowDnsIndex,
     LongWindowIndex,
+    LongWindowPairIndex,
     long_window_dns_features,
     long_window_features,
 )
@@ -391,6 +398,120 @@ def test_index_answers_two_thousand_snapshots_over_fifty_thousand_records():
     assert len(DEFAULT_CONN_HORIZONS) == 3
 
 
-def test_entity_feature_name_blocks_are_declared():
-    assert "lwp_interval_cv" in LONG_WINDOW_PAIR_FEATURES
-    assert "lwd_unique_names" in LONG_WINDOW_DNS_ENTITY_FEATURES
+def test_d5_and_d7_snapshots_carry_declared_feature_keys_in_order():
+    beacon_snapshots = build_beacon_snapshots(
+        _jittered_beacon(600.0, 12),
+        _baseline(),
+        min_events=8,
+        window_sec=3600,
+        hop_sec=300,
+    )
+    assert beacon_snapshots
+    assert tuple(beacon_snapshots[0].features) == BEACON_FEATURE_NAMES
+    assert LONG_WINDOW_PAIR_FEATURES == tuple(
+        name for name in BEACON_FEATURE_NAMES if name.startswith("lwp_")
+    )
+
+    dns_snapshots = build_dns_snapshots(
+        [
+            _dns(1000.0 + index * 60.0, f"E{index}", query=f"x{index}.exfil.lab")
+            for index in range(24)
+        ],
+        _dns_baseline(),
+        min_events=10,
+    )
+    assert dns_snapshots
+    assert tuple(dns_snapshots[0].features) == DNS_FEATURE_NAMES
+    assert LONG_WINDOW_DNS_ENTITY_FEATURES == tuple(
+        name for name in DNS_FEATURE_NAMES if name.startswith("lwd_")
+    )
+
+
+def test_gate_only_windows_pass_guards_and_can_alert():
+    beacon_snapshots = build_beacon_snapshots(
+        _jittered_beacon(600.0, 12),
+        _baseline(),
+        min_events=8,
+        window_sec=3600,
+        hop_sec=300,
+    )
+    gate_only = [
+        snapshot
+        for snapshot in beacon_snapshots
+        if snapshot.features["conn_count"] < 8
+        and snapshot.features["lwp_count"] >= 8
+    ]
+    assert gate_only
+    beacon_features = gate_only[-1].features
+    assert beacon_guard(beacon_features)
+
+    dns_snapshots = build_dns_snapshots(
+        [
+            _dns(1000.0 + index * 60.0, f"E{index}", query=f"x{index}.exfil.lab")
+            for index in range(24)
+        ],
+        _dns_baseline(),
+        min_events=10,
+    )
+    dns_gate_only = [
+        snapshot
+        for snapshot in dns_snapshots
+        if snapshot.features["unique_subdomains"] < 10
+        and snapshot.features["lwd_unique_names"] >= 10
+    ]
+    assert dns_gate_only
+    dns_features = dns_gate_only[-1].features
+    assert dns_guard(dns_features)
+
+    calibrator = BenignCalibrator.fit([0.0], days=1.0, name="fixture")
+    p_value = calibrator.p_values(np.asarray([1.0]), ["fixture"])
+    for guard, features in (
+        (beacon_guard, beacon_features),
+        (dns_guard, dns_features),
+    ):
+        rows = score_rows(
+            calibrator,
+            p_value,
+            0.5,
+            [guard(features)],
+        )
+        assert rows[0].is_alert
+
+
+def test_bursty_pair_gets_high_interval_mad_ratio():
+    gaps = [10.0, 5000.0, 60.0, 9000.0, 30.0, 3000.0]
+    records: list[ConnRecord] = []
+    ts = 1000.0
+    uid = 0
+    for gap in gaps:
+        for offset in range(5):
+            records.append(_conn(ts + offset * 0.1, f"Z{uid}"))
+            uid += 1
+        ts += gap
+    snapshots = build_beacon_snapshots(
+        records, _baseline(), min_events=8, window_sec=3600, hop_sec=300
+    )
+    assert snapshots
+    features = snapshots[-1].features
+    assert features["lwp_count"] == 30.0
+    assert features["lwp_insufficient"] == 0.0
+    assert features["lwp_interval_mad_ratio"] > 0.5
+
+
+def test_busy_pair_queries_are_bounded():
+    interval = 21600.0 / 4000
+    records = [
+        _conn(1000.0 + burst * interval + offset * 0.05, f"W{burst}-{offset}")
+        for burst in range(4000)
+        for offset in range(10)
+    ]
+    started = time.perf_counter()
+    index = LongWindowPairIndex(records)
+    for step in range(72):
+        end_ts = 1000.0 + 21600.0 * (step + 1) / 72
+        features = index.features(
+            "10.77.0.11", "10.88.0.20", 443, "tcp", end_ts=end_ts
+        )
+        assert features["lwp_count"] >= 0.0
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.5, f"{elapsed:.2f}s for 72 busy-pair queries"

@@ -44,6 +44,11 @@ MAX_COVERAGE_SECONDS = 21600.0
 ENTITY_WINDOW_SECONDS = 21600.0
 #: ``*_insufficient`` is 1.0 below three intervals (four contacts).
 ENTITY_MIN_INTERVALS = 3
+#: Intervals shorter than this are intra-burst chatter, not beacon periods;
+#: they are collapsed before the pair/entity interval statistics.
+BURST_GAP_SECONDS = 1.0
+#: Median/MAD use at most this many of the most recent collapsed intervals.
+INTERVAL_TAIL = 512
 
 #: Service classes carried by ``lw{h}_port_classes``. Everything else is the
 #: ``other`` class: the feature measures how many service families a source
@@ -260,24 +265,77 @@ class _DistinctIndex:
         return positions
 
 
-def _interval_stats(ts: Sequence[float]) -> tuple[float, float, float, bool]:
-    """``(cv, median, mad_ratio, insufficient)`` for an ordered timestamp list."""
+class _EntityIntervals:
+    """Interval statistics of one entity's 6 h history.
 
-    intervals = [
-        later - earlier for earlier, later in zip(ts, ts[1:])
-    ]
-    if len(intervals) < ENTITY_MIN_INTERVALS:
-        return 0.0, 0.0, 0.0, True
-    mean = fmean(intervals)
-    cv = pstdev(intervals) / mean if mean > 0.0 else 0.0
-    center = float(median(intervals))
-    if center > 0.0:
-        mad_ratio = float(
-            median(abs(interval - center) for interval in intervals) / center
+    Intervals below :data:`BURST_GAP_SECONDS` are collapsed (a burst of
+    connections seconds apart is one contact, not a regular period). The CV
+    uses prefix sums of the collapsed intervals, so a query is O(log n) plus
+    the tail scan; the median and MAD look only at the most recent
+    :data:`INTERVAL_TAIL` intervals, keeping the per-query cost bounded on a
+    busy pair.
+    """
+
+    __slots__ = ("ts", "count_prefix", "sum_prefix", "sumsq_prefix")
+
+    def __init__(self, ts: Sequence[float]) -> None:
+        self.ts = ts
+        count = len(ts)
+        count_prefix = [0] * (count + 1)
+        sum_prefix = [0.0] * (count + 1)
+        sumsq_prefix = [0.0] * (count + 1)
+        for position in range(1, count):
+            delta = ts[position] - ts[position - 1]
+            hit = 1 if delta >= BURST_GAP_SECONDS else 0
+            count_prefix[position + 1] = count_prefix[position] + hit
+            sum_prefix[position + 1] = sum_prefix[position] + (
+                delta if hit else 0.0
+            )
+            sumsq_prefix[position + 1] = sumsq_prefix[position] + (
+                delta * delta if hit else 0.0
+            )
+        self.count_prefix = count_prefix
+        self.sum_prefix = sum_prefix
+        self.sumsq_prefix = sumsq_prefix
+
+    def _tail(self, low: int, high: int) -> tuple[float, float]:
+        ts = self.ts
+        values: list[float] = []
+        position = high - 1
+        while position > low and len(values) < INTERVAL_TAIL:
+            delta = ts[position] - ts[position - 1]
+            if delta >= BURST_GAP_SECONDS:
+                values.append(delta)
+            position -= 1
+        center = float(median(values))
+        if center > 0.0:
+            mad_ratio = float(
+                median(abs(value - center) for value in values) / center
+            )
+        else:
+            mad_ratio = 0.0
+        return center, mad_ratio
+
+    def stats(self, low: int, high: int) -> tuple[float, float, float, bool]:
+        """``(cv, median, mad_ratio, insufficient)`` for the window [low, high)."""
+
+        if high - low < 2:
+            return 0.0, 0.0, 0.0, True
+        intervals = (
+            self.count_prefix[high] - self.count_prefix[low + 1]
         )
-    else:
-        mad_ratio = 0.0
-    return float(cv), center, mad_ratio, False
+        if intervals < ENTITY_MIN_INTERVALS:
+            return 0.0, 0.0, 0.0, True
+        total = self.sum_prefix[high] - self.sum_prefix[low + 1]
+        total_sq = self.sumsq_prefix[high] - self.sumsq_prefix[low + 1]
+        mean = total / intervals
+        if mean > 0.0:
+            variance = max(0.0, total_sq / intervals - mean * mean)
+            cv = math.sqrt(variance) / mean
+        else:
+            cv = 0.0
+        center, mad_ratio = self._tail(low, high)
+        return float(cv), center, mad_ratio, False
 
 
 class _ConnSlot:
@@ -473,10 +531,11 @@ class _DnsSlot:
 
 
 class _PairSlot:
-    __slots__ = ("ts",)
+    __slots__ = ("ts", "intervals")
 
     def __init__(self, records: Iterable[ConnRecord]) -> None:
         self.ts = sorted(record.ts for record in records)
+        self.intervals = _EntityIntervals(self.ts)
 
     def count(self, end_ts: float) -> int:
         low, high = _entity_bounds(self.ts, end_ts)
@@ -484,9 +543,7 @@ class _PairSlot:
 
     def features(self, end_ts: float) -> dict[str, float]:
         low, high = _entity_bounds(self.ts, end_ts)
-        cv, center, mad_ratio, insufficient = _interval_stats(
-            self.ts[low:high]
-        )
+        cv, center, mad_ratio, insufficient = self.intervals.stats(low, high)
         return {
             "lwp_count": float(high - low),
             "lwp_interval_cv": cv,
@@ -499,6 +556,7 @@ class _PairSlot:
 class _DnsEntitySlot:
     __slots__ = (
         "ts",
+        "intervals",
         "distinct_names",
         "label_prefix",
         "entropy_prefix",
@@ -520,6 +578,7 @@ class _DnsEntitySlot:
             label_prefix[index + 1] = label_prefix[index] + length
             entropy_prefix[index + 1] = entropy_prefix[index] + entropy
         self.ts = ts
+        self.intervals = _EntityIntervals(ts)
         self.distinct_names = _DistinctIndex(previous_name)
         self.label_prefix = label_prefix
         self.entropy_prefix = entropy_prefix
@@ -531,7 +590,7 @@ class _DnsEntitySlot:
     def features(self, end_ts: float) -> dict[str, float]:
         low, high = _entity_bounds(self.ts, end_ts)
         count = high - low
-        cv, _center, _mad_ratio, insufficient = _interval_stats(self.ts[low:high])
+        cv, _center, _mad_ratio, insufficient = self.intervals.stats(low, high)
         return {
             "lwd_count": float(count),
             "lwd_unique_names": float(
