@@ -23,6 +23,26 @@ class BaselineProfile:
     dst_host_counts: dict[str, int] = field(default_factory=dict)
     feature_mean: dict[str, float] = field(default_factory=dict)
     feature_std: dict[str, float] = field(default_factory=dict)
+    _dst_source_index: dict[str, set[str]] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def dst_source_fanout(self, host: str) -> int:
+        """Distinct sources that contacted ``host`` in the baseline.
+
+        Derived lazily from ``host_pairs`` so the serialized profile keeps its
+        shape. C2 destinations are typically contacted by one internal host;
+        infrastructure contacted by many hosts (NTP, updates, monitoring) is a
+        benign periodic-service candidate.
+        """
+
+        if self._dst_source_index is None:
+            index: dict[str, set[str]] = {}
+            for pair in self.host_pairs:
+                src, dst = pair.split("|", 1)
+                index.setdefault(dst, set()).add(src)
+            self._dst_source_index = index
+        return len(self._dst_source_index.get(host, ()))
 
     def port_freq(self, port: int) -> float:
         denominator = self.total_conns + self.num_ports

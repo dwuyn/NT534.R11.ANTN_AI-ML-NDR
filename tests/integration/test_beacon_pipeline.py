@@ -160,7 +160,10 @@ def test_beacon_heuristic_only_scorer(tmp_path: Path) -> None:
         scorer="heuristic",
     )
     assert metadata.scorer == "heuristic"
+    assert metadata.model_name == "beaconing_heuristic"
     assert metadata.training["components"] == 1
+    assert metadata.training["allowlist"]["score_multiplier"] == 0.0
+    assert "udp/123" in metadata.training["allowlist"]["periodic_services"]
     assert set(metadata.training["levels"]) == {"suspicion", "confirmed"}
     assert not (model / "iforest.joblib").exists()
     for level in ("suspicion", "confirmed"):
@@ -180,6 +183,18 @@ def test_beacon_heuristic_only_scorer(tmp_path: Path) -> None:
         "ds_smallness",
     }
     for event in alerts:
+        assert event.model.type == "classification"
+        assert event.model.name == "beaconing_heuristic"
         assert event.top_features
         assert event.top_features[0].name in heuristic_terms
         assert event.rarity is not None
+    # The synthetic benign NTP beacon is a periodic-service allowlist match:
+    # its windows are still emitted, but the suppression keeps them below the
+    # calibrated alert threshold at both levels.
+    ntp_events = [
+        event
+        for event in events
+        if event.entity.dst_ip == "203.0.113.123"
+    ]
+    assert ntp_events
+    assert not any(event.is_alert for event in ntp_events)

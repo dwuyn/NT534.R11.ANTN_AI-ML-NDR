@@ -174,7 +174,7 @@ def score_beacon(
                         model=ModelInfo(
                             name=metadata.model_name,
                             version=metadata.version,
-                            type="scorecard",
+                            type="scorecard" if scorecard else "classification",
                         ),
                         score=row.score,
                         threshold=threshold,

@@ -40,6 +40,7 @@ MODEL_NAMES = {
     "brute_heuristic": "D3",
     "malware_lgbm": "D4",
     "beaconing_heuristic_iforest": "D5",
+    "beaconing_heuristic": "D5",
     "lateral_lgbm": "D6",
     "dns_tunnel_lgbm": "D7",
 }

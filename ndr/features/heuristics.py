@@ -14,6 +14,15 @@ from collections.abc import Mapping, Sequence
 BEACON_TIME_WEIGHT = 0.7
 BEACON_SIZE_WEIGHT = 0.3
 
+# Spec §5.3 allowlist hard negative. A window whose traffic is a known
+# periodic infrastructure service, or whose destination is contacted by at
+# least this many internal sources in the benign baseline (BAYWATCH-style
+# popularity), keeps none of its raw score. The event is still emitted (score
+# 0, never an alert); a real C2 over an allowlisted port is demoted rather
+# than deleted.
+BEACON_ALLOWLIST_FANOUT = 3
+BEACON_ALLOWLIST_MULTIPLIER = 0.0
+
 SCAN_GUARD_THRESHOLD = 10
 BRUTE_GUARD_THRESHOLD = 5
 BEACON_GUARD_THRESHOLD = 8
@@ -56,6 +65,28 @@ def beacon_contributions(f: Mapping[str, float]) -> dict[str, float]:
         "ds_madm": (BEACON_SIZE_WEIGHT / 3.0) * f["ds_madm"],
         "ds_smallness": (BEACON_SIZE_WEIGHT / 3.0) * f["ds_smallness"],
     }
+
+
+def beacon_allowlist_factor(f: Mapping[str, float]) -> float:
+    """Multiplier for a periodic-service or popular-destination window.
+
+    ``periodic_service`` is the share of the window's connections on an
+    allowlisted service port (NTP, NetBIOS, DNS, mDNS, SSDP, LLMNR);
+    ``dst_source_fanout`` is the number of distinct internal sources that
+    contacted the destination in the benign baseline.
+    """
+
+    if f.get("periodic_service", 0.0) >= 0.5:
+        return BEACON_ALLOWLIST_MULTIPLIER
+    if f.get("dst_source_fanout", 0.0) >= BEACON_ALLOWLIST_FANOUT:
+        return BEACON_ALLOWLIST_MULTIPLIER
+    return 1.0
+
+
+def beacon_heuristic_score(f: Mapping[str, float]) -> float:
+    """D5 heuristic raw score after the periodic-service allowlist."""
+
+    return raw_score(beacon_contributions(f)) * beacon_allowlist_factor(f)
 
 
 def beacon_novelty_contributions(f: Mapping[str, float]) -> dict[str, float]:

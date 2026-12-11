@@ -22,7 +22,7 @@ from ndr.features.windows import (
 )
 from ndr.zeek import ConnRecord
 
-BEACON_FEATURE_SET_VERSION = "v0.4.0"
+BEACON_FEATURE_SET_VERSION = "v0.5.0"
 BEACON_BIN_SECONDS = 5
 BEACON_SIZE_MAD_SCALE = 32.0
 BEACON_SIZE_SMALLNESS_SCALE = 65535.0
@@ -30,6 +30,24 @@ BEACON_ACF_MIN = 0.3
 BEACON_ACF_MAX_LAG = 64
 BEACON_ACF_MIN_BINS = 8
 BEACON_MIN_PERIODS = 2.0
+
+# Spec §5.3 allowlist hard negative: NTP, NetBIOS name service, DNS, mDNS,
+# SSDP and LLMNR are periodic by design and dominate the benign tail of the
+# heuristic score (see the D5 audit). Ports alone cannot allowlist update or
+# monitoring traffic over 443; that is the destination-fanout rule's job.
+BEACON_PERIODIC_SERVICES: frozenset[tuple[str, int]] = frozenset(
+    {
+        ("udp", 123),
+        ("udp", 137),
+        ("udp", 138),
+        ("tcp", 139),
+        ("udp", 53),
+        ("tcp", 53),
+        ("udp", 5353),
+        ("udp", 1900),
+        ("udp", 5355),
+    }
+)
 
 # D5 scores two window levels of the same host pair (spec §5.1): a short
 # ``suspicion`` window and a long ``confirmed`` window, both sliding.
@@ -89,6 +107,8 @@ BEACON_FEATURE_NAMES: tuple[str, ...] = (
     "acf_multi",
     "n_periods",
     "coverage",
+    "periodic_service",
+    "dst_source_fanout",
 )
 
 
@@ -279,6 +299,12 @@ def compute_beacon_features(
         for record in records
         if f"{record.orig_h}|{record.resp_h}" not in baseline.host_pairs
     ) / count
+    periodic_service = sum(
+        1
+        for record in records
+        if (record.proto, record.resp_p) in BEACON_PERIODIC_SERVICES
+    ) / count
+    dst_source_fanout = float(baseline.dst_source_fanout(records[0].resp_h))
 
     acf_peak, acf_multi, n_periods, coverage, n_bins = acf_features(
         timestamps, sizes, start_ts, window_sec, interval_median
@@ -354,6 +380,8 @@ def compute_beacon_features(
         "acf_multi": acf_multi,
         "n_periods": n_periods,
         "coverage": coverage,
+        "periodic_service": periodic_service,
+        "dst_source_fanout": dst_source_fanout,
     }
 
 

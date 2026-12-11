@@ -33,6 +33,7 @@ from ndr.features.beacon import (
     BEACON_IFOREST_FEATURES,
     BEACON_LEVELS,
     BEACON_LEVEL_HOP_SECONDS,
+    BEACON_PERIODIC_SERVICES,
     build_beacon_snapshots,
 )
 from ndr.features.calibration import (
@@ -44,17 +45,19 @@ from ndr.features.calibration import (
     zero_window_floor,
 )
 from ndr.features.heuristics import (
-    beacon_contributions,
+    BEACON_ALLOWLIST_FANOUT,
+    BEACON_ALLOWLIST_MULTIPLIER,
     beacon_guard,
+    beacon_heuristic_score,
     beacon_novelty,
-    raw_score,
 )
 from ndr.features.windows import BEACON_MIN_EVENTS
 from ndr.splits import RunSplit, benign_runs, load_runs
 from ndr.zeek import iter_conn_jsonl
 
-BEACON_MODEL_VERSION = "0.3.0"
+BEACON_MODEL_VERSION = "0.4.0"
 BEACON_MODEL_NAME = "beaconing_heuristic_iforest"
+BEACON_MODEL_NAME_HEURISTIC = "beaconing_heuristic"
 BEACON_SCORER_SCORECARD = "heuristic+iforest+novelty"
 BEACON_SCORER_HEURISTIC = "heuristic"
 BEACON_SCORERS = (BEACON_SCORER_SCORECARD, BEACON_SCORER_HEURISTIC)
@@ -97,13 +100,10 @@ def _snapshots_for_run(
 
 
 def heuristic_raw_scores(snapshots: list) -> np.ndarray:
-    """D5 raw heuristic score (spec §5.3) per window."""
+    """D5 heuristic raw score after the periodic-service allowlist."""
 
     return np.asarray(
-        [
-            raw_score(beacon_contributions(snapshot.features))
-            for snapshot in snapshots
-        ],
+        [beacon_heuristic_score(snapshot.features) for snapshot in snapshots],
         dtype=float,
     )
 
@@ -346,7 +346,9 @@ def train_beacon(
         )
 
     metadata = ModelMetadata(
-        model_name=BEACON_MODEL_NAME,
+        model_name=(
+            BEACON_MODEL_NAME if scorecard else BEACON_MODEL_NAME_HEURISTIC
+        ),
         version=BEACON_MODEL_VERSION,
         created_at=datetime.now(timezone.utc),
         stage="staging",
@@ -373,6 +375,22 @@ def train_beacon(
                 list(BEACON_IFOREST_FEATURES) if scorecard else []
             ),
             "iforest_trees": IFOREST_TREES if scorecard else None,
+            "allowlist": {
+                "rule": (
+                    "periodic_service >= 0.5 or "
+                    f"dst_source_fanout >= {BEACON_ALLOWLIST_FANOUT}"
+                ),
+                "periodic_services": sorted(
+                    f"{proto}/{port}"
+                    for proto, port in BEACON_PERIODIC_SERVICES
+                ),
+                "score_multiplier": BEACON_ALLOWLIST_MULTIPLIER,
+                "source": (
+                    "spec §5.3 allowlist (NTP/NetBIOS/DNS/mDNS/SSDP/LLMNR); "
+                    "destination fanout counts distinct internal sources in "
+                    "the train baseline (BAYWATCH-style popularity)"
+                ),
+            },
             "seed": seed,
         },
         metrics={

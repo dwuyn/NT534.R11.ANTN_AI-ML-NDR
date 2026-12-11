@@ -85,8 +85,8 @@ from ndr.features.dns_baseline import (
     build_raw_dns_profile,
 )
 from ndr.features.heuristics import (
-    beacon_contributions,
     beacon_guard,
+    beacon_heuristic_score,
     brute_contributions,
     brute_guard,
     dns_contributions,
@@ -162,7 +162,6 @@ class DetectorSpec:
     learned: str | None = None
     learned_features: tuple[str, ...] | None = None
     behavioral_features: tuple[str, ...] | None = None
-    components: int = 1
     hard_negative_patterns: tuple[str, ...] = HARD_NEGATIVE_PATTERNS
     default_fp_budget_per_day: float = 1.0
     notes: str = ""
@@ -510,7 +509,7 @@ DETECTORS: dict[str, DetectorSpec] = {
             "bytes_out_mean",
             "bytes_in_mean",
         ),
-        heuristic=lambda f: raw_score(beacon_contributions(f)),
+        heuristic=beacon_heuristic_score,
         guard=beacon_guard,
         build=_build_beacon,
         baseline=_conn_baseline,
@@ -538,9 +537,8 @@ DETECTORS: dict[str, DetectorSpec] = {
             "ds_madm",
             "ds_smallness",
         ),
-        components=3,
         default_fp_budget_per_day=1.0,
-        notes="three Bonferroni components (heuristic, iforest, novelty); audit --level selects suspicion (900 s) or confirmed (3600 s)",
+        notes="audit arms are single scorers (m=1); --level selects suspicion (900 s) or confirmed (3600 s)",
     ),
     "D6": DetectorSpec(
         detector="D6",
@@ -660,7 +658,7 @@ def combine_baselines(
         for item in fields(base):
             current = getattr(base, item.name)
             incoming = getattr(other, item.name)
-            if item.name in {"feature_mean", "feature_std"}:
+            if item.name in {"feature_mean", "feature_std", "_dst_source_index"}:
                 continue
             if isinstance(current, dict):
                 _merge_counts(current, incoming)
@@ -670,6 +668,7 @@ def combine_baselines(
                 setattr(base, item.name, current + int(incoming))
     if isinstance(base, BaselineProfile):
         base.num_ports = len(base.port_counts)
+        base._dst_source_index = None
     return base
 
 
@@ -1146,9 +1145,7 @@ def _evaluate_arm(
             _scaled_days(calibration_runs),
             name,
         )
-        threshold = calibrator.threshold(
-            budget, components=spec.components
-        )
+        threshold = calibrator.threshold(budget)
     except (ValueError, InsufficientBenignWindows) as exc:
         result["status"] = "insufficient_calibration"
         result["reason"] = str(exc)
@@ -2378,9 +2375,7 @@ def run_audit(
                         _scaled_days(calibration),
                         f"{spec.detector}-hard-negative",
                     )
-                    threshold = calibrator.threshold(
-                        budget, components=spec.components
-                    )
+                    threshold = calibrator.threshold(budget)
                     alpha = 1.0 - threshold
                     for run in hard_negative_runs:
                         group = f"{run.source}:{run.family}"
@@ -2419,9 +2414,7 @@ def run_audit(
                         _scaled_days(learned_calibration),
                         f"{spec.detector}-hard-negative-learned",
                     )
-                    learned_alpha = 1.0 - learned_cal.threshold(
-                        budget, components=spec.components
-                    )
+                    learned_alpha = 1.0 - learned_cal.threshold(budget)
                     for run in hard_negative_runs:
                         group = f"{run.source}:{run.family}"
                         raw = learned_scorer(run.x)
@@ -2563,7 +2556,7 @@ def run_audit(
         "seed": seed,
         "folds_requested": folds,
         "fp_budget_per_day": budget,
-        "calibration_components": spec.components,
+        "calibration_components": 1,
         "baseline_scope": "source_benign_leave_one_run_out",
         "family_key": "variant",
         "loso_target_baseline_scope": "target_calibration_half",
@@ -2647,8 +2640,8 @@ def _render_markdown(report: Mapping) -> str:
         f"Generated {report['generated_at']} · seed {report['seed']} · "
         f"window {report['window_seconds']}s / hop {report['hop_seconds']}s / "
         f"min_events {report['min_events']} · FP budget "
-        f"{report['fp_budget_per_day']}/day · p-value floor m="
-        f"{report['calibration_components']} (each scorer ranked independently)"
+        f"{report['fp_budget_per_day']}/day · calibrators use one component "
+        f"(each scorer ranked independently)"
     )
     lines.append(
         f"Feature set {report['feature_set_version']} ({len(report['features'])} features) · "
