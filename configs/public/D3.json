@@ -24,5 +24,5 @@
     "cse-cic-ids2018/cse-cic-ids2018-ssh-bruteforce-20180214"
   ],
   "min_events": 1,
-  "notes": "CIC-IDS-2017 is the only QC-passing benign environment for D3 (cse-cic-ids2018 is attack-only; the Friday capture is duplicate_capture-flagged). Chronological 6/3/3 split. min_events=1 because at the detector default of 5 auth records no CIC benign window exists, so the public calibration sample would be empty; the guard (>=5 failed attempts) still gates every alert. Calibration floor at F=24/day: |B|=908 windows over 3.08 h, W_day=7066/day, alpha=0.00340, floor=max(2,1)/alpha=589 <= 908. Recalibrate on target benign before deployment."
+  "notes": "CIC-IDS-2017 is the only QC-passing benign environment for D3 (cse-cic-ids2018 is attack-only; the Friday capture is duplicate_capture-flagged). Chronological 6/3/3 split. min_events=1 because at the detector default of 5 auth records no CIC benign window exists, so the public calibration sample would be empty; the guard (>=5 failed attempts) still gates every alert. Calibration floor at F=24/day: |B|=908 windows over 3.08 h, W_day=7068/day, alpha=0.00340, floor=max(2,1)/alpha=589 <= 908. Recalibrate on target benign before deployment."
 }
