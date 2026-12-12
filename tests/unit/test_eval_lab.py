@@ -144,15 +144,33 @@ def fixture_corpus(tmp_path: Path) -> Path:
 
 
 def fixture_models(tmp_path: Path) -> Path:
-    from two_component_helpers import train_detector_fixture
+    from ndr.lab import train_lab_detector
+    from ndr.splits import RunSplit
 
     root = tmp_path / "models"
     beacon = root / "beacon"
     if (beacon / "metadata.json").is_file():
         return root
+    corpus = fixture_corpus(tmp_path)
+    split = RunSplit(
+        train=[
+            corpus / name
+            for name in (
+                "train-benign-a",
+                "train-benign-b",
+                "train-attack-fast",
+                "train-attack-jitter",
+            )
+        ],
+        calibration=[
+            corpus / f"cal-benign-{index}" for index in range(3)
+        ],
+        report=[],
+    )
+    work = tmp_path / "model-work"
+    train_lab_detector("D5", split, work, fp_budget_per_day=1.0)
     root.mkdir(parents=True, exist_ok=True)
-    train_detector_fixture(tmp_path / "model-work", "D5")
-    beacon.symlink_to((tmp_path / "model-work").resolve())
+    beacon.symlink_to(work.resolve())
     return root
 
 
@@ -261,14 +279,14 @@ def test_eval_reports_exact_arm_metrics_and_evasive_split(
     assert full["evasive"]["detected"] == 1
     assert full["evasive"]["mttd_sec"] == 300.0
     assert full["attack_unmatched"] == 0
-    assert full["budgets"] == {"D5": 1.0}
+    assert full["budgets"] == {"D5": 2.0}
 
     ablation = arms["full_no_layer0"]
     assert ablation["recall"] == 1.0
     assert ablation["fp_per_day"] == 0.0
     assert ablation["evasive"]["recall"] == 1.0
     assert ablation["plain"]["recall"] is None
-    assert ablation["budgets"] == {"D5": 1.0}
+    assert ablation["budgets"] == {"D5": 2.0}
 
     assert result["excluded_resolver"] == {
         "zeek_script": 1,
@@ -285,14 +303,23 @@ def test_eval_reports_exact_arm_metrics_and_evasive_split(
     assert result["days"]["benign_days"] == 1
     assert result["days"]["ablation_calibration"] == "held-out"
     assert result["budget_applied"] == {
-        "D2": 1.0, "D3": 1.0, "D5": 1.0, "D6": 1.0, "D7": 1.0,
+        "D2": 1.0, "D3": 1.0, "D5": 2.0, "D6": 1.0, "D7": 1.0,
     }
-    assert result["budget_applied_scored"] == {"D5": 1.0}
+    assert result["budget_applied_per_level"]["D5:suspicion"] == 1.0
+    assert result["budget_applied_per_level"]["D5:confirmed"] == 1.0
+    assert result["budget_applied_scored"] == {"D5": 2.0}
     assert {
         entry["detector"]
         for entry in result["skipped"]
         if "arm" not in entry
     } == {"D2", "D3", "D6", "D7"}
+    full_model = json.loads(
+        (fixture_models(tmp_path) / "beacon" / "metadata.json").read_text(
+            encoding="utf-8"
+        )
+    )["training"]
+    for key in ("runs", "attack_runs", "calibration_runs"):
+        assert result["ablation_training"]["D5"][key] == full_model[key]
 
     payload = json.loads((tmp_path / "eval.json").read_text(encoding="utf-8"))
     assert payload == result
@@ -305,8 +332,16 @@ def test_match_budget_uses_per_detector_zeek_fp_rates(
 
     zeek_fp = result["arms"]["zeek_script"]["plain"]["fp_per_day"]
     assert zeek_fp == 48.0
-    assert result["budget_used"] == pytest.approx(zeek_fp)
-    assert result["budget_used"] == 48.0
+    per_level = result["budget_applied_per_level"]
+    assert per_level == {
+        "D2": 24.0,
+        "D3": 1.0,
+        "D5:suspicion": 12.0,
+        "D5:confirmed": 12.0,
+        "D6": 1.0,
+        "D7": 1.0,
+    }
+    assert result["budget_used"] == per_level
     assert result["match_budget"] is True
     assert result["match_budget_zero_fp"] is False
 
@@ -346,8 +381,20 @@ def test_match_budget_uses_per_detector_zeek_fp_rates(
     assert sum(result["budget_applied"].values()) == pytest.approx(
         sum(expected.values())
     )
-    # Only the D5 model directory exists in the fixture, so its applied
-    # budget equals the D5 Zeek rate and the scored sum matches that rate.
+    d5_levels = {
+        key: value
+        for key, value in per_level.items()
+        if key.startswith("D5:")
+    }
+    assert d5_levels == {
+        "D5:suspicion": 12.0, "D5:confirmed": 12.0,
+    }
+    assert sum(d5_levels.values()) == pytest.approx(
+        result["zeek_fp_per_detector"]["D5"]
+    )
+    # Only the D5 model directory exists in the fixture, so its scored
+    # levels carry the D5 Zeek rate, split evenly (R50).
+    assert result["budget_applied_scored_per_level"] == d5_levels
     assert result["budget_applied_scored"] == {"D5": 24.0}
     assert sum(result["budget_applied_scored"].values()) == pytest.approx(
         result["zeek_fp_per_detector"]["D5"]
@@ -357,7 +404,7 @@ def test_match_budget_uses_per_detector_zeek_fp_rates(
     # benign report windows (the F=1 run above had zero false positives).
     assert result["arms"]["full"]["evasive"]["recall"] == 1.0
     assert result["arms"]["full"]["budgets"] == {"D5": 24.0}
-    assert result["arms"]["full"]["fp_per_day"] == 144.0
+    assert result["arms"]["full"]["fp_per_day"] == 96.0
     assert result["arms"]["iforest_only"]["fp_per_day"] == 192.0
     assert result["arms"]["full_no_layer0"]["fp_per_day"] == 96.0
 
@@ -367,15 +414,24 @@ def test_match_budget_zero_zeek_fp_uses_f1(tmp_path: Path) -> None:
     (root / "report-benign-a" / "notice.jsonl").unlink()
     (root / "report-benign-b" / "notice.jsonl").unlink()
 
+    plain = _evaluate(tmp_path)
+    assert plain["match_budget_zero_fp"] is False
+
     result = _evaluate(tmp_path, match_budget=True)
 
     assert result["arms"]["zeek_script"]["fp_per_day"] == 0.0
-    assert result["budget_used"] == 1.0
+    assert result["budget_used"] == result["budget_applied_per_level"]
+    assert set(result["budget_used"].values()) == {1.0}
     assert result["match_budget"] is True
     assert result["match_budget_zero_fp"] is True
     assert result["match_budget_detectors"]["D5"]["source"] == "zero_fp"
     assert result["match_budget_detectors"]["D5"]["budget"] == 1.0
-    assert set(result["budget_applied"].values()) == {1.0}
+    assert result["budget_applied"]["D5"] == 2.0
+    assert all(
+        value == 1.0
+        for key, value in result["budget_applied"].items()
+        if key != "D5"
+    )
     assert result["arms"]["full"]["evasive"]["recall"] == 1.0
 
 
@@ -500,3 +556,18 @@ def test_cli_lab_eval_compare_defaults_and_out(
     assert rc == 0
     assert custom.is_file()
     assert json.loads(custom.read_text(encoding="utf-8")) == payload
+
+
+def test_ablation_skips_missing_full_training_run(tmp_path: Path) -> None:
+    models = fixture_models(tmp_path)
+    metadata_path = models / "beacon" / "metadata.json"
+    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    payload["training"]["runs"].append("not-in-corpus")
+    metadata_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _evaluate(tmp_path)
+
+    assert result["ablation_training"] == {}
+    assert "missing from the corpus" in (
+        result["arms"]["full_no_layer0"]["skipped"]
+    )

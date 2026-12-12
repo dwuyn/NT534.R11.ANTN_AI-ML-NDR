@@ -125,6 +125,14 @@ LAB_RESOLVERS = frozenset({"10.77.0.30"})
 LAB_FP_BUDGET_PER_DAY = 1.0
 
 
+class LabTrainingRefused(ValueError):
+    """The explicit split cannot train a supervised component.
+
+    Raised for documented data refusals (no labelled attacks, no positive
+    windows) so callers can skip the detector without masking trainer bugs.
+    """
+
+
 def load_lab_manifest(path: Path) -> list[GroundTruthRun]:
     path = Path(path)
     if not path.is_file():
@@ -482,7 +490,7 @@ def _lab_rows(
     if not benign:
         raise InsufficientBenignWindows(detector, 1, 0)
     if not attacks:
-        raise ValueError(
+        raise LabTrainingRefused(
             f"{detector}: train split has no labelled attack runs; "
             "the supervised component needs both classes"
         )
@@ -510,7 +518,7 @@ def _lab_rows(
             )
             group = run.variant if label == 1 else BENIGN_GROUP
             if label == 1 and group == BENIGN_GROUP:
-                raise ValueError(
+                raise LabTrainingRefused(
                     f"{run.run_id}: attack windows must carry a variant "
                     "group, not 'benign'"
                 )
@@ -518,7 +526,7 @@ def _lab_rows(
             labels.append(label)
             groups.append(group)
     if not any(label == 1 for label in labels):
-        raise ValueError(
+        raise LabTrainingRefused(
             f"{detector}: no attack window belongs to an attack run's "
             "attacker address; refusing a supervised model without positives"
         )
