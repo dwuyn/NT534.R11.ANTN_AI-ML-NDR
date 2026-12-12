@@ -69,42 +69,55 @@ def _authorization(config: ElkConfig) -> str:
     return f"Basic {token}"
 
 
-def export_alerts(alerts: Sequence[AlertEvent], config: ElkConfig) -> int:
-    if not alerts:
-        return 0
+def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
+    """POST a JSON body to ``config.url/path`` and return the response body.
+
+    Shared by the batch exporter and the streaming sink so TLS, auth and
+    error translation live in one place.  Transport and HTTP failures raise
+    :class:`RuntimeError`; callers decide whether to retry or spool.
+    """
 
     context = (
         ssl.create_default_context(cafile=str(config.ca_cert))
         if config.ca_cert is not None
         else ssl.create_default_context()
     )
-    url = f"{config.url}/{config.index}/_doc?refresh=true"
     headers = {
         "Content-Type": "application/json",
         "Authorization": _authorization(config),
     }
+    request = urllib.request.Request(
+        f"{config.url}/{path}",
+        data=payload,
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(
+            request, context=context, timeout=config.timeout
+        ) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"ELK export failed: HTTP {exc.code}: {body[:300]}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"ELK export failed: {exc.reason}") from exc
+
+
+def export_alerts(alerts: Sequence[AlertEvent], config: ElkConfig) -> int:
+    if not alerts:
+        return 0
 
     exported = 0
     for alert in alerts:
         payload = alert.model_dump(mode="json")
         payload["@timestamp"] = payload["timestamp"]
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
+        post_json(
+            config,
+            f"{config.index}/_doc?refresh=true",
+            json.dumps(payload).encode("utf-8"),
         )
-        try:
-            with urllib.request.urlopen(
-                request, context=context, timeout=config.timeout
-            ) as response:
-                response.read()
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(
-                f"ELK export failed: HTTP {exc.code}: {body[:300]}"
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"ELK export failed: {exc.reason}") from exc
         exported += 1
     return exported
