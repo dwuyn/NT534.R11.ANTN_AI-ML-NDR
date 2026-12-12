@@ -89,7 +89,7 @@ Nguồn dữ liệu chính của giai đoạn lab-v3 là corpus tự thu trên P
 
 - Capture `tcpdump` trên `vmbr1` tách hai luồng internal (LAN↔LAN) / external (qua gateway), merge theo giờ rồi replay bằng Docker ghim Zeek 9.0.1 + Suricata 8.0.x + ET Open snapshot (sha256 rule ghi trong manifest).
 - `lab/pve/daily.sh` dựng day manifest, prepare run `data/lab-v3/<run-id>/` (mỗi `run.json` + `conn,dns,http,ssl,ssh,ftp,files,smb_*,dce_rpc,notice.jsonl` + `eve.jsonl`), cắt benign theo host nguồn, rồi `dataset-qc`.
-- Lịch ngày 1–2 train, 3–5 calibration (benign), 6–7 report; biến thể train/report chốt trong `configs/lab-v3-splits.json`. Thu theo ngày local +07 nhưng `lab-train`/`lab-eval` gán ngày run bằng date UTC của `start_ts` (benign local midnight = D-1 UTC), nên split/report tính theo UTC và phải thu hết ngày **2026-12-19 local** (lượt 01:10 ngày 19 xử lý ngày local 18).
+- Lịch ngày 1–2 train, 3–5 calibration (benign), 6–7 report; biến thể train/report chốt trong `configs/lab-v3-splits.json`. Run day = `lab_day(start_ts)` (ngày +07 cố định, `Asia/Ho_Chi_Minh`) cho cả thu, `split-v3` và eval, nên phải thu hết ngày **2026-12-19 local** (lượt 01:10 ngày 19 xử lý ngày local 18).
 
 ```bash
 # Kiểm tra topology và chạy một ngày thu (trên PVE)

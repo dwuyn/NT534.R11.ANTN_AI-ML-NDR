@@ -116,9 +116,24 @@ STRUCTURAL_FLAGS = frozenset(
 )
 
 
-def qc_flags(day: date) -> set[str] | None:
-    """Flags recorded for ``day``; ``None`` when no QC evidence exists."""
+def newest_complete(day: date) -> float:
+    """Newest ``.complete`` marker time under ``raw/<day>`` (0 when none)."""
 
+    directory = root / "raw" / day.isoformat()
+    return max(
+        (
+            marker.stat().st_mtime
+            for marker in directory.glob("*/.complete")
+            if marker.is_file()
+        ),
+        default=0.0,
+    )
+
+
+def qc_flags(day: date) -> set[str] | None:
+    """Flags recorded for ``day``; ``None`` when no fresh QC evidence exists."""
+
+    newest = newest_complete(day)
     history = qc_history / f"{day.isoformat()}.jsonl"
     if history.is_file():
         entries = [
@@ -133,11 +148,21 @@ def qc_flags(day: date) -> set[str] | None:
                 summary = {}
             flags = summary.get("flags")
             if flags is not None:
+                # A QC line older than the last replay describes other data;
+                # keep the day raw and let the next pass re-audit it.
+                try:
+                    checked = datetime.fromisoformat(
+                        summary["checked_at"]
+                    ).timestamp()
+                except (KeyError, TypeError, ValueError):
+                    return None
+                if checked < newest:
+                    return None
                 return set(flags)
     # Older history entries predate the ``flags`` summary; the day's full QC
-    # report is still on disk.
+    # report is still on disk, and it must also be newer than the last replay.
     report = runs_root / day.isoformat() / "qc.json"
-    if not report.is_file():
+    if not report.is_file() or report.stat().st_mtime < newest:
         return None
     try:
         data = json.loads(report.read_text(encoding="utf-8"))
@@ -161,7 +186,7 @@ for day, files in sorted(by_day.items()):
     flags = qc_flags(day)
     if flags is None:
         print(
-            f"retention: {day} has no QC evidence; keeping captures raw",
+            f"retention: {day} has no fresh QC evidence; keeping captures raw",
             file=sys.stderr,
         )
         continue

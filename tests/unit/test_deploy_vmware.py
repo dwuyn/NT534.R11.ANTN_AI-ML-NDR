@@ -154,6 +154,18 @@ def test_kibana_rule_matches_detection_engine_payload():
 
 def test_health_rule_alerts_when_heartbeat_is_missing():
     rule = _json("kibana-rule-ndr-ml-health.json")
+    # The alerting API accepts exactly these top-level keys; ``description`` is
+    # a Detection Engine field and makes the POST fail.
+    assert set(rule) == {
+        "name",
+        "enabled",
+        "consumer",
+        "tags",
+        "schedule",
+        "actions",
+        "rule_type_id",
+        "params",
+    }
     assert rule["rule_type_id"] == ".index-threshold"
     params = rule["params"]
     assert params["index"] == ["ndr-ml-health"]
@@ -286,9 +298,13 @@ def test_runbook_recalibrates_before_starting_worker():
 
 def test_runbook_has_one_model_source_and_the_real_resolver():
     text = (DEPLOY / "runbook.md").read_text(encoding="utf-8")
-    # One path: the lab-v3 bundle from ``lab-train`` on lab-v3 splits, then
-    # recalibrate on target benign. The v0 split and models-public are gone.
+    # One path: split-v3 from the variant map, then lab-train from the
+    # generated RunSplit manifest, then recalibrate on target benign.
     assert "models-lab-v3" in text
+    assert "ndr split-v3 --runs data/lab-v3" in text
+    assert "--variants configs/lab-v3-splits.json --out data/lab-v3/splits.json" in text
+    assert "lab-train --runs data/lab-v3" in text
+    assert "--splits data/lab-v3/splits.json" in text
     assert "configs/lab-v3-splits.json" in text
     assert "models-public" not in text
     assert "lab-splits.json" not in text

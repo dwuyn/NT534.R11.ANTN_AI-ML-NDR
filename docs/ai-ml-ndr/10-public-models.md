@@ -90,12 +90,14 @@ resolver/forwarder, không phải tunneling. Chi tiết theo variant:
 
 ## 4. Triển khai
 
-Giai đoạn lab-v3 **không triển khai `models-public/`**: metadata ở đây giữ
-`calibration_source="public"` và `feature_set_version` cũ, nên `ndr recalibrate`
-từ chối (version guard). Đường triển khai duy nhất là bundle `models-lab-v3/`
-(kèm `SHA256SUMS`) copy sang ML VM, verify sums, rồi `ndr recalibrate` trên
-benign mạng đích — xem runbook `deploy/vmware/runbook.md` và
-[`11-lab-ml.md`](./11-lab-ml.md) §6.3/§9.
+Giai đoạn lab-v3 **không triển khai `models-public/`** — đây là quyết định
+chính sách (model triển khai là bundle `models-lab-v3` train trên corpus lab),
+không phải vì mọi model public đều lệch version: `anomaly` (v0.3.1) và
+`malware` (v0.8.0) hiện khớp `feature_set_version`, còn `beacon`, `brute`,
+`dns`, `lateral`, `scan` lệch nên `ndr recalibrate` từ chối. Đường triển khai
+duy nhất là bundle `models-lab-v3/` (kèm `SHA256SUMS`) copy sang ML VM, verify
+sums, rồi `ndr recalibrate` trên benign mạng đích — xem runbook
+`deploy/vmware/runbook.md` và [`11-lab-ml.md`](./11-lab-ml.md) §6.3/§9.
 
 `models-public/` chỉ giữ để so sánh/kiểm tra feature; mọi số trong tài liệu này
 là calibration public, không phải ngưỡng triển khai.

@@ -123,7 +123,12 @@ onboot_of() {
     else
         value=$(pct config 101 | sed -n 's/^onboot: *//p')
     fi
-    printf '%s\n' "${value:-1}"
+    # No saved state and a current 0 is the old collection stop, not the
+    # guest's original value: tracecat/agents booted before collection (1).
+    if [ "${value:-1}" = 0 ]; then
+        value=1
+    fi
+    printf '%s\n' "$value"
 }
 
 save_onboot() {
@@ -144,7 +149,7 @@ stop_collection() {
     # Graceful shutdown keeps the guest disk consistent; fall back to stop
     # only when the shutdown timeout expires.
     qm shutdown 300 --timeout 180 >/dev/null 2>&1 || \
-        qm stop 300 >/dev/null 2>&1 || true
+        qm stop 300 --skiplock >/dev/null 2>&1 || true
     if pct config 101 | grep -q '^lock:'; then
         pct unlock 101 >/dev/null 2>&1 || true
     fi

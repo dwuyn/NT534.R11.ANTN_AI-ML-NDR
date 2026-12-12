@@ -45,7 +45,7 @@ uv run ndr labgen replay --pcap <pcap> --labels <labels.json> \
 - `ndr-capture.service` chạy liên tục; `ndr-benign@<profile>.timer` kích hoạt 00:00 mỗi ngày (oneshot, có `RuntimeMaxSec`, bỏ action đã trễ); `ndr-daily.timer` chạy 01:10.
 - `lab/pve/daily.sh` (chạy lại bằng `--day YYYY-MM-DD`; `--dry-run` chỉ liệt kê pcap sẽ nén ở bước retention rồi thoát, không merge/replay): merge + replay mọi giờ đã đóng, dựng day manifest (mỗi máy LAN một run benign mỗi giờ, trừ giờ trùng attack của máy đó, cộng nhãn attack), `prepare_lab_v3`, **cắt benign theo host nguồn** (`id.orig_h`) để mỗi flow chỉ nằm trong một run benign và traffic attack chỉ nằm trong run của attacker, rồi `ndr dataset-qc`.
 - Run chuẩn bị nằm ở `/mnt/hdd-other/ndr-lab/runs/<ngày>/`; bản dùng để train/eval chép về `data/lab-v3/` (gitignore).
-- Retention (R62): chỉ nén (zstd/gzip, không đổi mtime) pcap của **ngày trước đã replay đủ giờ + prepare + QC sạch**. QC sạch nghĩa là chỉ có cờ cấu trúc của lab (`window_coverage`, `internal_gap`, `distinct_ts:eve`, `exact_duplicates:eve`, `duplicate_capture` — do cửa sổ benign một giờ cắt theo host, ngày thu lẻ và dòng flow Suricata dùng chung timestamp); cờ khác (vd `distinct_ts:conn`, `dns_split`, `attack_peer_contact`) giữ pcap nguyên để replay lại. Bản nén **giữ vô hạn, không xóa**. Không bao giờ nén ngày đang xử lý. Dưới 25 GB trống thì bỏ qua merge ngày mới, capture vẫn chạy.
+- Retention (R62): chỉ nén (zstd/gzip, không đổi mtime) pcap của **ngày trước đã replay đủ giờ + prepare + QC sạch**. QC sạch nghĩa là entry QC mới hơn `.complete` mới nhất của ngày (QC chạy sau lần replay cuối) và chỉ có cờ cấu trúc của lab (`window_coverage`, `internal_gap`, `distinct_ts:eve`, `exact_duplicates:eve`, `duplicate_capture` — do cửa sổ benign một giờ cắt theo host, ngày thu lẻ và dòng flow Suricata dùng chung timestamp); cờ khác (vd `distinct_ts:conn`, `dns_split`, `attack_peer_contact`) giữ pcap nguyên để replay lại. Bản nén **giữ vô hạn, không xóa**. Không bao giờ nén ngày đang xử lý. Dưới 25 GB trống thì bỏ qua merge ngày mới, capture vẫn chạy.
 
 ## 3. Dữ liệu
 
@@ -82,7 +82,7 @@ Ngưỡng dưới đây là hằng số trong script teammate (`lab/pve/zeek-sit
 ### 3.3 Nhãn và split
 
 - Nhãn cửa sổ theo cặp tấn công + chồng lấn thời gian. Giờ benign của chính máy attacker/victim trùng attack bị bỏ (margin 5 phút); máy khác vẫn giữ giờ đó. Cửa sổ của cùng attacker nhưng khác đích trong lúc run chạy bị loại khỏi metric.
-- **Ranh giới ngày**: thu (timer, `--day`, tên pcap, manifest) theo ngày **local +07**; `lab-train`/`lab-eval` gán ngày của run bằng **date UTC của `start_ts`** (`eval_lab._run_day`), và run benign bắt đầu tại local midnight nên rơi vào date UTC hôm trước (local D → UTC D-1). Vì vậy split/report tính theo UTC và **phải thu hết ngày 2026-12-19 local**: lượt 01:10 ngày 19 mới xử lý ngày local 18 (ngày thu cuối).
+- **Ranh giới ngày**: run day = `lab_day(start_ts)` — ngày theo **+07 cố định** (`Asia/Ho_Chi_Minh`), không phụ thuộc timezone host và không quy đổi sang UTC — dùng cho cả thu (`daily.sh`, tên pcap, manifest), `ndr split-v3` và `lab-train`/`lab-eval`. Vì vậy phải thu hết ngày **2026-12-19 local**: lượt `ndr-daily.timer` 01:10 ngày 19 mới xử lý ngày thu local 18 (ngày cuối của lịch 2 train + 3 calibration + 2 report).
 - Lịch 7 ngày: ngày 1–2 train (benign + attack train), ngày 3–5 calibration (chỉ benign), ngày 6–7 report (benign + biến thể giữ riêng).
 - `configs/lab-v3-splits.json` là nguồn duy nhất gán biến thể → `train|report`, chốt trước khi chạy. Report không dùng cho bất kỳ lựa chọn feature/model/ngưỡng nào.
 - D5 report chỉ có biến thể né ngưỡng `beacon_https`; recall biến thể thường của D5 không đo trên ngày report (giới hạn, §10).
@@ -181,7 +181,7 @@ Zeek/Suricata (sensor) → Filebeat#2 (disk queue, raw fields)
 
 ### 6.3 Kiểm tra khi nạp model
 
-Worker chỉ chạy khi: mọi file model có trong `SHA256SUMS` và hash khớp; `metadata.feature_set_version` bằng hằng số code của detector; `calibration_source == "target"`. Sai → dừng, không chấm điểm. Bundle `models-lab-v3/` (kèm `SHA256SUMS`) được copy sang ML VM và verify sums, sau đó `ndr recalibrate` **trên ML VM** bằng benign VMware đã thu, rồi mới start worker. Đây là đường duy nhất; `models-public/` đã bị bump feature-set version nên `recalibrate` từ chối.
+Worker chỉ chạy khi: mọi file model có trong `SHA256SUMS` và hash khớp; `metadata.feature_set_version` bằng hằng số code của detector; `calibration_source == "target"`. Sai → dừng, không chấm điểm. Bundle `models-lab-v3/` (kèm `SHA256SUMS`) được copy sang ML VM và verify sums, sau đó `ndr recalibrate` **trên ML VM** bằng benign VMware đã thu, rồi mới start worker. Đây là đường duy nhất; `models-public/` bị loại theo chính sách lab-v3 (chỉ so sánh feature) — `anomaly`/`malware` khớp version hiện tại còn `beacon`/`brute`/`dns`/`lateral`/`scan` lệch nên `recalibrate` từ chối.
 
 ## 7. D8 — gộp tín hiệu
 

@@ -61,12 +61,16 @@ Worker chi chap nhan model co `calibration_source == "target"`, nen bundle
 nguon tu pipeline lab-v3 **buoc 5 (recalibrate tren benign cua mang dich) la
 bat buoc**. Day la duong trien khai duy nhat.
 
-Duong duy nhat: copy bundle `models-lab-v3` (sinh boi
-`uv run ndr lab-train --runs data/lab-v3 --splits configs/lab-v3-splits.json
---out models-lab-v3`) kem `SHA256SUMS` sang VM, verify roi moi recalibrate:
+Duong duy nhat: tao split manifest tu corpus roi train bundle `models-lab-v3`
+kem `SHA256SUMS`; copy sang VM, verify, roi moi recalibrate:
 
 ```bash
-# tren may train (PVE/workstation), sau lab-train
+# tren may train (PVE/workstation), trong repo
+uv run ndr split-v3 --runs data/lab-v3 \
+  --variants configs/lab-v3-splits.json --out data/lab-v3/splits.json
+uv run ndr lab-train --runs data/lab-v3 \
+  --splits data/lab-v3/splits.json --out models-lab-v3
+
 tar -C . -czf models-lab-v3.tgz models-lab-v3
 scp models-lab-v3.tgz user@192.168.230.133:/opt/ndr/
 ssh user@192.168.230.133 'cd /opt/ndr && tar xzf models-lab-v3.tgz \
@@ -156,7 +160,10 @@ khong co duong nao bo qua buoc nay.
    ```bash
    cd /opt/ndr/src
    SRC=/opt/ndr/models-raw
+   # Bundle co the thieu detector (vd lab-v3 khong co malware); bo qua thu muc
+   # khong ton tai thay vi doi hoi du bay model.
    for key in anomaly scan brute malware beacon lateral dns; do
+     [ -d "$SRC/$key" ] || { echo "skip $key (not in bundle)"; continue; }
      uv run ndr recalibrate \
        --model "$SRC/$key" \
        --runs /opt/ndr/benign-runs/benign-day* \
@@ -467,6 +474,15 @@ for id in $(curl -sS -k -u "elastic:$ELASTIC_PASSWORD" \
   | jq -r '.data[] | select(.rule_id | startswith("ndr-ml-")) | .rule_id'); do
   curl -sS -k -u "elastic:$ELASTIC_PASSWORD" -X DELETE \
     "https://192.168.230.131:5601/api/detection_engine/rules?rule_id=$id" \
+    -H 'kbn-xsrf: true'
+done
+
+# 4b) Xoa rule Alerting heartbeat (tag ndr-ml)
+for id in $(curl -sS -k -u "elastic:$ELASTIC_PASSWORD" \
+  "https://192.168.230.131:5601/api/alerting/rules/_find?per_page=100" \
+  | jq -r '.data[] | select((.tags // []) | index("ndr-ml")) | .id'); do
+  curl -sS -k -u "elastic:$ELASTIC_PASSWORD" -X DELETE \
+    "https://192.168.230.131:5601/api/alerting/rule/$id" \
     -H 'kbn-xsrf: true'
 done
 
