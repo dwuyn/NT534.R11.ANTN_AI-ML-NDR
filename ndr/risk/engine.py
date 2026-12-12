@@ -183,16 +183,16 @@ def rule_seed(
     dst_ip: str,
     *,
     name: str,
-    scenario: str,
+    scenario: str = "",
     score: float = 1.0,
     signature_id: int | None = None,
 ) -> DetectionEvent:
     """Build a detections-shaped seed for a Zeek notice or Suricata alert.
 
-    The scenario is derived here from the rule id/name so live and batch
-    records cannot disagree about the playbook.  ``scenario`` remains in the
-    decided call shape but carries no data: ``DetectionEvent`` has no scenario
-    field, and the name is authoritative.
+    ``scenario`` is an optional hint: :func:`_scenario_for_rule` derives the
+    real scenario from the rule id/name and may override it.  The hint cannot
+    be stored because ``DetectionEvent`` has no scenario field and the name is
+    authoritative; it survives only in the decided call shape.
 
     A Zeek notice name carries a ``::`` namespace (``NDR::Port_Scan``); a
     Suricata event passes its numeric ``signature_id`` and keeps the category
@@ -410,10 +410,18 @@ def _event_scenario(event: DetectionEvent) -> str:
 
 def _rule_meta(event: DetectionEvent) -> DetectorMeta:
     scenario = _event_scenario(event)
+    source = event.rule.id.split(":", 1)[0]
     for meta in ALERT_RULES.values():
         if meta.scenario == scenario:
-            return meta
-    source = event.rule.id.split(":", 1)[0]
+            # Keep the scenario's MITRE/stage, but a rule-only alert must not
+            # claim an ML reason.
+            return DetectorMeta(
+                scenario=meta.scenario,
+                tactic=meta.tactic,
+                technique=meta.technique,
+                stage=meta.stage,
+                reason=f"{source}_rule",
+            )
     return DetectorMeta(
         scenario=scenario,
         tactic=(),

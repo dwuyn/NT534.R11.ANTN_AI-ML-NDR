@@ -957,47 +957,78 @@ class _AlertIdentity:
     slide and index a new document for the same incident.  Incidents with a
     seed at least every ``RISK_WINDOW_SECONDS`` keep their original identity;
     a longer gap closes the incident and a resume gets a fresh alert.
+
+    Identity is the full entity plus scenario.  A rule-only alert and the
+    later fused alert can have different entity shapes (a notice knows the
+    destination, while a scan/malware ML detector reports only the source
+    host; a beacon ML detector adds port/proto).  When the exact key is not
+    open, an entity mapping that is a subset of the other for the same source
+    host and scenario is treated as the same incident, so the rule-only write
+    is updated in place without merging two genuinely different destinations.
     """
 
     def __init__(self, window_sec: float = RISK_WINDOW_SECONDS) -> None:
         self.window_sec = float(window_sec)
-        self._open: dict[tuple, tuple[str, datetime, datetime]] = {}
+        self._open: dict[
+            tuple, tuple[str, datetime, datetime, tuple[tuple[str, str], ...], str]
+        ] = {}
 
     @staticmethod
     def _key(alert: AlertEvent) -> tuple:
-        # Incident identity is the spec's machine + scenario, not the full
-        # entity: a rule-only alert (src+dst) and the later fused ML alert
-        # (src only) are the same open incident and must share one id.
-        return (
-            alert.entities.get("src_ip", ""),
-            alert.scenario or "",
-        )
+        return (tuple(sorted(alert.entities.items())), alert.scenario or "")
+
+    @staticmethod
+    def _compatible(
+        alert: AlertEvent,
+        entities: tuple[tuple[str, str], ...],
+        scenario: str,
+    ) -> bool:
+        if (alert.scenario or "") != scenario:
+            return False
+        current = set(alert.entities.items())
+        previous = set(entities)
+        if alert.entities.get("src_ip", "") != dict(entities).get("src_ip", ""):
+            return False
+        return current <= previous or previous <= current
 
     def stabilize(
         self, alerts: Sequence[AlertEvent], *, now: float | None
     ) -> list[AlertEvent]:
         if now is None:
             return list(alerts)
-        kept: dict[tuple, tuple[str, datetime, datetime]] = {}
+        kept: dict[
+            tuple, tuple[str, datetime, datetime, tuple[tuple[str, str], ...], str]
+        ] = {}
         result: list[AlertEvent] = []
         for alert in alerts:
             last_seen = alert.last_seen or alert.timestamp
             if now - last_seen.timestamp() > self.window_sec:
                 # The incident is over; stop re-indexing it.
                 continue
+            records = dict(self._open)
+            records.update(kept)
             key = self._key(alert)
-            existing = kept.get(key) or self._open.get(key)
+            existing = records.get(key)
             if (
                 existing is not None
                 and now - existing[2].timestamp() > self.window_sec
             ):
                 existing = None
             if existing is None:
+                for candidate_key, candidate in records.items():
+                    if now - candidate[2].timestamp() > self.window_sec:
+                        continue
+                    if self._compatible(alert, candidate[3], candidate[4]):
+                        key, existing = candidate_key, candidate
+                        break
+            if existing is None:
                 result.append(alert)
                 kept[key] = (
                     alert.alert_id,
                     alert.first_seen or alert.timestamp,
                     last_seen,
+                    tuple(sorted(alert.entities.items())),
+                    alert.scenario or "",
                 )
             else:
                 result.append(
@@ -1012,6 +1043,8 @@ class _AlertIdentity:
                     existing[0],
                     existing[1],
                     max(existing[2], last_seen),
+                    existing[3],
+                    existing[4],
                 )
         self._open = kept
         return result

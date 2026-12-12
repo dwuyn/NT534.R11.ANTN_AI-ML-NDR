@@ -82,6 +82,7 @@ def test_rule_only_group_still_alerts() -> None:
     assert alerts[0].risk >= 40
     assert alerts[0].scenario == "port_scan"
     assert alerts[0].mitre.tactic == ["TA0007"]
+    assert alerts[0].reasons == ["zeek_rule"]
     assert alerts[0].count == 1
     assert alerts[0].evidence["rule_alerts"] == [seed.snapshot_id]
     assert alerts[0].evidence["rules"] == ["zeek:NDR::Port_Scan"]
@@ -197,6 +198,98 @@ def test_rule_only_alert_and_later_fused_alert_share_identity(
     assert second[0].count == 2
     assert second[0].risk > first[0].risk
     assert second[0].scenario == first[0].scenario == "port_scan"
+
+
+def _beacon_detection(timestamp: float, destination: str) -> DetectionEvent:
+    moment = _utc(timestamp)
+    return DetectionEvent(
+        timestamp=moment,
+        rule=RuleInfo(id="NDR-ML-BEACON-001", name="ML C2 Beaconing", version="0.1.0"),
+        model=ModelInfo(
+            name="beaconing_lgbm_iforest", version="0.1.0", type="classification"
+        ),
+        score=0.8,
+        threshold=0.5,
+        is_alert=True,
+        top_features=[],
+        entity=Entity(
+            type="host_pair",
+            src_ip="10.77.0.11",
+            dst_ip=destination,
+            dst_port=443,
+            proto="tcp",
+        ),
+        window=Window(start=_utc(timestamp - 600), end=moment, size_sec=600),
+        uids=[f"C-{destination}"],
+        snapshot_id=f"fs-beacon-{destination}",
+        rarity=Rarity(
+            p_value=0.5, expected_fp_per_day=1.0, beyond_benign_range=True
+        ),
+    )
+
+
+def test_separate_beacon_destinations_keep_separate_ids() -> None:
+    from ndr.stream.worker import _AlertIdentity
+
+    alerts = build_alerts(
+        [
+            _beacon_detection(1000.0, "1.2.3.4"),
+            _beacon_detection(1000.0, "5.6.7.8"),
+        ]
+    )
+    assert len(alerts) == 2
+
+    stabilized = _AlertIdentity().stabilize(alerts, now=1000.0)
+
+    assert len({alert.alert_id for alert in stabilized}) == 2
+
+
+def test_rule_alerts_to_different_destinations_keep_separate_ids() -> None:
+    from ndr.stream.worker import _AlertIdentity
+
+    seeds = [
+        rule_seed(
+            1000.0,
+            "10.77.0.11",
+            destination,
+            name="A Network Trojan was detected",
+            signature_id=2001219,
+        )
+        for destination in ("10.77.0.10", "10.77.0.20")
+    ]
+    alerts = build_alerts([], rule_alerts=seeds)
+    assert len(alerts) == 2
+    assert alerts[0].reasons == ["suricata_rule"]
+
+    stabilized = _AlertIdentity().stabilize(alerts, now=1000.0)
+
+    assert len({alert.alert_id for alert in stabilized}) == 2
+
+
+def test_rule_only_c2_alert_then_fused_beacon_share_one_id() -> None:
+    from ndr.stream.worker import _AlertIdentity
+
+    seed = rule_seed(
+        1000.0,
+        "10.77.0.11",
+        "1.2.3.4",
+        name="NDR::C2_Beacon",
+    )
+    beacon = _beacon_detection(1000.0, "1.2.3.4")
+    identity = _AlertIdentity()
+
+    first = identity.stabilize(
+        build_alerts([], rule_alerts=[seed]), now=1000.0
+    )
+    second = identity.stabilize(
+        build_alerts([beacon], rule_alerts=[seed]), now=1060.0
+    )
+
+    assert len(first) == len(second) == 1
+    assert first[0].alert_id == second[0].alert_id
+    assert second[0].count == 2
+    assert second[0].risk > first[0].risk
+    assert second[0].scenario == "c2_beaconing"
 
 
 def test_suricata_seed_uses_signature_id() -> None:
