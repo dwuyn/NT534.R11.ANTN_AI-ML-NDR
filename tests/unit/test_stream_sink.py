@@ -468,6 +468,44 @@ def test_index_alerts_uses_alert_id_and_alerts_index(
     assert doc["source"]["ip"] == "10.0.0.1"
 
 
+def test_repeated_alerts_keep_first_ingest_and_skip_unchanged(
+    tmp_path: Path, fake_es: FakeES
+) -> None:
+    sink = ElasticSink(fake_es.config(), tmp_path / "spool")
+    alert = _alert()
+
+    assert sink.index_alerts([alert]) == 1
+    first = fake_es.bulk_calls[0][0][2]
+    assert sink.index_alerts([alert]) == 0
+    assert len(fake_es.bulk_calls) == 1
+
+    changed = alert.model_copy(
+        update={
+            "count": 2,
+            "last_seen": MOMENT + timedelta(seconds=60),
+        }
+    )
+    assert sink.index_alerts([changed]) == 1
+    second = fake_es.bulk_calls[1][0][2]
+    assert second["event"]["ingested"] == first["event"]["ingested"]
+    assert second["alert"]["count"] == 2
+
+    # A restarted sink reads the persisted map: the unchanged document stays
+    # skipped and a content change keeps the original ingestion time.
+    restarted = ElasticSink(fake_es.config(), tmp_path / "spool")
+    assert restarted.index_alerts([changed]) == 0
+    assert len(fake_es.bulk_calls) == 2
+    changed_again = changed.model_copy(
+        update={
+            "count": 3,
+            "last_seen": MOMENT + timedelta(seconds=120),
+        }
+    )
+    assert restarted.index_alerts([changed_again]) == 1
+    third = fake_es.bulk_calls[2][0][2]
+    assert third["event"]["ingested"] == first["event"]["ingested"]
+
+
 def test_alert_failure_spools_and_replays(tmp_path: Path, fake_es: FakeES) -> None:
     spool_dir = tmp_path / "spool"
     sink = ElasticSink(fake_es.down_config(), spool_dir)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import socket
 import time
@@ -22,11 +23,21 @@ from typing import Any
 from ndr.contracts import AlertEvent, DetectionEvent
 from ndr.elk import ElkConfig, post_json
 
+logger = logging.getLogger(__name__)
+
 DETECTIONS_INDEX = "ndr-ml-detections"
 ALERTS_INDEX = "ndr-ml-alerts"
 HEALTH_INDEX = "ndr-ml-health"
 
 _BULK_PATH = "_bulk?refresh=true"
+
+#: First-ingest bookkeeping kept next to the workdir so a restart reuses the
+#: original ``event.ingested`` and a Kibana ``timestamp_override`` lookback
+#: does not treat a re-index as a new alert.
+_ALERT_STATE_FILE = "alert-ingest.json"
+_ALERT_STATE_TTL_SEC = 24 * 60 * 60.0
+_ALERT_STATE_MAX = 10_000
+_ALERT_LAST_SEEN_BUCKET_SEC = 60.0
 
 # One bulk operation: the action line and the document body that follows it.
 Entry = tuple[dict[str, dict[str, str]], dict[str, Any]]
@@ -49,7 +60,9 @@ def _json_timestamp(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def alert_doc(alert: AlertEvent) -> dict[str, Any]:
+def alert_doc(
+    alert: AlertEvent, *, ingested: str | None = None
+) -> dict[str, Any]:
     """Map a fused alert to the ECS-ish document ``ndr-response`` consumes.
 
     ``source.ip`` and ``destination.ip`` prefer ``AlertEvent.entities``.  A
@@ -57,6 +70,9 @@ def alert_doc(alert: AlertEvent) -> dict[str, Any]:
     scan/malware alert can lack a destination there; the rule seeds' original
     destinations are preserved under ``evidence.rule_dst_ips`` /
     ``rule_dst_ports`` and fill the ECS fields deterministically.
+    ``ingested`` lets the sink reuse the first time this alert id was written;
+    a fresh stamp on every re-index would make a Kibana rule keyed on
+    ``event.ingested`` re-fire the same incident.
     """
 
     entities = alert.entities
@@ -73,8 +89,10 @@ def alert_doc(alert: AlertEvent) -> dict[str, Any]:
             "category": ["network", "intrusion_detection"],
             # Ingestion time, not event time: a spool replay or a backlog
             # window inserted long after ``@timestamp`` must still be seen by
-            # a Kibana rule that looks back from now.
-            "ingested": _json_timestamp(datetime.now(timezone.utc)),
+            # a Kibana rule that looks back from now.  The sink pins this to
+            # the first write of the alert id.
+            "ingested": ingested
+            or _json_timestamp(datetime.now(timezone.utc)),
         },
         "alert": {
             "id": alert.alert_id,
@@ -123,6 +141,21 @@ def alert_doc(alert: AlertEvent) -> dict[str, Any]:
     if proto:
         document["network"] = {"transport": proto}
     return document
+
+
+def _alert_fingerprint(alert: AlertEvent) -> str:
+    """Content summary deciding whether an alert needs re-indexing.
+
+    ``@timestamp``, risk, level and count stay fixed for a closed incident
+    and ``last_seen`` only moves when a detection joins it; bucketing it to
+    the Kibana rule interval keeps a repeated identical rewrite out of the
+    bulk request (every such rewrite bumps ``_version`` and re-fires a
+    ``timestamp_override`` rule).
+    """
+
+    last_seen = alert.last_seen or alert.timestamp
+    bucket = int(last_seen.timestamp() // _ALERT_LAST_SEEN_BUCKET_SEC)
+    return json.dumps([alert.risk, alert.level, alert.count, bucket])
 
 
 def _document(model: DetectionEvent) -> dict[str, Any]:
@@ -174,6 +207,10 @@ class ElasticSink:
         self.detections_index = detections_index
         self.alerts_index = alerts_index
         self.health_index = health_index
+        self._alert_state_path = (
+            self.spool_dir.parent / _ALERT_STATE_FILE
+        )
+        self._alert_state: dict[str, dict[str, Any]] | None = None
 
     @property
     def spool_pending(self) -> int:
@@ -206,11 +243,94 @@ class ElasticSink:
         return self._index(entries)
 
     def index_alerts(self, alerts: Sequence[AlertEvent]) -> int:
-        entries: list[Entry] = [
-            (self._action(self.alerts_index, alert.alert_id), alert_doc(alert))
-            for alert in alerts
-        ]
-        return self._index(entries)
+        """Write changed alerts, keeping each id's first ``event.ingested``.
+
+        An alert the worker re-emits unchanged would otherwise be rewritten
+        every batch; the new ``_version`` makes Kibana treat it as a new
+        signal, so identical content is not indexed again at all.
+        """
+
+        if not alerts:
+            return 0
+        state = self._alert_state_store()
+        stamp = _json_timestamp(datetime.now(timezone.utc))
+        updates: dict[str, dict[str, Any]] = {}
+        entries: list[Entry] = []
+        for alert in alerts:
+            record = state.get(alert.alert_id)
+            if not isinstance(record, dict) or not isinstance(
+                record.get("ingested"), str
+            ):
+                record = {
+                    "ingested": stamp,
+                    "ingested_ts": time.time(),
+                    "fingerprint": None,
+                }
+            fingerprint = _alert_fingerprint(alert)
+            if record.get("fingerprint") == fingerprint:
+                continue
+            updates[alert.alert_id] = {
+                **record,
+                "fingerprint": fingerprint,
+            }
+            entries.append(
+                (
+                    self._action(self.alerts_index, alert.alert_id),
+                    alert_doc(alert, ingested=record["ingested"]),
+                )
+            )
+        accepted = self._index(entries)
+        if updates:
+            state.update(updates)
+            self._save_alert_state()
+        return accepted
+
+    def _alert_state_store(self) -> dict[str, dict[str, Any]]:
+        if self._alert_state is not None:
+            return self._alert_state
+        state: dict[str, dict[str, Any]] = {}
+        try:
+            raw = json.loads(
+                self._alert_state_path.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if isinstance(key, str) and isinstance(value, dict):
+                    state[key] = value
+        self._alert_state = state
+        return state
+
+    def _save_alert_state(self) -> None:
+        state = self._alert_state or {}
+        cutoff = time.time() - _ALERT_STATE_TTL_SEC
+        kept = {
+            key: value
+            for key, value in state.items()
+            if isinstance(value.get("ingested_ts"), (int, float))
+            and value["ingested_ts"] >= cutoff
+        }
+        if len(kept) > _ALERT_STATE_MAX:
+            newest = sorted(
+                kept.items(),
+                key=lambda item: item[1]["ingested_ts"],
+                reverse=True,
+            )[:_ALERT_STATE_MAX]
+            kept = dict(newest)
+        self._alert_state = kept
+        temporary = self._alert_state_path.with_name(
+            f".{self._alert_state_path.name}.tmp"
+        )
+        try:
+            self._alert_state_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(
+                json.dumps(kept, sort_keys=True), encoding="utf-8"
+            )
+            temporary.replace(self._alert_state_path)
+        except OSError as exc:
+            # Losing the bookkeeping only costs a re-stamped ingestion time.
+            logger.warning("could not persist alert ingest state: %s", exc)
 
     def heartbeat(self, payload: Mapping[str, Any]) -> None:
         """Write one health document, keyed by host and minute."""
