@@ -36,7 +36,7 @@ from ndr.contracts import (
     GroundTruthRun,
     ModelMetadata,
 )
-from ndr.elk import ElkConfig, post_json
+from ndr.elk import ElkConfig, delete_json, post_json
 from ndr.features.beacon import (
     BEACON_FEATURE_SET_VERSION,
     BEACON_LEVELS,
@@ -592,6 +592,7 @@ class _StreamProcessor:
         self.max_ts_seen: float | None = None
         self.scored_through: float | None = None
         self.rebuilt_max_ts: float | None = None
+        self.rebuilt_uids: set[str] = set()
         self.events = 0
         self.batches = 0
         self.detections = 0
@@ -637,6 +638,11 @@ class _StreamProcessor:
         retained = self.state.snapshot(now)
         for event in retained:
             self.writer.append(event)
+        self.rebuilt_uids = {
+            event["uid"]
+            for event in retained
+            if isinstance(event.get("uid"), str)
+        }
         self.events += len(retained)
         self.max_ts_seen = self.state.max_ts_seen
         self.rebuilt_max_ts = self.max_ts_seen
@@ -656,18 +662,26 @@ class _StreamProcessor:
         """Batch one normalised arrival and return what happened to it."""
 
         ts = float(event["ts"])
-        if self.rebuilt_max_ts is not None and ts <= self.rebuilt_max_ts:
-            # The rebuild already contains this record (or it is older than
-            # the recovered horizon); replaying the Redis backlog must not
-            # count it again, and it is not "late".
-            self.skipped_rebuilt += 1
-            return _INGEST_SKIPPED
-
         duration = _conn_duration(event)
+        if self.rebuilt_max_ts is not None and ts <= self.rebuilt_max_ts:
+            uid = event.get("uid")
+            missing_conn = (
+                duration is not None
+                and (not isinstance(uid, str) or uid not in self.rebuilt_uids)
+            )
+            if not missing_conn:
+                # The rebuild already contains this record (or it is older
+                # than the recovered horizon); replaying the backlog must not
+                # count it again, and it is not "late".  A connection that
+                # closed only after the restart is not in the rebuilt set:
+                # its start predates the watermark, so let it continue as a
+                # long-connection feature arrival instead of dropping it.
+                self.skipped_rebuilt += 1
+                return _INGEST_SKIPPED
+
         effective_lateness = float(self.config.lateness_sec) + (
             duration or 0.0
         )
-        before = self._batch_dropped_late
         stream = batch_events(
             [event],
             batch_sec=self.config.batch_sec,
@@ -679,7 +693,7 @@ class _StreamProcessor:
         self.pending = stream.pending
         self.last_emitted_end = stream.last_emitted_end
         self.max_ts_seen = stream.max_ts_seen
-        dropped = stream.dropped_late - before
+        dropped = stream.dropped_late
         for batch in stream:
             self._pending_ends.append(batch.end)
             self.batches += 1
@@ -767,6 +781,7 @@ class _StreamProcessor:
         self.writer.flush()
         end_dt = None if end is None else datetime.fromtimestamp(end, tz=UTC)
         scored: list[DetectionEvent] = []
+        updated: dict[str, float | None] = {}
         for detector in DETECTOR_KEYS:
             if end is not None and not self._grid_closes(detector, end):
                 continue
@@ -793,9 +808,12 @@ class _StreamProcessor:
                 if end_dt is not None and event.window.end > end_dt:
                     continue
                 scored.append(event)
-            self._detector_scored[detector] = (
+            updated[detector] = (
                 end if end is not None else self.max_ts_seen
             )
+        # Only advance the per-detector watermarks once every detector in
+        # this batch scored: a failure must let the retry emit them all.
+        self._detector_scored.update(updated)
         return scored
 
     def _grid_closes(self, detector: str, end: float) -> bool:
@@ -1059,6 +1077,10 @@ class RedisClient:
             str(int(math.ceil(timeout))),
         )
 
+    def lrange(self, key: str) -> list[str | bytes]:
+        reply = self._command("LRANGE", key, "0", "-1")
+        return list(reply) if isinstance(reply, list) else []
+
     def lrem(self, key: str, count: int, value: str | bytes) -> int:
         return int(self._command("LREM", key, str(count), value) or 0)
 
@@ -1119,58 +1141,73 @@ def _rebuild_events(
     search_after: list[Any] | None = None
     ok = False
     failed = False
-    while True:
-        query: dict[str, Any] = {
-            "size": _REBUILD_PAGE_SIZE,
-            "track_total_hits": False,
-            "pit": {"id": pit, "keep_alive": "1m"},
-            "sort": [{"@timestamp": "asc"}, {"_shard_doc": "asc"}],
-            "query": {
-                "bool": {
-                    "filter": [
-                        {
-                            "range": {
-                                "@timestamp": {
-                                    "gte": start.isoformat(),
-                                    "lte": end.isoformat(),
+    try:
+        while True:
+            query: dict[str, Any] = {
+                "size": _REBUILD_PAGE_SIZE,
+                "track_total_hits": False,
+                "pit": {"id": pit, "keep_alive": "1m"},
+                "sort": [{"@timestamp": "asc"}, {"_shard_doc": "asc"}],
+                "query": {
+                    "bool": {
+                        "filter": [
+                            {
+                                "range": {
+                                    "@timestamp": {
+                                        "gte": start.isoformat(),
+                                        "lte": end.isoformat(),
+                                    }
                                 }
                             }
-                        }
-                    ]
-                }
-            },
-        }
-        if search_after is not None:
-            query["search_after"] = search_after
-        try:
-            body = post_json(
-                config.es,
-                "_search",
-                json.dumps(query).encode("utf-8"),
-            )
-            response = json.loads(body)
-        except (RuntimeError, ValueError) as exc:
-            logger.warning("state rebuild stopped early: %s", exc)
-            failed = True
-            break
-        ok = True
-        hits = response.get("hits", {}).get("hits", [])
-        if not isinstance(hits, list) or not hits:
-            break
-        for hit in hits:
-            source = hit.get("_source") if isinstance(hit, dict) else None
-            if not isinstance(source, dict):
-                continue
+                        ]
+                    }
+                },
+            }
+            if search_after is not None:
+                query["search_after"] = search_after
             try:
-                events.append(normalize_event(dict(source)))
-            except ValueError as exc:
-                logger.warning("skipping rebuild document: %s", exc)
-        if len(hits) < _REBUILD_PAGE_SIZE:
-            break
-        sort_values = hits[-1].get("sort") if isinstance(hits[-1], dict) else None
-        if not isinstance(sort_values, list) or not sort_values:
-            break
-        search_after = sort_values
+                body = post_json(
+                    config.es,
+                    "_search",
+                    json.dumps(query).encode("utf-8"),
+                )
+                response = json.loads(body)
+            except (RuntimeError, ValueError) as exc:
+                logger.warning("state rebuild stopped early: %s", exc)
+                failed = True
+                break
+            ok = True
+            refreshed = response.get("pit_id")
+            if isinstance(refreshed, str) and refreshed:
+                pit = refreshed
+            hits = response.get("hits", {}).get("hits", [])
+            if not isinstance(hits, list) or not hits:
+                break
+            for hit in hits:
+                source = hit.get("_source") if isinstance(hit, dict) else None
+                if not isinstance(source, dict):
+                    continue
+                try:
+                    events.append(normalize_event(dict(source)))
+                except ValueError as exc:
+                    logger.warning("skipping rebuild document: %s", exc)
+            if len(hits) < _REBUILD_PAGE_SIZE:
+                break
+            sort_values = (
+                hits[-1].get("sort") if isinstance(hits[-1], dict) else None
+            )
+            if not isinstance(sort_values, list) or not sort_values:
+                break
+            search_after = sort_values
+    finally:
+        try:
+            delete_json(
+                config.es,
+                "_pit",
+                json.dumps({"id": pit}).encode("utf-8"),
+            )
+        except (RuntimeError, ValueError, AttributeError) as exc:
+            logger.warning("could not close the rebuild point-in-time: %s", exc)
     events.sort(key=lambda event: float(event["ts"]))
     return events, ok and not failed
 
@@ -1280,6 +1317,16 @@ def run_worker(
     logger.info(
         "rebuilt_events=%d rebuild_ok=%s", len(rebuilt), rebuild_ok
     )
+    replay: deque[str | bytes] = deque()
+    try:
+        stored = connection.lrange(config.processing_list)
+    except (RedisError, OSError) as exc:
+        logger.warning("could not read processing_list for replay: %s", exc)
+        stored = []
+    if stored:
+        # BLMOVE pushes each entry to the left, so the oldest is rightmost.
+        replay.extend(reversed(stored))
+        logger.info("replaying_processing_entries=%d", len(stored))
 
     last_heartbeat = 0.0
     recent: deque[DetectionEvent] = deque()
@@ -1361,6 +1408,30 @@ def run_worker(
             ack_through(processor.scored_through)
         return True
 
+    def consume(value: str | bytes) -> None:
+        """Ingest one raw entry; ``LREM`` only after handled or written."""
+
+        try:
+            payload = json.loads(value)
+            event = normalize_event(payload)
+        except (ValueError, TypeError) as exc:
+            logger.warning("dropping invalid queue entry: %s", exc)
+            discard(value)
+            return
+        status = processor.ingest(event)
+        if status == _INGEST_BATCH:
+            acks.append((bucket_end(event["ts"]), value))
+            if not pump():
+                stop.wait(_SCORING_BACKOFF_SEC)
+        elif status == _INGEST_LATE:
+            # Dropped before entering any window; the heartbeat counter
+            # already includes it.
+            discard(value)
+        else:
+            # Rebuilt duplicate or a long-connection feature-only arrival:
+            # handled, no future batch depends on it.
+            discard(value)
+
     try:
         while not stop.is_set():
             if max_batches is not None and processor.batches >= max_batches:
@@ -1368,6 +1439,10 @@ def run_worker(
             if processor.has_pending_scores and not pump():
                 heartbeat(time.time())
                 stop.wait(_SCORING_BACKOFF_SEC)
+                continue
+            if replay:
+                consume(replay.popleft())
+                heartbeat(time.time())
                 continue
             try:
                 value = connection.lmove(
@@ -1383,26 +1458,7 @@ def run_worker(
 
             now = time.time()
             if value is not None:
-                try:
-                    payload = json.loads(value)
-                    event = normalize_event(payload)
-                except (ValueError, TypeError) as exc:
-                    logger.warning("dropping invalid queue entry: %s", exc)
-                    discard(value)
-                else:
-                    status = processor.ingest(event)
-                    if status == _INGEST_BATCH:
-                        acks.append((bucket_end(event["ts"]), value))
-                        if not pump():
-                            stop.wait(_SCORING_BACKOFF_SEC)
-                    elif status == _INGEST_LATE:
-                        # Dropped before entering any window; the heartbeat
-                        # counter already includes it.
-                        discard(value)
-                    else:
-                        # Rebuilt duplicate or a long-connection feature-only
-                        # arrival: handled, no future batch depends on it.
-                        discard(value)
+                consume(value)
 
             if value is None:
                 sink.flush_spool()

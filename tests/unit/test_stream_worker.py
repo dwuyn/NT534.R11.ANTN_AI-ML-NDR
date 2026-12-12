@@ -195,11 +195,17 @@ def _detection(end: float) -> DetectionEvent:
 
 
 class FakeRedis:
-    def __init__(self, entries: list[str], stop=None, timeline=None) -> None:
+    def __init__(
+        self, entries: list[str], stop=None, timeline=None, processing=None
+    ) -> None:
         self.entries = list(entries)
         self.removed: list[str] = []
         self.stop = stop
         self.timeline = timeline
+        self.processing = list(processing or [])
+
+    def lrange(self, key: str) -> list[str]:
+        return list(self.processing)
 
     def lmove(self, source: str, destination: str, *, timeout: float = 1.0):
         if not self.entries:
@@ -421,6 +427,10 @@ def test_rebuild_maps_documents_and_normalises_their_timestamps(
         return json.dumps(response).encode("utf-8")
 
     monkeypatch.setattr("ndr.stream.worker.post_json", fake_post)
+    monkeypatch.setattr(
+        "ndr.stream.worker.delete_json",
+        lambda config, path, payload: b"{}",
+    )
 
     events, ok = _rebuild_events(
         _rebuild_config(tmp_path, root), now=moment.timestamp()
@@ -754,7 +764,7 @@ def test_load_models_refuses_an_unlisted_model_file(tmp_path: Path) -> None:
         load_models(root)
 
 
-def test_rebuild_uses_a_point_in_time_and_shard_doc_tiebreaker(
+def test_rebuild_uses_a_point_in_time_refreshes_it_and_deletes_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ndr.stream.worker import _rebuild_events
@@ -762,63 +772,201 @@ def test_rebuild_uses_a_point_in_time_and_shard_doc_tiebreaker(
     root = tmp_path / "models"
     _write_model(root)
     _write_checksums(root)
+    monkeypatch.setattr("ndr.stream.worker._REBUILD_PAGE_SIZE", 2)
     calls: list[tuple[str, bytes]] = []
+    deleted: list[tuple[str, bytes]] = []
+
+    def conn(ts: float, uid: str) -> dict:
+        return {
+            "_source": {
+                "ts": ts,
+                "uid": uid,
+                "id": {"orig_h": "10.0.0.1", "resp_h": "10.0.0.2"},
+                "proto": "tcp",
+            },
+            "sort": [ts, uid],
+        }
 
     def fake_post(config, path, payload):
         calls.append((path, payload))
         if path.endswith("/_pit?keep_alive=1m"):
             return json.dumps({"id": "pit-1"}).encode("utf-8")
-        return json.dumps({"hits": {"hits": []}}).encode("utf-8")
+        if len([call for call in calls if call[0] == "_search"]) == 1:
+            return json.dumps(
+                {
+                    "pit_id": "pit-2",
+                    "hits": {"hits": [conn(10.0, "C1"), conn(20.0, "C2")]},
+                }
+            ).encode("utf-8")
+        return json.dumps(
+            {"hits": {"hits": [conn(30.0, "C3")]}}
+        ).encode("utf-8")
+
+    def fake_delete(config, path, payload):
+        deleted.append((path, payload))
+        return b"{}"
 
     monkeypatch.setattr("ndr.stream.worker.post_json", fake_post)
+    monkeypatch.setattr("ndr.stream.worker.delete_json", fake_delete)
 
     events, ok = _rebuild_events(
         _rebuild_config(tmp_path, root),
         now=datetime(2026, 12, 12, 10, 5, tzinfo=UTC).timestamp(),
     )
 
-    assert (events, ok) == ([], True)
+    assert ok is True
+    assert [event["uid"] for event in events] == ["C1", "C2", "C3"]
     assert calls[0][0] == "filebeat-*,logs-zeek.*/_pit?keep_alive=1m"
+    first = json.loads(calls[1][1])
     assert calls[1][0] == "_search"
-    body = json.loads(calls[1][1])
-    assert body["pit"]["id"] == "pit-1"
-    assert body["sort"] == [
+    assert first["pit"]["id"] == "pit-1"
+    assert first["sort"] == [
         {"@timestamp": "asc"},
         {"_shard_doc": "asc"},
     ]
-    assert "_id" not in json.dumps(body["sort"])
+    assert "_id" not in json.dumps(first["sort"])
+    second = json.loads(calls[2][1])
+    assert second["pit"]["id"] == "pit-2"
+    assert second["search_after"] == [20.0, "C2"]
+    assert deleted == [("_pit", json.dumps({"id": "pit-2"}).encode("utf-8"))]
 
 
-def test_only_detectors_whose_window_grid_closes_are_scored(
+def test_mixed_late_and_in_order_arrivals_count_correctly(
     tmp_path: Path,
 ) -> None:
     processor = _processor(tmp_path)
     try:
-        assert processor._grid_closes("D1", 1020.0) is True
-        assert processor._grid_closes("D4", 1021.0) is True
-        assert processor._grid_closes("D5", 1020.0) is False
-        assert processor._grid_closes("D5", 1200.0) is True
-    finally:
-        processor.close()
+        statuses = [
+            processor.ingest(normalize_event(_conn(ts, f"C{int(ts)}")))
+            for ts in (5000.0, 4000.0, 6000.0, 4500.0, 7000.0)
+        ]
 
-
-def test_compaction_keeps_records_after_the_batch_end(
-    tmp_path: Path,
-) -> None:
-    processor = _processor(tmp_path)
-    try:
-        for ts in range(1100):
-            processor.ingest(normalize_event(_conn(float(ts), f"OLD{ts}")))
-        processor.ingest(normalize_event(_conn(30000.0, "NEW")))
-
-        processor._compact()
+        assert statuses == ["batch", "late", "batch", "late", "batch"]
+        assert processor.dropped_late == 2
         processor.writer.flush()
         text = (processor.writer.run_dir / "conn.jsonl").read_text(
             encoding="utf-8"
         )
+        for uid in ("C5000", "C6000", "C7000"):
+            assert uid in text
+        for uid in ("C4000", "C4500"):
+            assert uid not in text
+        assert [
+            event["uid"] for event in processor.state.snapshot(7000.0)
+        ] == ["C5000", "C6000", "C7000"]
+    finally:
+        processor.close()
 
-        assert '"NEW"' in text
-        assert '"OLD0"' not in text
-        assert processor.state.max_ts_seen == 30000.0
+
+def test_scoring_failure_does_not_advance_detector_watermarks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ndr.stream.worker import _StreamProcessor
+
+    root = tmp_path / "models"
+    (root / "anomaly").mkdir(parents=True)
+    (root / "scan").mkdir(parents=True)
+    processor = _StreamProcessor(
+        _config(tmp_path, root),
+        {"anomaly": root / "anomaly", "scan": root / "scan"},
+    )
+    start = 1140.0
+    end = 1200.0
+    processor.max_ts_seen = end
+    processor._detector_scored["D1"] = start
+    processor._detector_scored["D2"] = start
+    processor._pending_ends.append(end)
+    attempts = {"scan": 0}
+
+    def fake(detector, input_dir, model_dir, out_path):
+        if detector == "D2":
+            attempts["scan"] += 1
+            if attempts["scan"] == 1:
+                raise ValueError("boom")
+        return [
+            _detection(end).model_copy(
+                update={"snapshot_id": f"fs-{detector}"}
+            )
+        ]
+
+    monkeypatch.setattr("ndr.stream.worker.score_snapshots", fake)
+    try:
+        with pytest.raises(ValueError, match="boom"):
+            processor.drain_one()
+        assert processor._detector_scored["D1"] == start
+        assert processor._detector_scored["D2"] == start
+
+        scored = processor.drain_one()
+
+        assert sorted(event.snapshot_id for event in scored) == [
+            "fs-D1",
+            "fs-D2",
+        ]
+        assert processor._detector_scored["D1"] == end
+        assert processor._detector_scored["D2"] == end
+    finally:
+        processor.close()
+
+
+def test_startup_replays_processing_entries_after_the_rebuilt_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    monkeypatch.setattr(
+        "ndr.stream.worker.score_snapshots",
+        lambda detector, input_dir, model_dir, out_path: [],
+    )
+    moment = math.floor(time.time() / 60) * 60.0
+    seed = [normalize_event(_conn(moment - 600, "C1"))]
+    old = json.dumps(_conn(moment - 1200, "OLD"))
+    new = json.dumps(_conn(moment - 300, "NEW"))
+    stop = threading.Event()
+    client = FakeRedis([], stop, processing=[new, old])
+    sink = FakeSink()
+
+    run_worker(
+        _config(tmp_path, root),
+        stop=stop,
+        client=client,
+        sink=sink,
+        rebuild=lambda config: (seed, True),
+        max_batches=1,
+    )
+
+    assert sink.heartbeats[-1]["skipped_rebuilt"] == 1
+    assert client.removed == [old, new]
+    text = (
+        tmp_path / "work" / "scoring" / "runs" / "stream" / "conn.jsonl"
+    ).read_text(encoding="utf-8")
+    assert '"NEW"' in text
+    assert '"OLD"' not in text
+
+
+def test_long_connection_absent_from_rebuilt_uids_is_not_skipped(
+    tmp_path: Path,
+) -> None:
+    processor = _processor(tmp_path)
+    try:
+        processor.seed(
+            [normalize_event(_conn(1000.0, "C1"))], now=1000.0
+        )
+        assert processor.rebuilt_uids == {"C1"}
+
+        long_conn = normalize_event(
+            _conn(800.0, "NEWLONG", duration=600.0)
+        )
+        assert processor.ingest(long_conn) == "feature"
+        assert processor.skipped_rebuilt == 0
+
+        duplicate = normalize_event(_conn(900.0, "C1"))
+        assert processor.ingest(duplicate) == "skipped"
+        assert processor.skipped_rebuilt == 1
+        processor.writer.flush()
+        text = (processor.writer.run_dir / "conn.jsonl").read_text(
+            encoding="utf-8"
+        )
+        assert '"NEWLONG"' in text
     finally:
         processor.close()

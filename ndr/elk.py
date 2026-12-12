@@ -80,12 +80,19 @@ def _ssl_context(ca_cert: Path | None) -> ssl.SSLContext:
     return ssl.create_default_context(cafile=str(ca_cert))
 
 
-def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
-    """POST a JSON body to ``config.url/path`` and return the response body.
+def request_json(
+    config: ElkConfig,
+    path: str,
+    payload: bytes,
+    *,
+    method: str = "POST",
+) -> bytes:
+    """Send a JSON body to ``config.url/path`` and return the response body.
 
-    Shared by the batch exporter and the streaming sink so TLS, auth and
-    error translation live in one place.  Transport and HTTP failures raise
-    :class:`RuntimeError`; callers decide whether to retry or spool.
+    Shared by the batch exporter, the streaming sink and the worker's state
+    rebuild so TLS, auth and error translation live in one place.  Transport
+    and HTTP failures raise :class:`RuntimeError`; callers decide whether to
+    retry or spool.
     """
 
     context = _ssl_context(config.ca_cert)
@@ -97,7 +104,7 @@ def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
         f"{config.url}/{path}",
         data=payload,
         headers=headers,
-        method="POST",
+        method=method,
     )
     try:
         with urllib.request.urlopen(
@@ -115,6 +122,18 @@ def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
         # urlopen leaks response-phase failures: timeouts, RemoteDisconnected,
         # IncompleteRead.  They are transport failures like any other.
         raise RuntimeError(f"ELK export failed: {exc}") from exc
+
+
+def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
+    """POST a JSON body to ``config.url/path`` and return the response body."""
+
+    return request_json(config, path, payload, method="POST")
+
+
+def delete_json(config: ElkConfig, path: str, payload: bytes = b"") -> bytes:
+    """DELETE with an optional JSON body (Elasticsearch point-in-time)."""
+
+    return request_json(config, path, payload, method="DELETE")
 
 
 def export_alerts(alerts: Sequence[AlertEvent], config: ElkConfig) -> int:
