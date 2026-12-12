@@ -9,7 +9,7 @@
 # File nay chi chua vi du DA COMMENT de tham khao. Muon bat blocking, dung
 # `response-policy-optin.toml` (active examples) va lam du cac buoc trong do:
 # dien source_ip/asset, gan tag ndr-auto-block hoac ndr-auto-block-dst, va
-# them 10.77.0.30 vao WHITELIST_IPS truoc khi block dich.
+# (chi lab PVE) them 10.77.0.30 vao WHITELIST_IPS truoc khi block dich.
 #
 # Vi du alert-only (khong block; chi de tham khao, khong bat):
 #
@@ -92,4 +92,5 @@
 # max_age = 180
 #
 # KHONG bao gio bat blocking cho dns_tunneling: alert DNS gop co the mang
-# resolver noi bo 10.77.0.30 lam destination.ip.
+# resolver noi bo lam destination.ip (VMware 192.168.85.2 da whitelist; lab
+# PVE 10.77.0.30 phai duoc them vao WHITELIST_IPS).

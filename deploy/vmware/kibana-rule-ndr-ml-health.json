@@ -1,0 +1,21 @@
+{
+  "name": "NDR - ML heartbeat missing",
+  "rule_type_id": ".index-threshold",
+  "consumer": "alerts",
+  "schedule": {
+    "interval": "1m"
+  },
+  "params": {
+    "index": ["ndr-ml-health"],
+    "timeField": "@timestamp",
+    "aggType": "count",
+    "groupBy": "all",
+    "timeWindowSize": 5,
+    "timeWindowUnit": "m",
+    "thresholdComparator": "<",
+    "threshold": [1]
+  },
+  "actions": [],
+  "tags": ["ndr-ml", "health"],
+  "enabled": true
+}

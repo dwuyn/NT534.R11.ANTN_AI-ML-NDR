@@ -7,7 +7,8 @@
 #   2. build the run manifest (one-hour benign runs per LAN host, minus hours
 #      overlapping an attack for that attack's hosts, plus the attack labels);
 #   3. prepare lab-v3 run directories, slice benign runs per host, run QC;
-#   4. compress/prune captures under the R27 retention rules.
+#   4. compress earlier days' captures once their QC is clean (R62); the
+#      compressed copies are kept forever, never deleted.
 set -euo pipefail
 shopt -s nullglob
 
@@ -67,14 +68,12 @@ chmod 0644 "$LAB_ROOT/empty-labels.json"
 
 compress_file() {
     local file=$1
-    # zstd/gzip keep the original mtime; touch the compressed copy so the
-    # 48 h deletion window is measured from compression time, not capture time.
+    # R62: compressed captures are kept, so there is no deletion clock; leave
+    # zstd/gzip's original mtime as the capture's provenance.
     if command -v zstd >/dev/null 2>&1; then
         zstd -3 -q --rm "$file"
-        touch "$file.zst"
     else
         gzip -6 "$file"
-        touch "$file.gz"
     fi
 }
 
@@ -83,22 +82,124 @@ compress_file() {
 #    volume can free space before deciding whether to skip new work.
 # --------------------------------------------------------------------------
 echo "==> retention sweep before new work"
-# R34: only days strictly before $DAY, with every captured hour replayed
-# (.complete) and QC recorded, may be compressed. The day being processed is
-# never touched.
+# R34/R62: only days strictly before $DAY, with every captured hour replayed
+# (.complete) and a clean QC record may be compressed. The day being processed
+# is never touched, and the compressed copies are kept (no deletion window).
 retention_list=$(mktemp)
 if ! "$UV" run -q --project "$REPO" python - "$LAB_ROOT" "$DAY" \
     <<'PY' > "$retention_list"
+import json
 import sys
+from collections import defaultdict
+from datetime import date, datetime
 from pathlib import Path
 
 from ndr.labgen.daily import retention_candidates
 
 root = Path(sys.argv[1])
+qc_history = root / "qc-history"
+runs_root = root / "runs"
+
+# Flags inherent to the lab's per-host one-hour benign windows: an idle host
+# (or a partial first day) leaves coverage gaps, Suricata flow rows share a
+# timestamp, and byte-identical slices of one hour are duplicates. Any other
+# flag means the replay/prepare output is suspect and its captures must stay
+# raw so the day can be replayed.
+STRUCTURAL_FLAGS = frozenset(
+    {
+        "window_coverage",
+        "internal_gap",
+        "distinct_ts:eve",
+        "exact_duplicates:eve",
+        "duplicate_capture",
+    }
+)
+
+
+def newest_complete(day: date) -> float:
+    """Newest ``.complete`` marker time under ``raw/<day>`` (0 when none)."""
+
+    directory = root / "raw" / day.isoformat()
+    return max(
+        (
+            marker.stat().st_mtime
+            for marker in directory.glob("*/.complete")
+            if marker.is_file()
+        ),
+        default=0.0,
+    )
+
+
+def qc_flags(day: date) -> set[str] | None:
+    """Flags recorded for ``day``; ``None`` when no fresh QC evidence exists."""
+
+    newest = newest_complete(day)
+    history = qc_history / f"{day.isoformat()}.jsonl"
+    if history.is_file():
+        entries = [
+            line
+            for line in history.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if entries:
+            try:
+                summary = json.loads(entries[-1])
+            except json.JSONDecodeError:
+                summary = {}
+            flags = summary.get("flags")
+            if flags is not None:
+                # A QC line older than the last replay describes other data;
+                # keep the day raw and let the next pass re-audit it.
+                try:
+                    checked = datetime.fromisoformat(
+                        summary["checked_at"]
+                    ).timestamp()
+                except (KeyError, TypeError, ValueError):
+                    return None
+                if checked < newest:
+                    return None
+                return set(flags)
+    # Older history entries predate the ``flags`` summary; the day's full QC
+    # report is still on disk, and it must also be newer than the last replay.
+    report = runs_root / day.isoformat() / "qc.json"
+    if not report.is_file() or report.stat().st_mtime < newest:
+        return None
+    try:
+        data = json.loads(report.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    flags = set(data.get("flags") or [])
+    for source in (data.get("sources") or {}).values():
+        flags.update(source.get("flags") or [])
+    for run in (data.get("runs") or {}).values():
+        flags.update(run.get("flags") or [])
+    return flags
+
+
+by_day: dict[date, list[Path]] = defaultdict(list)
 for path in retention_candidates(
-    root / "pcap", root / "raw", root / "qc-history", sys.argv[2]
+    root / "pcap", root / "raw", qc_history, sys.argv[2]
 ):
-    print(path)
+    by_day[datetime.strptime(path.name[:8], "%Y%m%d").date()].append(path)
+
+for day, files in sorted(by_day.items()):
+    flags = qc_flags(day)
+    if flags is None:
+        print(
+            f"retention: {day} has no fresh QC evidence; keeping captures raw",
+            file=sys.stderr,
+        )
+        continue
+    unexpected = sorted(flags - STRUCTURAL_FLAGS)
+    if unexpected:
+        print(
+            f"retention: {day} QC is not clean ({', '.join(unexpected)});"
+            " keeping captures raw",
+            file=sys.stderr,
+        )
+        continue
+    for path in files:
+        print(path)
 PY
 then
     rm -f "$retention_list"
@@ -121,15 +222,7 @@ for file in "${retention_files[@]}"; do
     fi
     compress_file "$file"
 done
-deleted=0
-for pattern in '*.pcap.zst' '*.pcap.gz'; do
-    while IFS= read -r -d '' file; do
-        rm -f "$file"
-        deleted=$((deleted + 1))
-    done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-        -maxdepth 1 -type f -name "$pattern" -mmin +2880 -print0)
-done
-echo "==> retention deleted $deleted compressed captures older than 48 h"
+echo "==> retention compressed ${#retention_files[@]} captures (kept, R62)"
 
 # Disk guard (ruling R27): do not start new merges when the lab volume is
 # nearly full; capture keeps running and a later run catches up.
@@ -403,12 +496,27 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+source_flags = {
+    flag
+    for source in report.get("sources", {}).values()
+    for flag in source.get("flags") or []
+}
+run_flags = {
+    flag
+    for run in report.get("runs", {}).values()
+    for flag in run.get("flags") or []
+}
 summary = {
     "checked_at": datetime.now(UTC).isoformat(),
     "runs": len(report.get("runs", {})),
     "flagged_runs": len(report.get("flagged_runs", [])),
     "duplicate_groups": len(report.get("duplicate_captures", [])),
     "flagged_sources": report.get("flagged_sources", []),
+    # The next day's retention sweep only compresses a day whose flags are all
+    # structural; the full set is recorded here so it needs no run directory.
+    "flags": sorted(
+        set(report.get("flags") or []) | source_flags | run_flags
+    ),
 }
 with Path(sys.argv[2]).open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(summary, sort_keys=True) + "\n")
@@ -420,6 +528,7 @@ print(
 PY
 
 # The processed day's captures are intentionally left untouched. The next
-# day's R34 sweep compresses them only after the whole day has replayed,
-# prepared and passed QC (see step 0); a partial-day run must never compress.
+# day's sweep compresses them only after the whole day has replayed, prepared
+# and passed a clean QC (see step 0); a partial or flagged day is never
+# compressed. Compressed captures are kept (R62), never deleted.
 echo "==> daily collection for $DAY complete"

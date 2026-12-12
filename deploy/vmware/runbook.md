@@ -55,32 +55,30 @@ sudo chmod 600 /etc/ndr/stream.env
 ba index `ndr-ml-detections`, `ndr-ml-alerts`, `ndr-ml-health`. Moi bien
 `NDR_*` trong `stream.env` deu ghi de file TOML (worker doc ca hai).
 
-### 3.1 Model bundle (`models-public/` bi gitignore, khong nam trong git clone)
+### 3.1 Model bundle (`models-lab-v3/` tu pipeline lab PVE)
 
-Worker chi chap nhan model co `calibration_source == "target"`, nen du model
-den tu `models-public` hay tu `ndr lab-train` tren workstation, **buoc 5
-(recalibrate tren benign cua mang dich) la bat buoc**. Copy bundle nguon sang
-VM truoc:
+Worker chi chap nhan model co `calibration_source == "target"`, nen bundle
+nguon tu pipeline lab-v3 **buoc 5 (recalibrate tren benign cua mang dich) la
+bat buoc**. Day la duong trien khai duy nhat.
 
-**Cach A** - workstation da train lab models:
-
-```bash
-# tren workstation
-uv run ndr lab-train --runs <benign-runs> --splits configs/lab-splits.json --out models-target-raw
-scp -r models-target-raw/. user@192.168.230.133:/opt/ndr/models-raw/
-ssh user@192.168.230.133 'cd /opt/ndr/models-raw && sha256sum -c SHA256SUMS'
-```
-
-**Cach B** - dung `models-public` lam baseline:
+Duong duy nhat: tao split manifest tu corpus roi train bundle `models-lab-v3`
+kem `SHA256SUMS`; copy sang VM, verify, roi moi recalibrate:
 
 ```bash
-# tren workstation
-scp -r models-public user@192.168.230.133:/opt/ndr/
-ssh user@192.168.230.133 'cd /opt/ndr/models-public && sha256sum -c SHA256SUMS'
+# tren may train (PVE/workstation), trong repo
+uv run ndr split-v3 --runs data/lab-v3 \
+  --variants configs/lab-v3-splits.json --out data/lab-v3/splits.json
+uv run ndr lab-train --runs data/lab-v3 \
+  --splits data/lab-v3/splits.json --out models-lab-v3
+
+tar -C . -czf models-lab-v3.tgz models-lab-v3
+scp models-lab-v3.tgz user@192.168.230.133:/opt/ndr/
+ssh user@192.168.230.133 'cd /opt/ndr && tar xzf models-lab-v3.tgz \
+  && rm -rf models-raw && mv models-lab-v3 models-raw \
+  && cd models-raw && sha256sum -c SHA256SUMS'
 ```
 
-Muc 5 doc tu `/opt/ndr/models-public/<key>` (cach B) hoac
-`/opt/ndr/models-raw/<key>` (cach A), ghi ra `/opt/ndr/models-target/<key>`,
+Muc 5 doc tu `/opt/ndr/models-raw/<key>`, ghi ra `/opt/ndr/models-target/<key>`,
 roi copy sang `/opt/ndr/models` (mount `/models` cua compose). Khong co bundle
 nguon thi recalibrate se `FileNotFoundError`; khong co `SHA256SUMS` dung thi
 worker tu choi khoi dong.
@@ -97,9 +95,9 @@ code, model duoc mount read-only tu `/opt/ndr/models`.
 
 ## 5. Benign 3 ngay va recalibrate (BAT BUOC tren moi duong)
 
-Worker tu choi model co `calibration_source != "target"`. Model tu
-`models-public` hay tu `ndr lab-train` deu phai qua `ndr recalibrate` tren
-benign cua mang dich; khong co duong nao bo qua buoc nay.
+Worker tu choi model co `calibration_source != "target"`. Model lab-v3 copy
+sang VM (muc 3.1) deu phai qua `ndr recalibrate` tren benign cua mang dich;
+khong co duong nao bo qua buoc nay.
 
 1. Thu >= 3 ngay benign. Zeek xoay vong moi gio
    (`/opt/zeek/logs/<YYYY-MM-DD>/conn.HH:MM:SS-HH:MM:SS.log.gz`), con
@@ -161,9 +159,11 @@ benign cua mang dich; khong co duong nao bo qua buoc nay.
 
    ```bash
    cd /opt/ndr/src
-   # SRC: /opt/ndr/models-public (cach B) hoac /opt/ndr/models-raw (cach A)
-   SRC=/opt/ndr/models-public
+   SRC=/opt/ndr/models-raw
+   # Bundle co the thieu detector (vd lab-v3 khong co malware); bo qua thu muc
+   # khong ton tai thay vi doi hoi du bay model.
    for key in anomaly scan brute malware beacon lateral dns; do
+     [ -d "$SRC/$key" ] || { echo "skip $key (not in bundle)"; continue; }
      uv run ndr recalibrate \
        --model "$SRC/$key" \
        --runs /opt/ndr/benign-runs/benign-day* \
@@ -294,14 +294,21 @@ curl -sS -k -u "elastic:$ELASTIC_PASSWORD" \
 
 Rule da ton tai (HTTP 409) thi PUT cung endpoint. Rule query
 `ndr.risk >= 60` tren `ndr-ml-alerts` (alert doc luu `ndr.risk`, khong co
-truong top-level `risk`), interval/throttle 1 phut, lookback 5 phut. Rule mang
-tag `ndr-alert-only` (khong phai tag auto-block): `response.py` chi fetch alert
-co mot trong ba tag `ndr-auto-block`, `ndr-auto-block-dst`, `ndr-alert-only`,
-nen thieu tag nay thi khong playbook nao (ke ca alert-only) chay.
+truong top-level `risk`), interval/throttle 1 phut, lookback 5 phut, va
+`timestamp_override = event.ingested`: rule dung thoi diem nap alert thay vi
+`@timestamp` cua alert. Worker phai ghi `event.ingested` vao alert doc
+(`ndr/stream/sink.py::alert_doc`); document chua co truong nay thi Kibana quay
+lai `@timestamp`, rule van chay nhung thoi diem co the tre hon.
 
-Bon playbook trong muc 9 khop theo `rule_id`, nen rule tong
-`ndr-ml-high-risk` chua du. Tao them bon rule theo kich ban (cung payload,
-loc `ndr.scenario`, van alert-only):
+**Chon mot che do rule, khong tao dong thoi.** Mac dinh chi tao rule tong
+`ndr-ml-high-risk`; no mang tag `ndr-alert-only` (khong phai tag auto-block):
+`response.py` chi fetch alert co mot trong ba tag `ndr-auto-block`,
+`ndr-auto-block-dst`, `ndr-alert-only`, nen thieu tag nay thi khong playbook
+nao (ke ca alert-only) chay.
+
+Bon rule theo kich ban chi tao khi da bat playbook opt-in o muc 9 (playbook
+khop theo `rule_id`); khi do **xoa rule tong truoc** de alert khong nhan doi.
+Cung payload, loc `ndr.scenario`, van alert-only:
 
 ```bash
 while IFS=: read -r id scenario name; do
@@ -333,9 +340,18 @@ variant opt-in o muc 9:
 # roi PUT /api/detection_engine/rules (kem "id" cua rule da tao).
 ```
 
-Heartbeat: tao them mot Kibana **stack rule** (khong phai Detection Engine)
-tren index `ndr-ml-health`, dieu kien `count < 1` trong 5 phut gan nhat de bao
-khi worker mat heartbeat (spec §6). Rule Detection Engine o tren chi lo alert.
+Heartbeat: file `kibana-rule-ndr-ml-health.json` la payload Kibana Alerting
+(`.index-threshold`, khong phai Detection Engine) cho index `ndr-ml-health`:
+`count < 1` tren cua so 5 phut theo `@timestamp`, schedule 1 phut - bao khi
+worker mat heartbeat (spec §6). POST vao endpoint alerting:
+
+```bash
+curl -sS -k -u "elastic:$ELASTIC_PASSWORD" \
+  -H 'kbn-xsrf: true' \
+  -H 'Content-Type: application/json' \
+  -X POST https://192.168.230.131:5601/api/alerting/rule \
+  --data-binary @kibana-rule-ndr-ml-health.json | jq '{id, name, enabled}'
+```
 
 ## 9. Them playbook response (mac dinh: khong lam gi)
 
@@ -351,7 +367,9 @@ khong isolate bat cu thu gi.
 Khoi dau nen nang query len `ndr.risk >= 80`, chi ha ve 60 khi da tin cay.
 
 Khong co playbook cho dns_tunneling: alert DNS khong khop playbook nao nen
-luon alert_only, resolver noi bo `10.77.0.30` khong bao gio bi block.
+luon alert_only. Resolver noi bo cua mang dich (VMware `192.168.85.2`) da nam
+trong `WHITELIST_IPS` nen khong bao gio bi block; chi lab PVE moi phai them
+resolver `10.77.0.30` (xem muc 9, buoc 4).
 
 ### Bat blocking (opt-in, chi khi thuc su can)
 
@@ -365,13 +383,15 @@ kieu theo nguon tan cong:
 | `lateral-endpoint` | LAN (bi whitelist) | `alert_only` | `BlockPeerIP` (endpoint victim) | `ndr-alert-only` |
 | `c2-block` | dich C2/exfil | `blocked` | `Isolate` | `ndr-auto-block-dst` |
 
-- WAN source: `decide()` chi block khi source ngoai `WHITELIST_IPS/NETS`.
-- LAN source (`192.168.217.0/24`) luon bi `decide()` tra alert_only o
-  pfSense, nen hai example LAN theo dung pattern `lan-scan` cua teammate:
-  endpoint victim chan IP nguon qua inventory.
-- c2: action `Isolate`, KHONG co `source_ip`; asset duoc chon theo
-  `source_ip` (may nhiem). `response.py` block dich qua tag
-  `ndr-auto-block-dst`.
+- WAN source (`192.168.85.x`): `decide()` chi block khi source ngoai
+  `WHITELIST_IPS/NETS`; playbook `blocked` + `direction = "source"`, tag
+  `ndr-auto-block`.
+- LAN endpoint (`192.168.217.0/24` bi whitelist nen pfSense luon tra
+  alert_only): playbook `alert_only`, `asset` inventory, **khong co
+  `direction`**; tag `ndr-alert-only`; `cases_worker` cho endpoint (victim)
+  chan IP nguon.
+- c2/exfil destination: `Isolate` + `direction = "destination"`, **khong co
+  `source_ip`** va khong co `asset`; tag `ndr-auto-block-dst`.
 
 1. Backup policy, roi copy DUNG entry can bat vao
    `/etc/ndr/response-policy.toml`. Khong append ca file neu policy da co entry
@@ -381,15 +401,17 @@ kieu theo nguon tan cong:
    ```bash
    sudo cp /etc/ndr/response-policy.toml /etc/ndr/response-policy.toml.bak
    ```
-2. Voi `BlockPeerIP` (ba example source): dien `source_ip` co dinh theo
+2. Voi `BlockPeerIP` (WAN + hai LAN endpoint): dien `source_ip` co dinh theo
    inventory + `asset` co trong `[assets.*]` (asset phai cho phep action).
-   `c2-block` khong co `source_ip`.
+   WAN co `direction = "source"`, LAN endpoint khong co `direction`.
+   `c2-block` (action `Isolate`) khong co `source_ip` lan `asset`.
 3. Gan tag vao rule Kibana tuong ung theo bang tren. Khong co tag thi
    `response.py` van alert_only du playbook la `blocked`.
-4. Voi c2 block dich: them `10.77.0.30` vao `WHITELIST_IPS` cua
-   `response/response.py` truoc khi bat. `decide_dst` co ton trong
-   `WHITELIST_IPS`/`WHITELIST_NETS` (`response.py:57-76,138`); thieu muc nay
-   thi alert DNS/C2 gop co the chan resolver khi no nam trong
+4. Resolver VMware `192.168.85.2` da nam trong `WHITELIST_IPS` cua
+   `response/response.py`, khong phai them. Chi khi chay lab PVE moi them
+   resolver lab `10.77.0.30` vao `WHITELIST_IPS` truoc khi bat C2. `decide_dst`
+   co ton trong `WHITELIST_IPS`/`WHITELIST_NETS` (`response.py:57-76,138`);
+   thieu muc nay thi alert DNS/C2 gop co the chan resolver khi no nam trong
    `destination.ip`. Tuyet doi khong bat blocking cho dns_tunneling.
 5. Giu `max_age = 180`, roi restart:
 
@@ -421,8 +443,10 @@ curl -sS -k -u "elastic:$ELASTIC_PASSWORD" \
 
 - `_cat/indices/ndr-ml-*` phai co du ba index.
 - Heartbeat moi nhat < 60 s, `rebuild_ok = true`, `model_versions` du detector.
-- Kibana: rule `ndr-ml-high-risk` bat, lan chay gan nhat thanh cong; chay mot
-  test alert (benign + tan cong thu) va xac nhan `ndr.risk` co trong document.
+- Kibana: rule `ndr-ml-high-risk` (hoac bo bon rule theo kich ban, khong ca
+  hai) bat, lan chay gan nhat thanh cong; rule `NDR - ML heartbeat missing`
+  bat; chay mot test alert (benign + tan cong thu) va xac nhan `ndr.risk` co
+  trong document.
 - Redis: `ndr:processing` khong tang lien tuc (neu tang, xem log worker/ES).
 
 ## 11. Rollback
@@ -450,6 +474,15 @@ for id in $(curl -sS -k -u "elastic:$ELASTIC_PASSWORD" \
   | jq -r '.data[] | select(.rule_id | startswith("ndr-ml-")) | .rule_id'); do
   curl -sS -k -u "elastic:$ELASTIC_PASSWORD" -X DELETE \
     "https://192.168.230.131:5601/api/detection_engine/rules?rule_id=$id" \
+    -H 'kbn-xsrf: true'
+done
+
+# 4b) Xoa rule Alerting heartbeat (tag ndr-ml)
+for id in $(curl -sS -k -u "elastic:$ELASTIC_PASSWORD" \
+  "https://192.168.230.131:5601/api/alerting/rules/_find?per_page=100" \
+  | jq -r '.data[] | select((.tags // []) | index("ndr-ml")) | .id'); do
+  curl -sS -k -u "elastic:$ELASTIC_PASSWORD" -X DELETE \
+    "https://192.168.230.131:5601/api/alerting/rule/$id" \
     -H 'kbn-xsrf: true'
 done
 

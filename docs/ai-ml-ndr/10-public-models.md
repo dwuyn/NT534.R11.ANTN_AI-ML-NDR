@@ -90,30 +90,20 @@ resolver/forwarder, không phải tunneling. Chi tiết theo variant:
 
 ## 4. Triển khai
 
-```bash
-# 1) Recalibrate trên benign của mạng đích (cùng feature set)
-uv run ndr recalibrate \
-  --model models-public/<model-key> \
-  --runs <benign run dirs của mạng đích> \
-  --out models-target/<model-key> \
-  --fp-budget <F>
+Giai đoạn lab-v3 **không triển khai `models-public/`** — đây là quyết định
+chính sách (model triển khai là bundle `models-lab-v3` train trên corpus lab),
+không phải vì mọi model public đều lệch version: `anomaly` (v0.3.1) và
+`malware` (v0.8.0) hiện khớp `feature_set_version`, còn `beacon`, `brute`,
+`dns`, `lateral`, `scan` lệch nên `ndr recalibrate` từ chối. Đường triển khai
+duy nhất là bundle `models-lab-v3/` (kèm `SHA256SUMS`) copy sang ML VM, verify
+sums, rồi `ndr recalibrate` trên benign mạng đích — xem runbook
+`deploy/vmware/runbook.md` và [`11-lab-ml.md`](./11-lab-ml.md) §6.3/§9.
 
-# 2) Infer với model đã recalibrate
-uv run ndr infer --runs <run dirs> --models models-target --workdir <out>
-```
+`models-public/` chỉ giữ để so sánh/kiểm tra feature; mọi số trong tài liệu này
+là calibration public, không phải ngưỡng triển khai.
 
-- `ndr recalibrate` refit calibrator trên benign đích; **D2** còn dựng lại
-  `baseline.json` (first-contact/θ0 và known destinations từ một phần ba run benign
-  đích đầu, calibration trên phần còn lại; cần **≥ 2 run benign đích**), **D5** dựng
-  lại `popularity.json` (allowlist) từ benign đích. Các detector khác giữ baseline
-  public.
 - Chạy đủ benign trước, kiểm tra `alerts.jsonl`/FP trên benign, rồi mới bật inference
   thường xuyên; D8 dedup alert-level là con số FP/ngày chính thức.
-- `models-public/` ghi `calibration_source="public"`; card mỗi model lặp lại cảnh báo
-  recalibrate.
-- **Giai đoạn lab-v3, `models-public/` không phải đường triển khai**: model triển khai là hai
-  thành phần train trên lab PVE và recalibrate trên benign mạng đích
-  ([`11-lab-ml.md`](./11-lab-ml.md)); public chỉ giữ để so sánh/kiểm tra feature.
 
 ## 5. Hạn chế
 

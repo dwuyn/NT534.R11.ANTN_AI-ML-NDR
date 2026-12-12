@@ -133,6 +133,9 @@ def test_kibana_rule_matches_detection_engine_payload():
     assert rule["interval"] == "1m"
     assert rule["from"] == "now-5m"
     assert rule["throttle"] == "1m"
+    # The alert doc must carry ``event.ingested`` (lane stream) or Kibana
+    # falls back to the alert's own ``@timestamp``.
+    assert rule["timestamp_override"] == "event.ingested"
     assert rule["enabled"] is True
     assert rule["max_signals"] == 100
     assert rule["actions"] == []
@@ -147,6 +150,33 @@ def test_kibana_rule_matches_detection_engine_payload():
     # Blocking is an explicit opt-in: the default rule is alert-only.
     assert "ndr-alert-only" in rule["tags"]
     assert not {"ndr-auto-block", "ndr-auto-block-dst"} & set(rule["tags"])
+
+
+def test_health_rule_alerts_when_heartbeat_is_missing():
+    rule = _json("kibana-rule-ndr-ml-health.json")
+    # The alerting API accepts exactly these top-level keys; ``description`` is
+    # a Detection Engine field and makes the POST fail.
+    assert set(rule) == {
+        "name",
+        "enabled",
+        "consumer",
+        "tags",
+        "schedule",
+        "actions",
+        "rule_type_id",
+        "params",
+    }
+    assert rule["rule_type_id"] == ".index-threshold"
+    params = rule["params"]
+    assert params["index"] == ["ndr-ml-health"]
+    assert params["timeField"] == "@timestamp"
+    assert params["aggType"] == "count"
+    assert params["timeWindowSize"] == 5
+    assert params["timeWindowUnit"] == "m"
+    assert params["thresholdComparator"] == "<"
+    assert params["threshold"] == [1]
+    assert rule["schedule"]["interval"] == "1m"
+    assert rule["enabled"] is True
 
 
 def _matching_playbooks(policy: dict, event: dict) -> list[str]:
@@ -264,3 +294,25 @@ def test_runbook_recalibrates_before_starting_worker():
     assert "DOCKER-USER" in text
     assert "0.0.0.0" not in text
     assert "Bo qua muc nay" not in text
+
+
+def test_runbook_has_one_model_source_and_the_real_resolver():
+    text = (DEPLOY / "runbook.md").read_text(encoding="utf-8")
+    # One path: split-v3 from the variant map, then lab-train from the
+    # generated RunSplit manifest, then recalibrate on target benign.
+    assert "models-lab-v3" in text
+    assert "ndr split-v3 --runs data/lab-v3" in text
+    assert "--variants configs/lab-v3-splits.json --out data/lab-v3/splits.json" in text
+    assert "lab-train --runs data/lab-v3" in text
+    assert "--splits data/lab-v3/splits.json" in text
+    assert "configs/lab-v3-splits.json" in text
+    assert "models-public" not in text
+    assert "lab-splits.json" not in text
+    assert "models-raw" in text
+    # VMware resolver is already whitelisted; 10.77.0.30 belongs to the PVE
+    # lab only.
+    assert "192.168.85.2" in text
+    assert "heartbeat" in text.lower()
+    assert "kibana-rule-ndr-ml-health.json" in text
+    # Either the general rule or the four scenario rules, never both.
+    assert "khong tao dong thoi" in text.lower()
