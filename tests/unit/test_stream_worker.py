@@ -566,6 +566,20 @@ def _ecs_ssh(index: int) -> dict:
     }
 
 
+def _ecs_eve(index: int, kind: str = "flow") -> dict:
+    """An ECS Suricata document: family eve, but only nested ``event_type``."""
+
+    return {
+        "_source": {
+            "@timestamp": f"2026-12-12T10:00:{index:02d}Z",
+            "event": {"dataset": "suricata.eve", "module": "suricata"},
+            "suricata": {"eve": {"event_type": kind}},
+            "source": {"ip": "10.0.0.1"},
+            "destination": {"ip": "10.0.0.2"},
+        }
+    }
+
+
 def _raw_conn(index: int) -> dict:
     return {
         "_source": {
@@ -650,6 +664,54 @@ def test_rebuild_skips_ecs_shaped_documents_without_raising(
     warnings = [record.message for record in caplog.records]
     assert any("rebuild_ok=false" in message for message in warnings)
     assert any("ECS-shaped" in message for message in warnings)
+
+
+def test_rebuild_aborts_on_a_page_of_ecs_conn_and_eve_documents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ndr.stream.worker import _rebuild_events
+
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    page = [_ecs_conn(index) for index in range(1, 5)] + [
+        _ecs_eve(index) for index in range(5, 11)
+    ]
+    _stub_rebuild_search(monkeypatch, page)
+
+    events, ok, skipped = _rebuild_events(
+        _rebuild_config(tmp_path, root),
+        now=datetime(2026, 12, 12, 10, 5, tzinfo=UTC).timestamp(),
+    )
+
+    assert events == []
+    assert ok is False
+    assert skipped == 10
+
+
+def test_rebuild_aborts_when_ecs_alerts_are_most_consumed_documents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ndr.stream.worker import _rebuild_events
+
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    page = (
+        [_ecs_conn(index) for index in range(1, 5)]
+        + [_ecs_ssh(index) for index in range(5, 9)]
+        + [_ecs_eve(9, "alert"), _ecs_eve(10, "alert")]
+    )
+    _stub_rebuild_search(monkeypatch, page)
+
+    events, ok, skipped = _rebuild_events(
+        _rebuild_config(tmp_path, root),
+        now=datetime(2026, 12, 12, 10, 5, tzinfo=UTC).timestamp(),
+    )
+
+    assert events == []
+    assert ok is False
+    assert skipped == 10
 
 
 def test_rebuild_keeps_raw_documents_from_a_mixed_page(

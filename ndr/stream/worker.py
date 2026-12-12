@@ -1257,6 +1257,18 @@ _REBUILD_VALIDATORS: dict[str, Callable[[dict[str, Any]], object | None]] = {
 #: ``eve`` family only contributes its alerts.
 _CONSUMED_FAMILIES: frozenset[str] = frozenset(LOG_FILES) - {"other"}
 
+#: Top-level raw fields that identify a consumed family's record.  ECS
+#: Filebeat documents carry these nested (``suricata.eve.event_type``,
+#: ``zeek.notice.note``), so a parser that returns ``None`` for a document
+#: missing them is a shape failure, not ordinary unconsumed traffic.
+_SHAPE_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
+    "conn": ("uid", "ts"),
+    "dns": ("uid", "ts"),
+    "ssh": ("uid", "ts"),
+    "notice": ("note",),
+    "eve": ("event_type",),
+}
+
 _SHAPE_VALID = "valid"
 _SHAPE_UNCONSUMED = "unconsumed"
 _SHAPE_MALFORMED = "malformed"
@@ -1268,8 +1280,10 @@ def _classify_shape(event: dict[str, Any]) -> str:
     ``valid`` records belong to a consumed family and pass its live parser.
     ``unconsumed`` records are raw logs no detector reads — ``other`` Zeek
     families and non-alert eve flows — so they are skipped silently and never
-    count against the rebuild page rule.  ``malformed`` records belong to a
-    consumed family but its parser rejects them; only those are shape
+    count against the rebuild page rule.  ``malformed`` records claim a
+    consumed family but their record is not raw-shaped — the parser rejects
+    it, or its identifying top-level field is missing (ECS ``source.ip`` docs
+    and ``suricata.eve.event_type``-only documents); only those are shape
     failures, and they are the ones that would poison scoring.
     """
 
@@ -1279,12 +1293,16 @@ def _classify_shape(event: dict[str, Any]) -> str:
     validator = _REBUILD_VALIDATORS.get(family)
     if validator is None:
         return _SHAPE_UNCONSUMED
+    required = _SHAPE_IDENTITY_FIELDS.get(family, ())
+    if any(name not in event for name in required):
+        return _SHAPE_MALFORMED
     try:
         record = validator(event)
     except (TypeError, ValueError):
         return _SHAPE_MALFORMED
     if record is None:
-        # parse_notice/parse_alert return None for records no detector reads.
+        # parse_notice/parse_alert return None for raw records no detector
+        # reads (a notice without a source, a non-alert eve flow).
         return _SHAPE_UNCONSUMED
     return _SHAPE_VALID
 
@@ -1384,40 +1402,46 @@ def _rebuild_events(
             if not isinstance(hits, list) or not hits:
                 break
             page_failed = 0
+            page_consumed = 0
             for hit in hits:
                 source = hit.get("_source") if isinstance(hit, dict) else None
                 if not isinstance(source, dict):
                     page_failed += 1
+                    page_consumed += 1
                     skipped_shape += 1
                     continue
                 try:
                     event = normalize_event(dict(source))
                 except ValueError:
                     page_failed += 1
+                    page_consumed += 1
                     skipped_shape += 1
                     continue
                 shape = _classify_shape(event)
                 if shape == _SHAPE_MALFORMED:
                     page_failed += 1
+                    page_consumed += 1
                     skipped_shape += 1
                     continue
                 if shape != _SHAPE_VALID:
-                    # Raw logs no detector reads cost nothing; only malformed
-                    # records of a consumed family are counted.
+                    # Raw logs no detector reads cost nothing and stay out of
+                    # the ratio; only consumed-family documents define it.
                     continue
+                page_consumed += 1
                 events.append(event)
-            if page_failed * 2 > len(hits):
+            if page_consumed and page_failed * 2 > page_consumed:
                 shape_failed = True
                 logger.warning(
-                    "rebuild_ok=false: %d of %d documents in one page failed "
-                    "raw-shape validation (rebuild_skipped_shape=%d); the "
-                    "queried indices are likely ECS-shaped — Filebeat's "
-                    "zeek/suricata modules write source.ip/zeek.session_id "
+                    "rebuild_ok=false: %d of %d consumed-family documents in "
+                    "one page failed raw-shape validation "
+                    "(rebuild_skipped_shape=%d); the queried indices are "
+                    "likely ECS-shaped — Filebeat's zeek/suricata modules "
+                    "write source.ip/zeek.session_id and nest event_type "
                     "instead of uid/ts/proto/id.*. Keeping the %d validated "
                     "records read so far; fix the index that feeds the "
                     "rebuild, not the worker.",
                     page_failed,
-                    len(hits),
+                    page_consumed,
                     skipped_shape,
                     len(events),
                 )
