@@ -127,7 +127,7 @@ _HEARTBEAT_SEC = 60.0
 _BLOCK_TIMEOUT_SEC = 1.0
 _SCORING_BACKOFF_SEC = 2.0
 _REBUILD_PAGE_SIZE = 10_000
-_REPLAY_RETRY_SEC = 30.0
+_REPLAY_RETRY_SEC = 5.0
 _BEACON_LEVEL_BY_WINDOW = {
     window_sec: level for level, window_sec in BEACON_LEVELS.items()
 }
@@ -1184,15 +1184,22 @@ def _rebuild_events(
                 break
             if not isinstance(response, dict):
                 failed = True
-                raise RuntimeError(
-                    "state rebuild search returned "
-                    f"{type(response).__name__}: {body[:200]!r}"
+                logger.warning(
+                    "state rebuild stopped early: search response was %s: %r",
+                    type(response).__name__,
+                    body[:200],
                 )
+                break
             ok = True
             refreshed = response.get("pit_id")
             if isinstance(refreshed, str) and refreshed:
                 pit = refreshed
-            hits = response.get("hits", {}).get("hits", [])
+            hits_block = response.get("hits")
+            hits = (
+                hits_block.get("hits", [])
+                if isinstance(hits_block, dict)
+                else []
+            )
             if not isinstance(hits, list) or not hits:
                 break
             for hit in hits:
@@ -1343,6 +1350,7 @@ def run_worker(
                 logger.warning(
                     "processing_list scan attempt %d failed: %s", attempt, exc
                 )
+                heartbeat(time.time())
                 if stop.is_set():
                     return False
                 stop.wait(_REPLAY_RETRY_SEC)
@@ -1363,8 +1371,6 @@ def run_worker(
                     attempt,
                 )
             return True
-
-    scan_processing_list()
 
     last_heartbeat = 0.0
     recent: deque[DetectionEvent] = deque()
@@ -1469,6 +1475,9 @@ def run_worker(
             # Rebuilt duplicate or a long-connection feature-only arrival:
             # handled, no future batch depends on it.
             discard(value)
+
+    heartbeat(time.time(), force=True)
+    scan_processing_list()
 
     try:
         while not stop.is_set():

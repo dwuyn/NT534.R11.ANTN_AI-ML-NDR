@@ -1033,6 +1033,9 @@ def test_processing_list_scan_retries_until_redis_answers(
         "ndr.stream.worker.score_snapshots",
         lambda detector, input_dir, model_dir, out_path: [],
     )
+    from ndr.stream import worker as worker_module
+
+    assert worker_module._REPLAY_RETRY_SEC == 5.0
     monkeypatch.setattr("ndr.stream.worker._REPLAY_RETRY_SEC", 0.0)
     moment = math.floor(time.time() / 60) * 60.0
     seed = [normalize_event(_conn(moment - 600, "C1"))]
@@ -1054,6 +1057,7 @@ def test_processing_list_scan_retries_until_redis_answers(
         )
 
     assert client.lrange_calls == 3
+    assert sink.heartbeats, "the retry loop must keep the heartbeat alive"
     assert any(
         "attempt 3" in record.message for record in caplog.records
     )
@@ -1064,7 +1068,7 @@ def test_processing_list_scan_retries_until_redis_answers(
     assert '"NEW"' in text
 
 
-def test_rebuild_rejects_a_non_object_search_response(
+def test_rebuild_degrades_on_a_non_object_search_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ndr.stream.worker import _rebuild_events
@@ -1072,11 +1076,29 @@ def test_rebuild_rejects_a_non_object_search_response(
     root = tmp_path / "models"
     _write_model(root)
     _write_checksums(root)
+    monkeypatch.setattr("ndr.stream.worker._REBUILD_PAGE_SIZE", 2)
     deleted: list[bytes] = []
+    searches = {"count": 0}
+
+    def conn(ts: float, uid: str) -> dict:
+        return {
+            "_source": {
+                "ts": ts,
+                "uid": uid,
+                "id": {"orig_h": "10.0.0.1", "resp_h": "10.0.0.2"},
+                "proto": "tcp",
+            },
+            "sort": [ts, uid],
+        }
 
     def fake_post(config, path, payload):
         if path.endswith("/_pit?keep_alive=1m"):
             return json.dumps({"id": "pit-1"}).encode("utf-8")
+        searches["count"] += 1
+        if searches["count"] == 1:
+            return json.dumps(
+                {"hits": {"hits": [conn(10.0, "C1"), conn(20.0, "C2")]}}
+            ).encode("utf-8")
         return b"[]"
 
     def fake_delete(config, path, payload):
@@ -1086,10 +1108,11 @@ def test_rebuild_rejects_a_non_object_search_response(
     monkeypatch.setattr("ndr.stream.worker.post_json", fake_post)
     monkeypatch.setattr("ndr.stream.worker.delete_json", fake_delete)
 
-    with pytest.raises(RuntimeError, match="state rebuild search returned"):
-        _rebuild_events(
-            _rebuild_config(tmp_path, root),
-            now=datetime(2026, 12, 12, 10, 5, tzinfo=UTC).timestamp(),
-        )
+    events, ok = _rebuild_events(
+        _rebuild_config(tmp_path, root),
+        now=datetime(2026, 12, 12, 10, 5, tzinfo=UTC).timestamp(),
+    )
 
+    assert ok is False
+    assert [event["uid"] for event in events] == ["C1", "C2"]
     assert deleted == [json.dumps({"id": "pit-1"}).encode("utf-8")]
