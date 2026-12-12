@@ -55,7 +55,7 @@ tcpdump -i vmbr1 -Q in -s 0 -U -w "$CAPTURE/internal/%Y%m%dT%H%M%S.pcap" \
     "src net $LAN and dst net $LAN" &
 INTERNAL_PID=$!
 tcpdump -i vmbr1 -s 0 -U -w "$CAPTURE/external/%Y%m%dT%H%M%S.pcap" \
-    "not (src net $LAN and dst net $LAN)" &
+    "not (src net $LAN and dst net $LAN) or src host 10.77.0.1" &
 EXTERNAL_PID=$!
 sleep 2
 

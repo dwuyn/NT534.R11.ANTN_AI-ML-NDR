@@ -78,6 +78,16 @@ def test_load_valid_manifest_sorted(tmp_path: Path) -> None:
     assert runs[2].expected_detection == ["D3"]
 
 
+def test_manifest_accepts_lateral_movement_d6(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "manifest.json",
+        [_item("lateral", "lateral_movement", expected=["D6"])],
+    )
+    runs = load_lab_manifest(path)
+    assert runs[0].scenario == "lateral_movement"
+    assert runs[0].expected_detection == ["D6"]
+
+
 @pytest.mark.parametrize(
     ("item", "message"),
     [

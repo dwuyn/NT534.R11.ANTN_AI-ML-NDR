@@ -278,9 +278,11 @@ fi
 # --------------------------------------------------------------------------
 # ET Open snapshot (one network-enabled suricata-update run)
 # --------------------------------------------------------------------------
-RULES_DATE=${RULES_DATE:-$(date +%Y%m%d)}
+RULES_DATE=${RULES_DATE:-$(cat "$RULES_REGISTRY/pinned" 2>/dev/null || date +%Y%m%d)}
 RULES_DIR="$RULES_REGISTRY/$RULES_DATE"
-if [ ! -s "$RULES_DIR/suricata.rules" ]; then
+if [ -s "$RULES_DIR/suricata.rules" ]; then
+    log "reusing pinned ET Open snapshot $RULES_DATE"
+else
     log "fetching ET Open rules snapshot into $RULES_DIR"
     install -d -m 0775 "$RULES_DIR"
     chown 100000:100000 "$RULES_DIR"

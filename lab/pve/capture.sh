@@ -14,7 +14,11 @@ set -euo pipefail
 ROOT=${NDR_PCAP_ROOT:-/mnt/hdd-other/ndr-lab/pcap}
 LAN="10.77.0.0/24"
 INTERNAL_FILTER="src net $LAN and dst net $LAN"
-EXTERNAL_FILTER="not (src net $LAN and dst net $LAN)"
+# Everything received/sent on vmbr1 that the internal stream does not already
+# hold, plus host->guest traffic: 10.77.0.1 is the routed gateway, so its
+# replies to guests are egress and are not captured by the internal -Q in
+# stream. Guest->gateway stays in the internal stream (ingress, no duplicate).
+EXTERNAL_FILTER="not (src net $LAN and dst net $LAN) or src host 10.77.0.1"
 
 mkdir -p "$ROOT/internal" "$ROOT/external"
 
