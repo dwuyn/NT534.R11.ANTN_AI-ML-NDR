@@ -1,19 +1,30 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import json
+from pathlib import Path
 
 import joblib
 import numpy as np
 import pytest
+from two_component_helpers import (
+    BASE_TS,
+    RESOLVER,
+    build_training_corpus,
+    run_snapshots,
+    train_detector_fixture,
+    write_run,
+)
 
+from ndr.brute.train import BRUTE_MIN_EVENTS, train_brute
+from ndr.dns.train import DNS_MIN_EVENTS, train_dns_heuristic
 from ndr.features.beacon import BEACON_FEATURE_NAMES
 from ndr.features.brute import BRUTE_FEATURE_NAMES
+from ndr.features.calibration import BenignCalibrator
 from ndr.features.dns import DNS_FEATURE_NAMES
 from ndr.features.lateral import LATERAL_FEATURE_NAMES
 from ndr.features.scan import SCAN_FEATURE_NAMES
-from ndr.lab import LAB_RESOLVERS, train_lab_models
+from ndr.lab import LAB_RESOLVERS, train_lab_detector, train_lab_models
+from ndr.splits import RunSplit
 from ndr.two_component import (
     IFOREST_FILE,
     SUPERVISED_FILE,
@@ -22,16 +33,6 @@ from ndr.two_component import (
     score_two_component_all_levels,
     snapshots_for_run,
     two_component_p_values,
-)
-from ndr.features.calibration import BenignCalibrator
-
-from two_component_helpers import (
-    BASE_TS,
-    RESOLVER,
-    build_training_corpus,
-    run_snapshots,
-    train_detector_fixture,
-    write_run,
 )
 
 FULL_FEATURES = {
@@ -108,6 +109,22 @@ def test_d7_calibration_excludes_guard_failing_windows(tmp_path: Path) -> None:
     assert guard is not None
     assert guard({"unique_subdomains": 5.0}) is False
     assert guard({"unique_subdomains": 10.0}) is True
+
+
+def test_lab_d7_guard_follows_its_lowered_min_events(tmp_path: Path) -> None:
+    meta = train_detector_fixture(tmp_path, detector="D7")
+
+    assert meta.training["min_events"] == 3
+    assert meta.calibration["guard_eligible_windows"] > 0
+    lab_guard = calibration_guard(
+        "D7", min_events=meta.training["min_events"]
+    )
+    assert lab_guard is not None
+    assert lab_guard({"unique_subdomains": 3.0}) is True
+    assert lab_guard({"unique_subdomains": 2.0}) is False
+    public_guard = calibration_guard("D7")
+    assert public_guard is not None
+    assert public_guard({"unique_subdomains": 3.0}) is False
 
 
 def test_d6_trains_and_reloads(tmp_path: Path) -> None:
@@ -349,3 +366,80 @@ def test_legacy_scorers_refuse_two_component_dirs(
             model_dir=tmp_path,
             out_path=tmp_path / "out.jsonl",
         )
+
+
+@pytest.mark.parametrize(
+    ("detector", "min_events", "step"),
+    [("D3", 1, 240.0), ("D7", 3, 120.0)],
+)
+def test_lab_training_uses_its_lowered_min_events(
+    tmp_path: Path, detector: str, min_events: int, step: float
+) -> None:
+    runs = tmp_path / "runs"
+    benign = [
+        write_run(
+            runs,
+            f"{detector}-bt{index}",
+            detector,
+            kind="benign",
+            variant="browsing",
+            start=BASE_TS + index * 40000,
+            duration=10800.0,
+            step=step,
+        )
+        for index in range(2)
+    ]
+    attacks = [
+        write_run(
+            runs,
+            f"{detector}-at{index}",
+            detector,
+            kind="attack",
+            variant=f"variant-{index}",
+            start=BASE_TS + 200000 + index * 40000,
+            duration=3600.0,
+            attack=True,
+        )
+        for index in range(2)
+    ]
+    calibration = [
+        write_run(
+            runs,
+            f"{detector}-bc{index}",
+            detector,
+            kind="benign",
+            variant="browsing",
+            start=BASE_TS + 400000 + index * 40000,
+            duration=10800.0,
+            step=step,
+        )
+        for index in range(2)
+    ]
+    split = RunSplit(train=benign + attacks, calibration=calibration, report=[])
+
+    meta = train_lab_detector(
+        detector, split, tmp_path, fp_budget_per_day=1000.0
+    )
+
+    assert meta.training["min_events"] == min_events
+    assert meta.training["calibration_windows"] > 0
+    assert snapshots_for_run(detector, tmp_path, calibration[0])
+
+
+@pytest.mark.parametrize(
+    ("detector", "trainer", "default"),
+    [
+        ("D3", train_brute, BRUTE_MIN_EVENTS),
+        ("D7", train_dns_heuristic, DNS_MIN_EVENTS),
+    ],
+)
+def test_public_trainers_keep_their_min_events(
+    tmp_path: Path, detector: str, trainer, default: int
+) -> None:
+    runs = tmp_path / "runs"
+    benign, attacks, calibration = build_training_corpus(runs, detector)
+    split = RunSplit(train=benign + attacks, calibration=calibration, report=[])
+
+    meta = trainer(split, tmp_path / "public")
+
+    assert meta.training["min_events"] == default

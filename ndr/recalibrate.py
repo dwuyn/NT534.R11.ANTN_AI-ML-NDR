@@ -680,7 +680,9 @@ def _recalibrate_d7(
         )
     records = [run for run, _ in runs]
     guard_snapshots = [
-        snapshot for snapshot in snapshots if dns_guard(snapshot.features)
+        snapshot
+        for snapshot in snapshots
+        if dns_guard(snapshot.features, min_unique=min_events)
     ]
     if not guard_snapshots:
         raise InsufficientBenignWindows(
@@ -782,7 +784,9 @@ def _recalibrate_two_component(
         )
         save_profile(popularity, out_dir / "popularity.json")
 
-    guard = calibration_guard(detector)
+    guard = calibration_guard(
+        detector, min_events=metadata.training.get("min_events")
+    )
     levels = component_levels(detector)
     calibration_levels: dict[str, dict] = {}
     thresholds: dict[str, float] = {}

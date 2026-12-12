@@ -9,11 +9,12 @@ import pytest
 
 from ndr.labgen import benign
 from ndr.labgen.benign import (
+    BUSINESS,
     LAB_GATEWAY,
-    SSH_PASSWORD_ENV,
-    SSH_USER,
     LAB_GUESTS,
     PROFILES,
+    SSH_PASSWORD_ENV,
+    SSH_USER,
     BenignAction,
     action_argv,
     plan_day,
@@ -36,6 +37,50 @@ def test_plan_day_contains_hard_negatives():
 def test_plan_day_is_seeded_and_bounded():
     assert plan_day("victim", day_start=0.0, seed=3) == plan_day("victim", day_start=0.0, seed=3)
     assert all(0 <= a.start_offset < 86400 for a in plan_day("victim", day_start=0.0, seed=3))
+
+
+def test_client_plan_adds_smb_and_ssh_admin_hard_negative_rates():
+    for seed in (3, 7):
+        actions = plan_day("client", day_start=0.0, seed=seed)
+        per_client: dict[int, int] = {210: 0, 211: 0, 212: 0}
+        for action in actions:
+            if action.kind == "smb":
+                per_client[action.params["guest"]] += 1
+        assert all(count >= 40 for count in per_client.values()), per_client
+        admin = [action for action in actions if action.kind == "ssh_admin"]
+        assert len(admin) >= 15
+        assert all(1 <= action.params["wrong_password"] <= 3 for action in admin)
+        scheduled = [
+            action
+            for action in actions
+            if action.kind in {"smb", "ssh_admin"}
+        ]
+        assert all(
+            BUSINESS[0] <= action.start_offset
+            and action.start_offset + action.duration <= BUSINESS[1]
+            for action in scheduled
+        )
+    assert plan_day("client", day_start=0.0, seed=7) == plan_day(
+        "client", day_start=0.0, seed=7
+    )
+
+
+def test_service_plan_reads_one_backup_from_the_windows_share_nightly():
+    backups = [
+        action
+        for action in plan_day("service", day_start=0.0, seed=7)
+        if action.kind == "smb"
+    ]
+    assert len(backups) == 1
+    backup = backups[0]
+    assert backup.params["guest"] == 202
+    assert backup.params["server"] == "10.77.0.40"
+    assert backup.params["read_only"] is True
+    assert 0 <= backup.start_offset < 5 * 3600
+    script = action_argv(backup)[-1]
+    assert "smbclient //10.77.0.40/share" in script
+    assert "mget *" in script
+    assert "put " not in script
 
 
 def test_profiles_emit_their_declared_kinds():

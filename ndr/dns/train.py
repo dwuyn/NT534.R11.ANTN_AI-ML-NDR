@@ -179,7 +179,7 @@ def train_dns(
     guard_snapshots = [
         snapshot
         for snapshot in calibration_snapshots
-        if dns_guard(snapshot.features)
+        if dns_guard(snapshot.features, min_unique=min_events)
     ]
     if not guard_snapshots:
         raise InsufficientBenignWindows(
@@ -214,7 +214,7 @@ def train_dns(
         calibrator_lgbm,
         train_p,
         threshold,
-        [dns_guard(snapshot.features) for snapshot in train_snapshots],
+        [dns_guard(snapshot.features, min_unique=min_events) for snapshot in train_snapshots],
         train_beyond,
     )
 
@@ -347,7 +347,7 @@ def train_dns_heuristic(
     guard_snapshots = [
         snapshot
         for snapshot in calibration_snapshots
-        if dns_guard(snapshot.features)
+        if dns_guard(snapshot.features, min_unique=min_events)
     ]
     if not guard_snapshots:
         raise InsufficientBenignWindows(
@@ -368,7 +368,7 @@ def train_dns_heuristic(
         calibrator,
         calibrator.p_values(train_raw, train_ids),
         threshold,
-        [dns_guard(snapshot.features) for snapshot in train_snapshots],
+        [dns_guard(snapshot.features, min_unique=min_events) for snapshot in train_snapshots],
     )
 
     metadata = ModelMetadata(
