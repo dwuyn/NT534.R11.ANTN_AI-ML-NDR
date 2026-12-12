@@ -11,7 +11,8 @@ kem rule Kibana va playbook response cho alert ML. Cac thanh phan dang chay
 | `docker-compose.yml` | Redis 7 (appendonly) + worker `ndr stream` tren ML VM |
 | `stream.example.toml` | Mau `/etc/ndr/stream.toml` (redis, ES, index, model root) |
 | `kibana-rule-ndr-ml.json` | Payload Detection Engine: rule `ndr-ml-high-risk` |
-| `response-policy-snippet.toml` | Bon playbook alert-only + variant blocking comment (opt-in) |
+| `response-policy-snippet.toml` | Mau playbook DA COMMENT; khong co entry active (mac dinh) |
+| `response-policy-optin.toml` | Vi du blocking active (opt-in, phai dien placeholder + tag) |
 
 ## 1. Kich thuoc VM va mang
 
@@ -56,19 +57,21 @@ ba index `ndr-ml-detections`, `ndr-ml-alerts`, `ndr-ml-health`. Moi bien
 
 ### 3.1 Model bundle (`models-public/` bi gitignore, khong nam trong git clone)
 
-**Cach uu tien (A)** - model dich duoc train/recalibrate tren workstation
-(cung feature set, benign cua mang dich) roi copy sang VM:
+Worker chi chap nhan model co `calibration_source == "target"`, nen du model
+den tu `models-public` hay tu `ndr lab-train` tren workstation, **buoc 5
+(recalibrate tren benign cua mang dich) la bat buoc**. Copy bundle nguon sang
+VM truoc:
+
+**Cach A** - workstation da train lab models:
 
 ```bash
 # tren workstation
-uv run ndr lab-train --runs <benign-runs> --splits configs/lab-splits.json --out models-target
-# hoac recalibrate tung detector tu models-public nhu muc 5
-scp -r models-target/. user@192.168.230.133:/opt/ndr/models/
-ssh user@192.168.230.133 'cd /opt/ndr/models && sha256sum -c SHA256SUMS'
+uv run ndr lab-train --runs <benign-runs> --splits configs/lab-splits.json --out models-target-raw
+scp -r models-target-raw/. user@192.168.230.133:/opt/ndr/models-raw/
+ssh user@192.168.230.133 'cd /opt/ndr/models-raw && sha256sum -c SHA256SUMS'
 ```
 
-**Cach B** - recalibrate tren VM (muc 5): copy bundle public lam input va
-kiem tra checksum truoc khi dung:
+**Cach B** - dung `models-public` lam baseline:
 
 ```bash
 # tren workstation
@@ -76,8 +79,11 @@ scp -r models-public user@192.168.230.133:/opt/ndr/
 ssh user@192.168.230.133 'cd /opt/ndr/models-public && sha256sum -c SHA256SUMS'
 ```
 
-Khong co `models-public/` tren VM thi buoc recalibrate o muc 5 se
-`FileNotFoundError`; khong co `SHA256SUMS` dung thi worker tu choi khoi dong.
+Muc 5 doc tu `/opt/ndr/models-public/<key>` (cach B) hoac
+`/opt/ndr/models-raw/<key>` (cach A), ghi ra `/opt/ndr/models-target/<key>`,
+roi copy sang `/opt/ndr/models` (mount `/models` cua compose). Khong co bundle
+nguon thi recalibrate se `FileNotFoundError`; khong co `SHA256SUMS` dung thi
+worker tu choi khoi dong.
 
 ## 4. Build image
 
@@ -89,11 +95,11 @@ docker compose build
 Build context la `../..` (root repo), dung `Dockerfile` co san; image chi chua
 code, model duoc mount read-only tu `/opt/ndr/models`.
 
-## 5. Benign 3 ngay va recalibrate (Cach B; BAT BUOC truoc khi start worker)
+## 5. Benign 3 ngay va recalibrate (BAT BUOC tren moi duong)
 
-Worker tu choi model co `calibration_source != "target"`; model public phai
-duoc recalibrate tren benign cua mang dich. Bo qua muc nay neu da chon cach A
-o 3.1 (model dich copy tu workstation).
+Worker tu choi model co `calibration_source != "target"`. Model tu
+`models-public` hay tu `ndr lab-train` deu phai qua `ndr recalibrate` tren
+benign cua mang dich; khong co duong nao bo qua buoc nay.
 
 1. Thu >= 3 ngay benign. Zeek xoay vong moi gio
    (`/opt/zeek/logs/<YYYY-MM-DD>/conn.HH:MM:SS-HH:MM:SS.log.gz`), con
@@ -109,9 +115,11 @@ o 3.1 (model dich copy tu workstation).
          [ -e "$f" ] && zcat "$f" >> "$out/$t.log"
        done
      done
-     # Suricata: dung cac file xoay vong cua dung ngay (ten tuy cau hinh logrotate)
+     # Suricata: chi lay file xoay vong co ngay (mtime) trung $d.
      for f in /var/log/suricata/eve.*.json.gz /var/log/suricata/archive/eve.*.json.gz; do
-       [ -e "$f" ] && zcat "$f" >> "$out/eve.json"
+       [ -e "$f" ] || continue
+       [ "$(date -r "$f" +%F)" = "$d" ] || continue
+       zcat "$f" >> "$out/eve.json"
      done
    done
    ```
@@ -147,21 +155,25 @@ o 3.1 (model dich copy tu workstation).
 
    ```bash
    cd /opt/ndr/src
+   # SRC: /opt/ndr/models-public (cach B) hoac /opt/ndr/models-raw (cach A)
+   SRC=/opt/ndr/models-public
    for key in anomaly scan brute malware beacon lateral dns; do
      uv run ndr recalibrate \
-       --model models-public/$key \
+       --model "$SRC/$key" \
        --runs /opt/ndr/benign-runs/benign-day* \
-       --out /opt/ndr/models/$key \
+       --out /opt/ndr/models-target/$key \
        --fp-budget 1
    done
    ```
 
-5. Sinh lai `SHA256SUMS` goc va kiem tra guard:
+5. Copy model dich vao mount cua compose, sinh lai `SHA256SUMS` goc va kiem
+   tra guard:
 
    ```bash
+   rsync -a /opt/ndr/models-target/ /opt/ndr/models/
    cd /opt/ndr/models
    find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
-   jq -r '.training.calibration_source' /opt/ndr/models/*/metadata.json
+   jq -r '.training.calibration_source' ./*/metadata.json
    # tat ca phai la "target"
    ```
 
@@ -221,22 +233,28 @@ sudo systemctl status filebeat        # pipeline cu van chay
 path trong config (`/opt/zeek/logs/current`, `/var/log/suricata/eve.json`),
 vi du qua rsync dinh ky hoac mount read-only tu sensor. Khong can sua gi.
 
-**Thay the: Filebeat thu hai tren sensor .130** (topology goc). Phai doi ca
-ba noi:
+**Thay the: Filebeat thu hai tren sensor .130** (topology goc). Khong bao gio
+bind wildcard (Docker publish truoc ufw nen se mo 6379 ra moi noi). Bind
+dung IP MGMT va chan bang DOCKER-USER:
 
 1. `filebeat-ndr-ml.yml`: `hosts: ["192.168.230.133:6379"]`.
-2. `docker-compose.yml`: mapping redis thanh `"0.0.0.0:6379:6379"` de nghe
-   tren MGMT, roi `docker compose up -d redis`.
-3. Chi mo firewall cho IP sensor:
+2. `docker-compose.yml`: mapping redis thanh `"192.168.230.133:6379:6379"`,
+   roi `docker compose up -d redis`.
+3. Chi cho IP sensor trong DOCKER-USER (chen ACCEPT truoc DROP):
 
    ```bash
-   sudo ufw allow from 192.168.230.130 to any port 6379 proto tcp
+   sudo iptables -I DOCKER-USER -p tcp --dport 6379 -j DROP
+   sudo iptables -I DOCKER-USER -s 192.168.230.130 -p tcp --dport 6379 -j ACCEPT
+   sudo netfilter-persistent save   # hoac them vao config cua ban
    ```
 
+   Ufw mot minh khong du: chain DOCKER-USER duoc evaluate truoc cac rule ufw
+   cho traffic vao container.
+
 - **Khong dung TLS cho Redis**: pham vi ban giao khong co TLS. Redis chi nghe
-  loopback (mac dinh) hoac MGMT noi bo co firewall (thay the); khong expose
-  6379 ra LAN/WAN. Neu can TLS, do la thay doi ngoai pham vi va phai sua ca
-  Filebeat lan `NDR_REDIS_URL`.
+  loopback (mac dinh) hoac dung IP MGMT + firewall/DOCKER-USER (thay the);
+  khong bao gio wildcard bind. Neu can TLS, do la thay doi ngoai pham vi va
+  phai sua ca Filebeat lan `NDR_REDIS_URL`.
 
 ## 8. Import Kibana rule
 
@@ -297,35 +315,36 @@ Heartbeat: tao them mot Kibana **stack rule** (khong phai Detection Engine)
 tren index `ndr-ml-health`, dieu kien `count < 1` trong 5 phut gan nhat de bao
 khi worker mat heartbeat (spec §6). Rule Detection Engine o tren chi lo alert.
 
-## 9. Them playbook response
+## 9. Them playbook response (mac dinh: khong lam gi)
 
-Backup roi noi snippet vao `/etc/ndr/response-policy.toml` cua response worker
-tren ELK VM (khong thay cac playbook cu). Bon entry dang bat deu la
-`status = "alert_only"`, khong co `direction`, `max_age = 180` va
-`action = "Isolate"`, nen qua duoc validation cua `cases_worker.py`; noi them
-khong lam `ndr-cases` dung:
+`response-policy-snippet.toml` khong co playbook active: moi entry deu comment.
+Khong append file nay cung duoc; alert ML van vao Kibana/Cases va khong co
+action nao duoc xep hang. Rule mang tag `ndr-alert-only` (mot trong ba tag
+`response.py` fetch) va khong co tag auto-block, nen `response.py` ghi
+case/notification voi `direction = None`, `status = alert_only`; khong block,
+khong isolate bat cu thu gi.
 
-```bash
-sudo cp /etc/ndr/response-policy.toml /etc/ndr/response-policy.toml.bak
-sudo tee -a /etc/ndr/response-policy.toml < deploy/vmware/response-policy-snippet.toml
-sudo systemctl restart ndr-response ndr-cases
-```
+**Mail volume (R58):** `response.py` gui mot mail cho moi alert ML duoc fetch;
+`max_signals = 100` va `from = now-5m` cua rule gioi han so mail moi lan chay.
+Khoi dau nen nang query len `ndr.risk >= 80`, chi ha ve 60 khi da tin cay.
 
-Mac dinh khong co auto-block:
+Khong co playbook cho dns_tunneling: alert DNS khong khop playbook nao nen
+luon alert_only, resolver noi bo `10.77.0.30` khong bao gio bi block.
 
-- **Khong co playbook dns_tunneling** (R54). Alert DNS khong khop playbook nao
-  thi `response.py` ket thuc `alert_only`; resolver noi bo `10.77.0.30` khong
-  bao gio bi block.
-- Rule Kibana mac dinh khong mang tag `ndr-auto-block`/`ndr-auto-block-dst`,
-  nen `response.py` tinh `direction = None` va moi alert la alert_only.
+### Bat blocking (opt-in, chi khi thuc su can)
 
-Bat blocking (chi khi thuc su can) - lam du bon buoc:
+Dung `response-policy-optin.toml` (active examples), khong dung snippet:
 
-1. Bo playbook alert_only tuong ung khoi policy, roi bo comment variant
-   `*-block` cung ten. `cases_worker.py` tu choi hai playbook trung `rule`,
-   nen khong the giu ca hai.
-2. Dien `source_ip` + `asset` that tu inventory cho `BlockPeerIP`; `asset`
-   phai co trong `[assets.*]` va cho phep action do.
+1. Backup policy, roi copy DUNG entry can bat vao
+   `/etc/ndr/response-policy.toml`. Khong append ca file neu policy da co entry
+   trung `rule` (`cases_worker.py` tu choi rule trung), va khong giu ca ban
+   alert-only lan ban blocking cua cung rule.
+
+   ```bash
+   sudo cp /etc/ndr/response-policy.toml /etc/ndr/response-policy.toml.bak
+   ```
+2. Dien `source_ip` co dinh theo inventory + `asset` co trong `[assets.*]`
+   (asset phai cho phep action do).
 3. Gan tag vao rule Kibana tuong ung: `ndr-auto-block` cho block nguon,
    `ndr-auto-block-dst` chi cho c2. Khong co tag thi `response.py` van
    alert_only du playbook la `blocked`.
@@ -334,6 +353,11 @@ Bat blocking (chi khi thuc su can) - lam du bon buoc:
    `WHITELIST_IPS`/`WHITELIST_NETS` (`response.py:57-76,138`); thieu muc nay
    thi alert DNS/C2 gop co the chan resolver khi no nam trong
    `destination.ip`. Tuyet doi khong bat blocking cho dns_tunneling.
+5. Giu `max_age = 180`, roi restart:
+
+   ```bash
+   sudo systemctl restart ndr-response ndr-cases
+   ```
 
 `severity = "high"` trong playbook khop rule ML (severity high); sua rule
 sang severity khac thi phai sua playbook theo.

@@ -129,44 +129,68 @@ def test_kibana_rule_matches_detection_engine_payload():
     assert not {"ndr-auto-block", "ndr-auto-block-dst"} & set(rule["tags"])
 
 
-def test_response_policy_parses():
+def _matching_playbooks(policy: dict, event: dict) -> list[str]:
+    """Mirror cases_worker.plan() matching for a staged event."""
+
+    return [
+        name
+        for name, playbook in policy.get("playbooks", {}).items()
+        if event.get("policy_rule_id") == playbook["rule"]
+        and event.get("status") == playbook["status"]
+        and all(
+            event.get(field) == playbook[field]
+            for field in ("source_ip", "severity", "direction")
+            if field in playbook
+        )
+    ]
+
+
+def test_response_policy_snippet_has_no_active_playbooks():
+    # R57: appending nothing is the default; no playbook may be able to queue
+    # an action for an ML alert.
     policy = _toml("response-policy-snippet.toml")
-    assert set(policy["playbooks"]) == {"lan-scan", "bruteforce", "c2", "lateral"}
-    assert policy["playbooks"]["c2"]["rule"] == "ndr-ml-c2-beaconing"
+    assert policy.get("playbooks", {}) == {}
+    for event in (
+        {"policy_rule_id": "ndr-ml-c2-beaconing", "status": "alert_only"},
+        {"policy_rule_id": "ndr-ml-lan-scan", "status": "blocked"},
+        {
+            "policy_rule_id": "ndr-ml-lateral",
+            "status": "alert_only",
+            "severity": "high",
+        },
+    ):
+        assert _matching_playbooks(policy, event) == []
 
 
-def test_response_policy_playbooks_are_alert_only_by_default():
-    playbooks = _toml("response-policy-snippet.toml")["playbooks"]
-    for name, playbook in playbooks.items():
-        assert playbook["rule"].startswith("ndr-ml-"), name
-        assert playbook["status"] == "alert_only", name
-        assert "direction" not in playbook, name
-        assert playbook["ttl"] == 600, name
-        assert playbook["max_age"] == 180, name
+def test_response_policy_optin_examples_pass_consumer_validation():
+    """Mirror response/cases_worker.py:192-201 for the opt-in examples."""
 
-
-def test_response_policy_active_playbooks_pass_consumer_validation():
-    """Mirror response/cases_worker.py:192-201 for the appended entries."""
-
-    policy = _toml("response-policy-snippet.toml")
+    policy = _toml("response-policy-optin.toml")
+    assets = {"victim": {"actions": ["Isolate", "BlockPeerIP"]}}
     rules: set[str] = set()
     for name, playbook in policy["playbooks"].items():
+        assert playbook["rule"].startswith("ndr-ml-"), name
         assert playbook["rule"] not in rules, f"duplicate rule in {name}"
         rules.add(playbook["rule"])
         assert 30 <= playbook["ttl"] <= 600, name
         assert 1 <= playbook["max_age"] <= 180, name
         assert playbook["action"] in {"Isolate", "BlockPeerIP"}, name
+        assert playbook["status"] == "blocked", name
+        assert playbook["direction"] in {"source", "destination"}, name
         if playbook["action"] == "BlockPeerIP":
             ipaddress.IPv4Address(playbook["source_ip"])
-            assert playbook["asset"] in policy["assets"], name
+            assert playbook["asset"] in assets, name
+    assert policy["playbooks"]["c2-block"]["direction"] == "destination"
+    assert policy["playbooks"]["c2-block"]["rule"] == "ndr-ml-c2-beaconing"
 
 
 def test_dns_tunnel_has_no_playbook():
-    # R54: no playbook for DNS tunneling, so the resolver 10.77.0.30 can
+    # R54/R57: no playbook for DNS tunneling, so the resolver 10.77.0.30 can
     # never be blocked; response.py finishes the alert as alert_only.
-    playbooks = _toml("response-policy-snippet.toml")["playbooks"]
-    assert "dns-tunnel" not in playbooks
-    assert not any("dns" in name for name in playbooks)
+    for name in ("response-policy-snippet.toml", "response-policy-optin.toml"):
+        playbooks = _toml(name).get("playbooks", {})
+        assert "dns-tunnel" not in playbooks
+        assert not any("dns" in key for key in playbooks)
 
 
 def test_stream_example_config_parses():
@@ -187,3 +211,9 @@ def test_runbook_recalibrates_before_starting_worker():
     assert "docker compose exec redis redis-cli" in text
     assert "ndr-auto-block-dst" in text
     assert "WHITELIST_IPS" in text
+    assert "response-policy-optin.toml" in text
+    assert "/opt/ndr/models-target" in text
+    assert "risk >= 80" in text
+    assert "DOCKER-USER" in text
+    assert "0.0.0.0" not in text
+    assert "Bo qua muc nay" not in text
