@@ -52,12 +52,7 @@ from ndr.features.lateral import (
     LATERAL_FEATURE_SET_VERSION,
     LATERAL_HOP_SECONDS,
 )
-from ndr.features.layer0 import (
-    _parse_alert,
-    _parse_notice,
-    notice_slug,
-    suricata_category_slug,
-)
+from ndr.features.layer0 import parse_alert, parse_notice
 from ndr.features.malware import MALWARE_FEATURE_SET_VERSION
 from ndr.features.scan import (
     SCAN_FEATURE_SET_VERSION,
@@ -479,62 +474,41 @@ def normalize_event(
     return event
 
 
-#: Zeek notice slug -> D8 alert scenario.
-_NOTICE_SCENARIOS: dict[str, str] = {
-    "port_scan": "port_scan",
-    "ssh_bruteforce": "brute_force",
-    "ftp_bruteforce": "brute_force",
-    "c2_beacon": "c2_beaconing",
-    "dns_tunneling": "dns_tunneling",
-    "intel": "intel",
-    "other": "zeek_notice",
-}
-
-#: Suricata category slug -> D8 alert scenario.
-_SURICATA_SCENARIOS: dict[str, str] = {
-    "attempted_admin": "brute_force",
-    "policy_violation": "policy_violation",
-    "trojan": "malware_download",
-    "malware": "malware_download",
-    "other": "suricata_alert",
-}
-
-
 def _rule_seed_from_event(
     event: Mapping[str, Any],
 ) -> DetectionEvent | None:
     """Build the D8 rule seed for one normalised notice/eve record.
 
-    Reuses the layer-0 parsers so a live notice/alert and the offline
-    ``Layer0Index`` agree on timestamps and source hosts.  Records that are
-    not alerts (or lack a source) yield ``None``.
+    Reuses the public layer-0 parsers so a live notice/alert and the offline
+    ``Layer0Index`` agree on timestamps and source hosts.  The rule scenario
+    is derived by :func:`ndr.risk.engine.rule_seed` from the notice name or
+    Suricata category, so this path and the batch evaluator cannot drift.
+    Records that are not alerts (or lack a source) yield ``None``.
     """
 
     family = log_type_of(event)
     if family == "notice":
-        notice = _parse_notice(event)  # type: ignore[arg-type]
+        notice = parse_notice(event)
         if notice is None:
             return None
-        slug = notice_slug(notice.note)
         destination = event.get("dst") or event.get("id.resp_h")
         return rule_seed(
             notice.ts,
             notice.src,
             str(destination) if destination else "",
             name=notice.note,
-            scenario=_NOTICE_SCENARIOS.get(slug, slug),
+            scenario="",
         )
     if family == "eve":
-        alert = _parse_alert(event)  # type: ignore[arg-type]
+        alert = parse_alert(event)
         if alert is None:
             return None
-        slug = suricata_category_slug(alert.category)
         return rule_seed(
             alert.ts,
             alert.src,
             alert.dst,
             name=alert.category or str(alert.signature_id),
-            scenario=_SURICATA_SCENARIOS.get(slug, slug),
+            scenario="",
             signature_id=alert.signature_id or None,
         )
     return None
@@ -991,8 +965,11 @@ class _AlertIdentity:
 
     @staticmethod
     def _key(alert: AlertEvent) -> tuple:
+        # Incident identity is the spec's machine + scenario, not the full
+        # entity: a rule-only alert (src+dst) and the later fused ML alert
+        # (src only) are the same open incident and must share one id.
         return (
-            tuple(sorted(alert.entities.items())),
+            alert.entities.get("src_ip", ""),
             alert.scenario or "",
         )
 

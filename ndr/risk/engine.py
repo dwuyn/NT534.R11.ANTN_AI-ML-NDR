@@ -22,6 +22,7 @@ from ndr.contracts import (
     RuleInfo,
     Window,
 )
+from ndr.features.layer0 import notice_slug, suricata_category_slug
 
 RISK_WINDOW_SECONDS = 1800
 INTEL_BONUS = 10
@@ -37,6 +38,29 @@ FP_RATE_THRESHOLD = 0.5
 RARITY_FLOOR = 0.01
 
 ANOMALY_RULE_ID = "NDR-ML-ANOM-001"
+
+#: Zeek notice slug (``notice_slug``) -> D8 alert scenario.
+NOTICE_SCENARIOS: dict[str, str] = {
+    "port_scan": "port_scan",
+    "ssh_bruteforce": "brute_force",
+    "ftp_bruteforce": "brute_force",
+    "c2_beacon": "c2_beaconing",
+    "dns_tunneling": "dns_tunneling",
+    "intel": "intel",
+    "other": "zeek_notice",
+}
+
+#: Suricata category slug (``suricata_category_slug``) -> D8 alert scenario.
+SURICATA_SCENARIOS: dict[str, str] = {
+    "attempted_admin": "brute_force",
+    "policy_violation": "policy_violation",
+    "trojan": "malware_download",
+    "malware": "malware_download",
+    "other": "suricata_alert",
+}
+
+#: Rule sources without a specific scenario; they may corroborate any ML group.
+GENERIC_RULE_SCENARIOS = frozenset({"zeek_notice", "suricata_alert"})
 
 
 @dataclass(frozen=True)
@@ -137,6 +161,22 @@ def demo_enrichment() -> dict[str, EntityEnrichment]:
     }
 
 
+def _scenario_for_rule(rule_id: str, name: str) -> str:
+    """Derive the D8 scenario from a notice name or Suricata category.
+
+    The rule source is the id prefix (``zeek``/``suricata``); the name is a
+    Zeek notice (``NDR::Port_Scan``) or a Suricata category.  Unknown names
+    fall back to the source's generic scenario.
+    """
+
+    source = rule_id.split(":", 1)[0]
+    if source == "suricata":
+        slug = suricata_category_slug(name)
+        return SURICATA_SCENARIOS.get(slug, "suricata_alert")
+    slug = notice_slug(name)
+    return NOTICE_SCENARIOS.get(slug, "zeek_notice")
+
+
 def rule_seed(
     ts: float,
     src_ip: str,
@@ -149,10 +189,10 @@ def rule_seed(
 ) -> DetectionEvent:
     """Build a detections-shaped seed for a Zeek notice or Suricata alert.
 
-    The shared detection contract has no scenario field, so the alert scenario
-    travels on the returned model as an in-process attribute (``model_copy``);
-    :func:`build_alerts` reads it while the worker fuses the batch.  Rule
-    seeds are never serialised: only the fused :class:`AlertEvent` is written.
+    The scenario is derived here from the rule id/name so live and batch
+    records cannot disagree about the playbook.  ``scenario`` remains in the
+    decided call shape but carries no data: ``DetectionEvent`` has no scenario
+    field, and the name is authoritative.
 
     A Zeek notice name carries a ``::`` namespace (``NDR::Port_Scan``); a
     Suricata event passes its numeric ``signature_id`` and keeps the category
@@ -169,7 +209,10 @@ def rule_seed(
     else:
         source = "suricata"
         rule_id = f"suricata:{name}"
-    event = DetectionEvent(
+    # ``scenario`` stays in the decided call shape, but the rule name is
+    # authoritative: DetectionEvent has no scenario field, and an override
+    # smuggled onto the model would vanish on a JSON round-trip.
+    return DetectionEvent(
         timestamp=moment,
         rule=RuleInfo(id=rule_id, name=name, version="1"),
         model=ModelInfo(
@@ -194,7 +237,6 @@ def rule_seed(
         uids=[],
         snapshot_id=f"rule-{rule_id}-{int(ts)}",
     )
-    return event.model_copy(update={"scenario": scenario})
 
 
 def load_detections(input_dir: Path) -> list[DetectionEvent]:
@@ -361,10 +403,9 @@ def _build_groups(seeds: Sequence[DetectionEvent]) -> list[_Group]:
 
 
 def _event_scenario(event: DetectionEvent) -> str:
-    """Scenario carried by :func:`rule_seed`, ``rule`` when unknown."""
+    """Scenario derived from the rule id/name (no hidden model state)."""
 
-    scenario = getattr(event, "scenario", None)
-    return scenario if isinstance(scenario, str) and scenario else "rule"
+    return _scenario_for_rule(event.rule.id, event.rule.name)
 
 
 def _rule_meta(event: DetectionEvent) -> DetectorMeta:
@@ -382,42 +423,62 @@ def _rule_meta(event: DetectionEvent) -> DetectorMeta:
     )
 
 
-def _match_group(
+def _groups_overlap(group: _Group, event: DetectionEvent) -> bool:
+    return group.source_ip == event.entity.src_ip and _interval_overlaps(
+        group.first_seen, group.last_seen, event.timestamp, event.timestamp
+    )
+
+
+def _match_ml_group(
     groups: Sequence[_Group], event: DetectionEvent
 ) -> _Group | None:
-    """Find the ML group a rule seed corroborates.
+    """Find an ML group a rule seed may corroborate.
 
-    A rule seed names only its source host and time (the shared schema has no
-    scenario), so match on source host plus the risk window.  Prefer a group
-    with the same scenario; otherwise the first overlapping group (seeds are
-    sorted by entity, so the choice is deterministic).
+    The spec groups by machine and scenario, so fold only when the scenarios
+    agree; a generic rule source (an unclassified notice/alert) corroborates
+    any scenario.
     """
 
-    candidates = [
-        group
-        for group in groups
-        if group.seed_events
-        and group.source_ip == event.entity.src_ip
-        and _interval_overlaps(
-            group.first_seen, group.last_seen, event.timestamp, event.timestamp
-        )
-    ]
-    if not candidates:
-        return None
     scenario = _event_scenario(event)
-    same = [group for group in candidates if group.meta.scenario == scenario]
-    return (same or candidates)[0]
+    generic = scenario in GENERIC_RULE_SCENARIOS
+    for group in groups:
+        if not group.seed_events or not _groups_overlap(group, event):
+            continue
+        if generic or group.meta.scenario == scenario:
+            return group
+    return None
+
+
+def _match_rule_group(
+    groups: Sequence[_Group], event: DetectionEvent
+) -> _Group | None:
+    """Find an existing rule-only group for the same incident."""
+
+    scenario = _event_scenario(event)
+    entity_key = _entity_key(event.entity)
+    for group in groups:
+        if group.seed_events or not _groups_overlap(group, event):
+            continue
+        if group.entity_key != entity_key:
+            continue
+        if group.rule_id == event.rule.id or group.meta.scenario == scenario:
+            return group
+    return None
 
 
 def _merge_rule_alerts(
     groups: list[_Group], rule_alerts: Sequence[DetectionEvent]
 ) -> None:
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[tuple[str, str, str, str, str, str], str, str]] = set()
     seeds: list[DetectionEvent] = []
     for event in rule_alerts:
         if not event.is_alert:
             continue
-        key = (event.rule.id, event.snapshot_id)
+        key = (
+            _entity_key(event.entity),
+            event.rule.id,
+            event.snapshot_id,
+        )
         if key in seen:
             continue
         seen.add(key)
@@ -431,7 +492,9 @@ def _merge_rule_alerts(
     )
 
     for event in seeds:
-        group = _match_group(groups, event)
+        group = _match_ml_group(groups, event) or _match_rule_group(
+            groups, event
+        )
         if group is None:
             groups.append(
                 _Group(
@@ -653,9 +716,10 @@ def build_alerts(
             rule_agreement,
             kill_chain_advance,
         )
-        confidence = max(
-            event.score for event in [*group.all_events, *anomalies]
-        )
+        confidence_events = [*group.seed_events, *anomalies]
+        if not confidence_events:
+            confidence_events = group.rule_events
+        confidence = max(event.score for event in confidence_events)
         reasons = _reasons_for(
             group,
             anomalies,

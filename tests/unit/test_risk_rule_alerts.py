@@ -42,13 +42,13 @@ def ml_detection() -> DetectionEvent:
     )
 
 
-def _rule(scenario: str = "scan", name: str = "NDR::Port_Scan") -> DetectionEvent:
+def _rule(name: str = "NDR::Port_Scan") -> DetectionEvent:
     return rule_seed(
         1000.0,
         "10.77.0.11",
         "10.77.0.10",
         name=name,
-        scenario=scenario,
+        scenario="",
     )
 
 
@@ -73,17 +73,51 @@ def test_rule_seed_matches_the_decided_contract() -> None:
 
 def test_rule_only_group_still_alerts() -> None:
     seed = rule_seed(
-        1000.0, "10.77.0.11", "10.77.0.10", name="NDR::Port_Scan", scenario="scan"
+        1000.0, "10.77.0.11", "10.77.0.10", name="NDR::Port_Scan", scenario=""
     )
     alerts = build_alerts([], rule_alerts=[seed])
 
     assert len(alerts) == 1
     assert alerts[0].response.recommended
     assert alerts[0].risk >= 40
-    assert alerts[0].scenario == "scan"
+    assert alerts[0].scenario == "port_scan"
+    assert alerts[0].mitre.tactic == ["TA0007"]
     assert alerts[0].count == 1
     assert alerts[0].evidence["rule_alerts"] == [seed.snapshot_id]
     assert alerts[0].evidence["rules"] == ["zeek:NDR::Port_Scan"]
+
+
+def test_notices_from_one_pair_group_into_one_alert() -> None:
+    seeds = [
+        rule_seed(
+            float(1000 + offset),
+            "10.77.0.11",
+            "10.77.0.10",
+            name="NDR::Port_Scan",
+            scenario="",
+        )
+        for offset in (0, 10, 20)
+    ]
+
+    alerts = build_alerts([], rule_alerts=seeds)
+
+    assert len(alerts) == 1
+    assert alerts[0].count == 3
+    assert alerts[0].scenario == "port_scan"
+    assert alerts[0].evidence["rule_alerts"] == sorted(
+        seed.snapshot_id for seed in seeds
+    )
+
+
+def test_notices_beyond_the_window_start_a_new_incident() -> None:
+    early = rule_seed(
+        1000.0, "10.77.0.11", "10.77.0.10", name="NDR::Port_Scan", scenario=""
+    )
+    late = rule_seed(
+        2811.0, "10.77.0.11", "10.77.0.10", name="NDR::Port_Scan", scenario=""
+    )
+
+    assert len(build_alerts([], rule_alerts=[early, late])) == 2
 
 
 def test_rule_plus_ml_raises_risk_above_ml_alone(
@@ -98,7 +132,7 @@ def test_rule_plus_ml_raises_risk_above_ml_alone(
                 "10.77.0.11",
                 "10.77.0.10",
                 name="NDR::Port_Scan",
-                scenario="scan",
+                scenario="",
             )
         ],
     )[0]
@@ -113,6 +147,56 @@ def test_rule_plus_ml_raises_risk_above_ml_alone(
     # Rule seeds never masquerade as a second ML detector.
     assert fused.evidence["models"] == ["scan_heuristic"]
     assert "detectors_agree" not in fused.reasons
+    # Fused confidence stays the ML score, not the rule seed's 1.0.
+    assert fused.confidence == ml_detection.score
+
+
+def test_cross_scenario_rule_does_not_absorb_into_ml(
+    ml_detection: DetectionEvent,
+) -> None:
+    trojan = rule_seed(
+        1500.0,
+        "10.77.0.11",
+        "10.77.0.10",
+        name="A Network Trojan was detected",
+        scenario="",
+        signature_id=2001219,
+    )
+
+    alerts = build_alerts([ml_detection], rule_alerts=[trojan])
+
+    assert len(alerts) == 2
+    by_scenario = {alert.scenario: alert for alert in alerts}
+    assert set(by_scenario) == {"port_scan", "malware_download"}
+    assert by_scenario["port_scan"].mitre.tactic == ["TA0007"]
+    assert by_scenario["port_scan"].mitre.technique == ["T1046"]
+    assert by_scenario["malware_download"].mitre.tactic == ["TA0011"]
+    assert by_scenario["malware_download"].mitre.technique == ["T1105"]
+    assert by_scenario["malware_download"].evidence["rule_alerts"] == [
+        trojan.snapshot_id
+    ]
+
+
+def test_rule_only_alert_and_later_fused_alert_share_identity(
+    ml_detection: DetectionEvent,
+) -> None:
+    from ndr.stream.worker import _AlertIdentity
+
+    seed = _rule()
+    identity = _AlertIdentity()
+
+    first = identity.stabilize(
+        build_alerts([], rule_alerts=[seed]), now=1000.0
+    )
+    second = identity.stabilize(
+        build_alerts([ml_detection], rule_alerts=[seed]), now=1060.0
+    )
+
+    assert len(first) == len(second) == 1
+    assert first[0].alert_id == second[0].alert_id
+    assert second[0].count == 2
+    assert second[0].risk > first[0].risk
+    assert second[0].scenario == first[0].scenario == "port_scan"
 
 
 def test_suricata_seed_uses_signature_id() -> None:
@@ -139,7 +223,7 @@ def test_alert_doc_carries_response_fields() -> None:
                 "10.77.0.11",
                 "10.77.0.10",
                 name="NDR::Port_Scan",
-                scenario="scan",
+                scenario="",
             )
         ],
     )[0]
@@ -153,7 +237,7 @@ def test_alert_doc_carries_response_fields() -> None:
     assert doc["event"]["dataset"] == "ndr.alerts"
     assert doc["ndr.risk"] == alert.risk
     assert doc["ndr.level"] == alert.level
-    assert doc["ndr.scenario"] == "scan"
+    assert doc["ndr.scenario"] == "port_scan"
     assert doc["ndr.alert_id"] == alert.alert_id
     assert doc["ndr.evidence"] == alert.evidence
     assert doc["mitre"] == {

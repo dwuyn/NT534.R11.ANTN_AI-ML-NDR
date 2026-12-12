@@ -330,6 +330,97 @@ def test_worker_consumes_batches_and_acknowledges_entries(
     assert heartbeat["rebuild_ok"] is True
 
 
+def test_worker_passes_a_live_notice_seed_to_build_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+
+    monkeypatch.setattr(
+        "ndr.stream.worker.score_snapshots",
+        lambda detector, input_dir, model_dir, out_path: (
+            [_detection(MOMENT)] if detector == "D2" else []
+        ),
+    )
+    notice = {
+        "ts": 1000.0,
+        "src": "10.0.0.1",
+        "dst": "10.0.0.2",
+        "note": "NDR::Port_Scan",
+    }
+    entries = [
+        json.dumps(notice),
+        json.dumps(_conn(1000.0, "C1")),
+        json.dumps(_conn(1085.0, "C2")),
+    ]
+    stop = threading.Event()
+    client = FakeRedis(entries, stop)
+    sink = FakeSink()
+
+    run_worker(
+        _config(tmp_path, root),
+        stop=stop,
+        client=client,
+        sink=sink,
+        rebuild=lambda config: ([], True),
+        max_batches=1,
+    )
+
+    assert sink.alerts
+    assert len({alert.alert_id for alert in sink.alerts}) == 1
+    alert = sink.alerts[-1]
+    assert alert.scenario == "port_scan"
+    assert alert.evidence["rule_alerts"] == [
+        "rule-zeek:NDR::Port_Scan-1000"
+    ]
+    assert alert.count == 2
+
+
+def test_worker_passes_a_rebuilt_eve_seed_to_build_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+
+    moment = time.time()
+    monkeypatch.setattr(
+        "ndr.stream.worker.score_snapshots",
+        lambda detector, input_dir, model_dir, out_path: (
+            [_detection(moment)] if detector == "D2" else []
+        ),
+    )
+    eve = {
+        "ts": moment - 5.0,
+        "event_type": "alert",
+        "src_ip": "10.0.0.1",
+        "dest_ip": "10.0.0.2",
+        "alert": {
+            "signature_id": 2001219,
+            "category": "A Network Trojan was detected",
+            "severity": 1,
+        },
+    }
+    stop = threading.Event()
+    sink = FakeSink()
+
+    run_worker(
+        _config(tmp_path, root),
+        stop=stop,
+        client=FakeRedis([], stop),
+        sink=sink,
+        rebuild=lambda config: ([normalize_event(eve)], True),
+        max_batches=0,
+    )
+
+    by_scenario = {alert.scenario: alert for alert in sink.alerts}
+    assert "malware_download" in by_scenario
+    assert by_scenario["malware_download"].evidence["rule_alerts"] == [
+        f"rule-suricata:2001219-{int(moment - 5.0)}"
+    ]
+
+
 def test_worker_drops_and_counts_late_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
