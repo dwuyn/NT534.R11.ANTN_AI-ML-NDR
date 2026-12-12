@@ -1,0 +1,32 @@
+{
+  "variants": {
+    "nmap_fast": "train",
+    "nmap_slow": "train",
+    "masscan": "report",
+    "nmap_horizontal": "report",
+    "hydra_ssh": "train",
+    "hydra_slow": "train",
+    "hydra_ftp": "report",
+    "spray": "report",
+    "success_after_fail": "report",
+    "beacon_fast": "train",
+    "beacon_jitter": "train",
+    "beacon_https": "report",
+    "psexec": "train",
+    "smb_slow": "train",
+    "smbexec": "report",
+    "wmiexec": "report",
+    "atexec": "report",
+    "smb_valid_account": "report",
+    "dns_fast": "train",
+    "iodine": "train",
+    "dns_slow": "report",
+    "dnscat2": "report"
+  },
+  "notes": {
+    "split": "train = days 1-2 (benign+attacks), report = days 6-7 (held-out variants)",
+    "plain_coverage": "report contains at least one plain variant for D2 (masscan), D3 (hydra_ftp, spray), D6 (smbexec/wmiexec/atexec), D7 (dnscat2); D5 report has only the held-out evasive variant beacon_https, so D5's plain recall is not measured on report days (documented limit).",
+    "evasive_coverage": "report contains at least one evasive variant for every detector: D2 nmap_horizontal, D3 success_after_fail, D5 beacon_https, D6 smb_valid_account, D7 dns_slow.",
+    "d1": "D1 is scored on all runs; its report evaluation uses days 6-7 only."
+  }
+}
