@@ -48,9 +48,10 @@ def _bucket_start(ts: float, batch_sec: int) -> float:
 class BatchStream(Iterator[Batch]):
     """Batches emitted from one buffer, with cross-call bookkeeping.
 
-    ``dropped_late`` counts the events this call discarded: new arrivals at
-    or before ``last_emitted_end`` (already emitted windows) and new arrivals
-    older than ``max_ts_seen - lateness_sec``.
+    ``dropped_late`` counts the events this call discarded: new arrivals
+    strictly before ``last_emitted_end`` (already emitted windows) and new
+    arrivals older than ``max_ts_seen - lateness_sec``.  An arrival exactly at
+    ``last_emitted_end`` opens the next window and is kept.
 
     The other attributes must be threaded into the next call at the caller
     level: ``last_emitted_end`` is the end of the last emitted window,
@@ -109,7 +110,7 @@ def batch_events(
     ``events`` are the new arrivals; ``pending`` carries the still-open
     window returned by the previous call.  Lateness applies only to new
     arrivals: an arrival is dropped (and counted in ``dropped_late``) when it
-    is at or before ``last_emitted_end`` or older than
+    is strictly before ``last_emitted_end`` or older than
     ``max_ts_seen - lateness_sec``, the same watermark ``RollingState`` uses.
     Held ``pending`` events are never dropped by lateness.
 
@@ -153,7 +154,7 @@ def batch_events(
     for ts, event in arrivals:
         if ts > seen:
             seen = ts
-        if last_emitted_end is not None and ts <= last_emitted_end:
+        if last_emitted_end is not None and ts < last_emitted_end:
             dropped_late += 1
             continue
         if ts < seen - lateness_sec:
@@ -247,6 +248,12 @@ class RollingState:
         """Events discarded by snapshots as older than the horizon."""
 
         return self._evicted
+
+    @property
+    def max_ts_seen(self) -> float | None:
+        """High-water mark shared with the batcher, ``None`` while empty."""
+
+        return None if self._max_ts == -math.inf else self._max_ts
 
     def add(self, event: dict[str, Any]) -> None:
         """Insert one event, dropping it when it is older than lateness.

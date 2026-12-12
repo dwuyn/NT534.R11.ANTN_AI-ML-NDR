@@ -70,7 +70,7 @@ def _count_documents(directory: Path) -> int:
     return sum(
         1
         for path in directory.glob("*.jsonl")
-        for line in path.read_text(encoding="utf-8").splitlines()
+        for line in path.read_bytes().splitlines()
         if line.strip()
     )
 

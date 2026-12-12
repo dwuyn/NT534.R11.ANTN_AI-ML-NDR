@@ -84,6 +84,35 @@ def _write_detections(path: Path, events: Sequence[DetectionEvent]) -> None:
             handle.write(event.model_dump_json() + "\n")
 
 
+def score_snapshots(
+    detector: str,
+    input_dir: Path,
+    model_dir: Path,
+    out_path: Path,
+) -> list[DetectionEvent]:
+    """Score one detector's snapshots from ``input_dir`` with ``model_dir``.
+
+    This is the single scoring seam shared by the batch runner and the stream
+    worker: :func:`run_infer` points it at a prepared run directory and the
+    worker points it at its scratch directory of replayed log lines.  Model
+    layouts that need a different dispatch (supervised + Isolation Forest
+    components, D5 levels) replace this body without either caller changing.
+    """
+
+    try:
+        scorer = DETECTOR_SCORERS[detector]
+    except KeyError:
+        raise ValueError(
+            f"unknown detector {detector!r}; expected one of "
+            f"{list(DETECTOR_KEYS)}"
+        ) from None
+    return scorer(
+        input_dir=Path(input_dir),
+        model_dir=Path(model_dir),
+        out_path=Path(out_path),
+    )
+
+
 def _validate_window(start: datetime, end: datetime) -> None:
     if start.tzinfo is None or end.tzinfo is None:
         raise ValueError("window timestamps must be timezone-aware")
@@ -186,10 +215,11 @@ def run_infer(
         if model_key not in model_dirs:
             continue
         out_path = detections_dir / DETECTOR_FILES[detector]
-        events[detector] = DETECTOR_SCORERS[detector](
-            input_dir=runs_dir,
-            model_dir=Path(model_dirs[model_key]),
-            out_path=out_path,
+        events[detector] = score_snapshots(
+            detector,
+            runs_dir,
+            Path(model_dirs[model_key]),
+            out_path,
         )
         if emit_start is not None:
             kept = [

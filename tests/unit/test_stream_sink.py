@@ -525,3 +525,19 @@ def test_spool_file_name_is_utc_timestamp_and_pid(
     stamp, pid = spooled.stem.split("-")
     assert stamp.endswith("Z") and len(stamp) == 22
     assert int(pid) > 0
+
+
+def test_spool_counters_tolerate_binary_lines(tmp_path: Path) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "live.jsonl").write_bytes(b'{"a": 1}\n\xff\xfe\n\n')
+    dead = spool / "dead"
+    dead.mkdir()
+    (dead / "quarantine.jsonl").write_bytes(b'\xff\n{"b": 2}\n')
+
+    sink = ElasticSink(
+        ElkConfig(url="https://elk:9200", api_key="secret"), spool
+    )
+
+    assert sink.spool_pending == 2
+    assert sink.dead_letters == 2

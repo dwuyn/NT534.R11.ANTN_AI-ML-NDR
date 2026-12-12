@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shutil
 import subprocess
 import sys
@@ -69,6 +70,7 @@ from ndr.risk.report import build_risk_report
 from ndr.scan.score import score_scan
 from ndr.scan.train import train_scan
 from ndr.splits import ordered_split
+from ndr.stream.worker import StreamConfig, run_worker
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.brute import generate_brute_corpus
 from ndr.synth.dns import generate_dns_corpus
@@ -650,6 +652,16 @@ def _parse_window(value: str) -> datetime:
     if parsed.tzinfo is None:
         raise ValueError("window timestamps must include a timezone")
     return parsed
+
+
+def _cmd_stream(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    config = StreamConfig.load(Path(args.config))
+    run_worker(config)
+    return 0
 
 
 def _cmd_infer(args: argparse.Namespace) -> int:
@@ -1420,6 +1432,12 @@ def _build_parser() -> argparse.ArgumentParser:
     infer.add_argument("--enrichment", default=None)
     infer.add_argument("--export-elk", action="store_true")
     infer.set_defaults(func=_cmd_infer)
+
+    stream = subparsers.add_parser(
+        "stream", help="run the streaming Redis -> scoring -> Elasticsearch worker"
+    )
+    stream.add_argument("--config", required=True, help="stream TOML config")
+    stream.set_defaults(func=_cmd_stream)
 
     demo = subparsers.add_parser("demo", help="run the full synthetic pipeline")
     demo.add_argument("--workdir", default="data/demo")

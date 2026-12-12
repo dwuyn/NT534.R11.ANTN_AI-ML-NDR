@@ -284,3 +284,22 @@ def test_rebuild_excludes_events_outside_horizon() -> None:
     assert state.dropped_late == 0
     assert state.evicted == 0
     assert [e["ts"] for e in state.snapshot(1100.0)] == [980.0, 1000.0]
+
+
+def test_arrival_exactly_at_last_emitted_end_is_kept() -> None:
+    stream = batch_events(
+        [{"ts": 1020.0}],
+        last_emitted_end=1020.0,
+        max_ts_seen=1020.0,
+    )
+    assert stream.dropped_late == 0
+    assert list(stream) == []
+    assert [e["ts"] for e in stream.pending] == [1020.0]
+
+
+def test_state_exposes_the_shared_high_water_mark() -> None:
+    state = RollingState(horizon_sec=21600, lateness_sec=120)
+    assert state.max_ts_seen is None
+    state.add({"ts": 1000.0})
+    state.add({"ts": 900.0})
+    assert state.max_ts_seen == 1000.0
