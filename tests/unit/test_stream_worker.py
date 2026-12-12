@@ -666,12 +666,13 @@ def test_worker_scores_the_first_batch_after_an_ecs_shaped_rebuild(
             [_detection(MOMENT)] if detector == "D2" else []
         ),
     )
-    entries = [
-        json.dumps(_conn(1000.0, "C1")),
-        json.dumps(_conn(1085.0, "C2")),
-    ]
+    # The crash leftover is replayed before the live queue is read, so this
+    # starts from the worst state: a failed rebuild, a backlog entry and one
+    # fresh raw record.
+    entries = [json.dumps(_conn(1000.0, "C1"))]
+    backlog = [json.dumps(_conn(1085.0, "REPLAY"))]
     stop = threading.Event()
-    client = FakeRedis(entries, stop)
+    client = FakeRedis(entries, stop, processing=backlog)
     sink = FakeSink()
 
     run_worker(
@@ -686,7 +687,10 @@ def test_worker_scores_the_first_batch_after_an_ecs_shaped_rebuild(
     assert heartbeat["rebuilt_events"] == 0
     assert heartbeat["rebuild_ok"] is False
     assert heartbeat["rebuild_skipped_shape"] == 2
-    assert client.removed == entries
+    assert sorted(json.loads(value)["uid"] for value in client.removed) == [
+        "C1",
+        "REPLAY",
+    ]
     assert [event.snapshot_id for event in sink.detections] == ["fs-1020"]
 
 
