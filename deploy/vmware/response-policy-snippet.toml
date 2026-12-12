@@ -1,67 +1,101 @@
 # Playbook cho alert ML (ndr-ml-alerts) - them vao /etc/ndr/response-policy.toml
 # cua response worker tren ELK VM, KHONG thay the cac playbook hien co.
 #
-# `rule` la `kibana.alert.rule.rule_id` cua rule Kibana tuong ung; ML alert
-# duoc rule "ndr-ml-high-risk" bao, con cac rule theo kich ban (ndr-ml-*) la
-# ten ban giao de teammate tao them neu muon tach rieng tung kich ban.
+# An toan mac dinh (R54):
+#   - Bon playbook dang bat deu `status = "alert_only"`, KHONG co `direction`:
+#     response.py ket thuc alert_only (khong dung pfSense). `action` giu
+#     "Isolate" chi de qua validation schema cua cases_worker.
+#   - `max_age = 180` (cases_worker ban feb2ed5 chi chap nhan 1..180).
+#   - KHONG co playbook cho dns_tunneling: alert DNS khong khop playbook nao
+#     thi response.py ket thuc voi status alert_only, tuyet doi khong block
+#     resolver noi bo 10.77.0.30.
 #
-# Luu y cho `cases_worker` cua teammate (response/cases_worker.py):
-#   - `ttl` phai trong 30..600, `max_age` trong 1..180 o ban snapshot feb2ed5;
-#     ban moi cho phep 300. Neu worker con gioi han 180, doi max_age = 180.
-#   - Voi `action = "BlockPeerIP"`, worker con doi `source_ip` (IPv4 co dinh)
-#     va `asset` co trong [assets.*]; bo sung theo inventory truoc khi bat.
-#   - `Isolate` khong doi `source_ip`; worker chon asset theo IP nguon.
-#   - Playbook dns-tunnel la alert-only (R53): direction = "none", khong block.
-#     Tuyet doi khong doi thanh destination: alert DNS gop co the mang resolver
-#     noi bo 10.77.0.30 lam destination.ip, block se gay su co DNS toan lab.
-#   - Voi c2, chi block dich khi destination.ip != "10.77.0.30"; response.py
-#     khong co allowlist theo IP dich nen nguoi van hanh phai kiem tra truoc
-#     hoac khong bat auto-block khi alert tro ve resolver.
+# Bat blocking (R54/R55) chi sau khi lam du ca bon buoc:
+#   1. Bo playbook alert_only tuong ung o duoi (cases_worker tu choi `rule`
+#      trung), roi bo comment khoi variant blocking cung ten.
+#   2. Dien `source_ip` + `asset` that tu inventory cho cac playbook
+#      BlockPeerIP (asset phai co trong [assets.*] va cho phep action).
+#   3. Gan tag vao rule Kibana tuong ung: `ndr-auto-block` (block nguon) hoac
+#      `ndr-auto-block-dst` (block dich, chi cho c2). response.py chi tinh
+#      direction tu cac tag nay; khong co tag => alert_only, direction None.
+#   4. Voi c2: them `10.77.0.30` vao WHITELIST_IPS cua response.py truoc khi
+#      bat block dich. `decide_dst` co ton trong WHITELIST_IPS/NETS
+#      (`response.py:57-76,138`), neu khong them, resolver noi bo co the bi
+#      chan khi alert DNS/C2 gop mang no lam destination.ip.
+#   Khong bao gio bat blocking cho dns_tunneling.
 
 [playbooks.lan-scan]
 rule = "ndr-ml-lan-scan"
-status = "blocked"
-severity = "medium"
-direction = "source"
-action = "BlockPeerIP"
+status = "alert_only"
+severity = "high"
+action = "Isolate"
 ttl = 600
-max_age = 300
+max_age = 180
 
 [playbooks.bruteforce]
 rule = "ndr-ml-bruteforce"
-status = "blocked"
+status = "alert_only"
 severity = "high"
-direction = "source"
-action = "BlockPeerIP"
-ttl = 600
-max_age = 300
-
-[playbooks.c2]
-# destination = C2 server; KHONG block neu destination.ip = 10.77.0.30 (resolver).
-rule = "ndr-ml-c2-beaconing"
-status = "blocked"
-severity = "high"
-direction = "destination"
 action = "Isolate"
 ttl = 600
-max_age = 300
+max_age = 180
+
+[playbooks.c2]
+rule = "ndr-ml-c2-beaconing"
+status = "alert_only"
+severity = "high"
+action = "Isolate"
+ttl = 600
+max_age = 180
 
 [playbooks.lateral]
 rule = "ndr-ml-lateral"
-status = "blocked"
-severity = "high"
-direction = "source"
-action = "BlockPeerIP"
-ttl = 600
-max_age = 300
-
-[playbooks.dns-tunnel]
-# R53: alert/notify only. Khong block nguon va khong block dich (resolver
-# 10.77.0.30 co the la destination.ip cua alert DNS da gop).
-rule = "ndr-ml-dns-tunnel"
 status = "alert_only"
 severity = "high"
-direction = "none"
-action = "None"
+action = "Isolate"
 ttl = 600
-max_age = 300
+max_age = 180
+
+# --- Variant blocking (comment out, chi bat khi da lam du 4 buoc o tren) ---
+#
+# [playbooks.lan-scan-block]
+# rule = "ndr-ml-lan-scan"
+# status = "blocked"
+# severity = "high"
+# direction = "source"
+# action = "BlockPeerIP"
+# source_ip = "192.168.217.132"   # IP co dinh trong inventory, khong phai IP alert
+# asset = "victim"                # phai co trong [assets.*]
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.bruteforce-block]
+# rule = "ndr-ml-bruteforce"
+# status = "blocked"
+# severity = "high"
+# direction = "source"
+# action = "BlockPeerIP"
+# source_ip = "192.168.217.132"
+# asset = "victim"
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.c2-block]
+# rule = "ndr-ml-c2-beaconing"
+# status = "blocked"
+# severity = "high"
+# direction = "destination"
+# action = "Isolate"
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.lateral-block]
+# rule = "ndr-ml-lateral"
+# status = "blocked"
+# severity = "high"
+# direction = "source"
+# action = "BlockPeerIP"
+# source_ip = "192.168.217.132"
+# asset = "victim"
+# ttl = 600
+# max_age = 180

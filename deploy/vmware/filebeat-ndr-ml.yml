@@ -44,7 +44,10 @@ processors:
 
 output:
   redis:
-    hosts: ["192.168.230.133:6379"]
+    # Mac dinh: Filebeat chay tren ML VM, Redis publish 127.0.0.1:6379.
+    # Neu Filebeat chay tren sensor .130: doi thanh "192.168.230.133:6379"
+    # va mo compose/ufw theo runbook muc 7.
+    hosts: ["127.0.0.1:6379"]
     key: "ndr:raw"
     db: 0
     datatype: list
