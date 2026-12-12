@@ -13,6 +13,7 @@ set -euo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SELF_DIR/../.." && pwd)
 LAB_ROOT=${NDR_LAB_ROOT:-/mnt/hdd-other/ndr-lab}
+COLLECTION_STATE=/etc/ndr-lab/collection-onboot
 REPO_HOST=/opt/ndr-lab/repo
 WIN_ISO=${WIN_ISO:-/mnt/hdd-other/template/iso/win2022-eval.iso}
 VIRTIO_ISO=${VIRTIO_ISO:-/mnt/hdd-other/template/iso/virtio-win.iso}
@@ -111,21 +112,51 @@ chmod 0755 /usr/local/bin/ndr-lab
 # --------------------------------------------------------------------------
 # Collection mode: stop (never delete) tracecat and agents; --restore undoes it
 # --------------------------------------------------------------------------
+onboot_of() {
+    local id=$1 value
+    if [ -s "$COLLECTION_STATE/$id" ]; then
+        cat "$COLLECTION_STATE/$id"
+        return
+    fi
+    if [ "$id" = 300 ]; then
+        value=$(qm config 300 | sed -n 's/^onboot: *//p')
+    else
+        value=$(pct config 101 | sed -n 's/^onboot: *//p')
+    fi
+    printf '%s\n' "${value:-1}"
+}
+
+save_onboot() {
+    local id=$1
+    [ -s "$COLLECTION_STATE/$id" ] && return
+    onboot_of "$id" > "$COLLECTION_STATE/$id"
+}
+
 stop_collection() {
     log "collection mode: stopping tracecat (300) and agents (101)"
+    install -d -m 0700 "$COLLECTION_STATE"
+    # Remember the pre-collection value so --restore can put it back instead
+    # of assuming both guests booted before.
+    save_onboot 300
+    save_onboot 101
     qm set 300 --onboot 0 >/dev/null
     pct set 101 --onboot 0 >/dev/null
-    qm stop 300 --skiplock >/dev/null 2>&1 || true
+    # Graceful shutdown keeps the guest disk consistent; fall back to stop
+    # only when the shutdown timeout expires.
+    qm shutdown 300 --timeout 180 >/dev/null 2>&1 || \
+        qm stop 300 >/dev/null 2>&1 || true
     if pct config 101 | grep -q '^lock:'; then
         pct unlock 101 >/dev/null 2>&1 || true
     fi
-    pct stop 101 >/dev/null 2>&1 || true
+    pct shutdown 101 --timeout 180 >/dev/null 2>&1 || \
+        pct stop 101 >/dev/null 2>&1 || true
 }
 
 restore_collection() {
     log "restore mode: re-enabling tracecat (300) and agents (101)"
-    qm set 300 --onboot 1 >/dev/null
-    pct set 101 --onboot 1 >/dev/null
+    qm set 300 --onboot "$(onboot_of 300)" >/dev/null
+    pct set 101 --onboot "$(onboot_of 101)" >/dev/null
+    rm -f "$COLLECTION_STATE/300" "$COLLECTION_STATE/101"
     qm start 300 >/dev/null 2>&1 || true
     pct start 101 >/dev/null 2>&1 || true
 }
