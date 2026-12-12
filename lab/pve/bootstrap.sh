@@ -209,16 +209,23 @@ create_ct 212 ndr-client3 10.77.0.13 512 1 hdd-main:8
 # dnscat2-server), so the server needs TUN too. LXC does not pass it through
 # by default.
 ensure_tun() {
-    local id=$1
+    local id=$1 changed=0
     [ -f "/etc/pve/lxc/$id.conf" ] || {
         echo "container $id does not exist; cannot enable TUN" >&2
         return 1
     }
-    grep -q "c 10:200 rwm" "/etc/pve/lxc/$id.conf" || \
+    grep -q "c 10:200 rwm" "/etc/pve/lxc/$id.conf" || {
         echo "lxc.cgroup2.devices.allow: c 10:200 rwm" >> "/etc/pve/lxc/$id.conf"
-    grep -q "lxc.mount.entry: /dev/net/tun" "/etc/pve/lxc/$id.conf" || \
+        changed=1
+    }
+    grep -q "lxc.mount.entry: /dev/net/tun" "/etc/pve/lxc/$id.conf" || {
         echo "lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file,optional" >> "/etc/pve/lxc/$id.conf"
-    if [ -n "$(pct status "$id" 2>/dev/null | grep -o running || true)" ]; then
+        changed=1
+    }
+    # Only restart when the config actually changed: a plain bootstrap re-run
+    # must not interrupt in-flight collection inside the containers.
+    if [ "$changed" -eq 1 ] &&
+        pct status "$id" 2>/dev/null | grep -q running; then
         pct reboot "$id" >/dev/null 2>&1 || true
     fi
 }
