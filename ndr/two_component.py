@@ -331,8 +331,14 @@ def score_two_component(
     snapshots: Sequence[FeatureSnapshot],
     *,
     level: str | None = None,
+    budget: float | None = None,
 ) -> list[DetectionEvent]:
-    """Score snapshots with one component pair of a persisted model dir."""
+    """Score snapshots with one component pair of a persisted model dir.
+
+    ``budget`` re-derives the level threshold from the stored benign
+    calibrator at a different FP/day budget (the evaluation's matched-budget
+    arm); the trained threshold is used when it is ``None``.
+    """
 
     model_dir = Path(model_dir)
     metadata = ModelMetadata.model_validate_json(
@@ -381,7 +387,13 @@ def score_two_component(
         iforest_raw_scores(iforest, matrix),
         ids,
     )
-    threshold = _level_threshold(metadata, level)
+    threshold = (
+        _level_threshold(metadata, level)
+        if budget is None
+        else calibrator_supervised.threshold(
+            budget, components=COMPONENTS
+        )
+    )
     guard = event_guard(detector)
     rows = score_rows(
         calibrator_supervised,
