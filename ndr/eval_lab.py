@@ -4,14 +4,15 @@ The harness compares the teammate's Zeek notices and Suricata alerts with the
 heuristic baseline, the Isolation Forest component alone and the full
 supervised+forest model on the same report runs. The split file is the
 variant→``train|report`` map written for collection; attack runs follow that
-map, while benign runs belong to a day window only when their local start date
+map, while benign runs belong to a day window only when their UTC start date
 is a report day (days 3–5 are the held-out calibration days).
 
 Every arm produces ``AlertEvent``s and is scored through the same
 :func:`ndr.evaluation.evaluate` contract, so recall (Wilson), FP/day (Poisson)
-and MTTD come from one implementation. ``match_budget`` re-scores the model
-arms at the Zeek arm's observed FP/day on the same benign runs, or at ``F = 1``
-when that arm produced no false positive.
+and MTTD come from one implementation. ``match_budget`` re-scores each model
+detector-level at the Zeek arm's FP/day for the notices of that detector (or
+``F = 1`` when that detector's Zeek arm has no false positive, and for D6,
+which has no lab notice policy).
 
 The heuristic arm never goes through a model dir: the two-component models
 refuse the legacy scorers (R32), so their snapshots are scored directly with
@@ -22,7 +23,7 @@ trainer stored beside the components (R17b, R44).
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -46,7 +47,6 @@ from ndr.evaluation import evaluate
 from ndr.features.calibration import (
     BenignCalibrator,
     InsufficientBenignWindows,
-    calibrate_benign,
     score_rows,
 )
 from ndr.features.heuristics import (
@@ -57,21 +57,19 @@ from ndr.features.heuristics import (
     raw_score,
     scan_contributions,
 )
-from ndr.lab import LAB_RESOLVERS
-from ndr.lab_models import BENIGN_GROUP, LabDataset, train_supervised
+from ndr.features.layer0 import notice_slug
+from ndr.lab import LAB_RESOLVERS, TwoComponentFit, _fit_two_component
 from ndr.risk.engine import build_alerts
 from ndr.runtime import DETECTOR_MODELS, model_dirs_from_root
-from ndr.splits import observed_days
+from ndr.splits import RunSplit, observed_days
 from ndr.two_component import (
     COMPONENTS,
     TWO_COMPONENT_SCORER,
-    calibration_guard,
     calibration_iforest_filename,
     component_levels,
     detector_features,
     event_guard,
     feature_matrix,
-    fit_iforest,
     has_two_component,
     iforest_filename,
     iforest_raw_scores,
@@ -96,6 +94,16 @@ ARM_NAMES = PSEUDO_ARMS + MODEL_ARMS
 
 #: Model dirs with these keys hold the lab detectors this harness scores.
 DETECTOR_ORDER = ("D2", "D3", "D5", "D6", "D7")
+
+#: Zeek notice slug to the detector whose arm it represents. D6 has no lab
+#: notice policy, so its matched budget falls back to F = 1 and is recorded.
+NOTICE_DETECTORS = {
+    "port_scan": "D2",
+    "ssh_bruteforce": "D3",
+    "ftp_bruteforce": "D3",
+    "c2_beacon": "D5",
+    "dns_tunneling": "D7",
+}
 
 _RULE_INFO = {
     "D2": ("NDR-ML-SCAN-001", "ML Port Scan"),
@@ -134,19 +142,8 @@ class _Signals:
     alerts: list[AlertEvent] = field(default_factory=list)
     detections: list[DetectionEvent] = field(default_factory=list)
     kinds: dict[str, str] = field(default_factory=dict)
+    detectors: dict[str, str | None] = field(default_factory=dict)
     excluded_resolver: int = 0
-
-
-@dataclass
-class _Ablation:
-    """The ``no_layer0`` full-arm variant, fitted without ``l0_*`` columns."""
-
-    features: tuple[str, ...]
-    supervised: dict[str | None, Any]
-    iforest: dict[str | None, Any]
-    calibration_supervised: dict[str | None, BenignCalibrator]
-    calibration_iforest: dict[str | None, BenignCalibrator]
-    thresholds: dict[str | None, float]
 
 
 class _AblationUnavailable(Exception):
@@ -229,17 +226,27 @@ def _load_variant_splits(path: Path) -> dict[str, str]:
 
 
 def _run_day(run: GroundTruthRun) -> date:
-    """Local collection day of a run; the generator schedules on local time."""
+    """UTC collection day of a run, matching the labgen schedule (R47)."""
 
-    return run.start_ts.astimezone().date()
+    return run.start_ts.astimezone(UTC).date()
 
 
 def _run_is_evasive(run: GroundTruthRun) -> bool:
     for part in run.notes.replace(";", " ").split():
         key, separator, value = part.partition("=")
-        if separator and key.strip().lower() == "evasive":
-            return value.strip().lower() in {"true", "1", "yes"}
-    return False
+        if not separator or key.strip().lower() != "evasive":
+            continue
+        flag = value.strip().lower()
+        if flag in {"true", "1", "yes"}:
+            return True
+        if flag in {"false", "0", "no"}:
+            return False
+        raise ValueError(
+            f"{run.run_id}: invalid evasive flag {value!r}"
+        )
+    raise ValueError(
+        f"{run.run_id}: attack run has no evasive=true|false note"
+    )
 
 
 def _split_corpus(
@@ -266,6 +273,12 @@ def _split_corpus(
     benign = [run for run in runs if run.record.kind == "benign"]
     report_days = {_run_day(run.record) for run in report_attacks}
     train_days = {_run_day(run.record) for run in train_attacks}
+    overlap = report_days & train_days
+    if overlap:
+        raise ValueError(
+            "report and train attack runs share day(s) "
+            + ", ".join(sorted(day.isoformat() for day in overlap))
+        )
     report_benign = [
         run for run in benign if _run_day(run.record) in report_days
     ]
@@ -282,12 +295,7 @@ def _split_corpus(
         for run in benign
         if _run_day(run.record) not in report_days | train_days
     ]
-    calibration_source = "held-out"
-    if not calibration:
-        # A corpus without the dedicated calibration days still supports the
-        # ablation, at the cost of fitting its calibrators on train benign.
-        calibration = train_benign
-        calibration_source = "train"
+    calibration_source = "held-out" if calibration else "none"
 
     return _CorpusSplit(
         report=tuple(report_benign + report_attacks),
@@ -360,6 +368,9 @@ def _zeek_signals(runs: Sequence[_Run]) -> _Signals:
                 _pseudo_alert(key, ts, src, _peer(payload), note)
             )
             signals.kinds[key] = run.record.kind
+            signals.detectors[key] = NOTICE_DETECTORS.get(
+                notice_slug(note)
+            )
     return signals
 
 
@@ -415,11 +426,54 @@ def _metrics(
     )
 
 
+def _fp_per_day_by_detector(
+    signals: _Signals, split: _CorpusSplit
+) -> tuple[dict[str, float], float]:
+    """Zeek FP/day split by the detector each notice slug represents.
+
+    Alerts whose notice has no lab detector mapping are returned separately so
+    the aggregate rate stays reconcilable with the per-detector budgets.
+    """
+
+    benign = [run.record for run in split.benign]
+    attacks = [run.record for run in split.attacks]
+    runs = [*benign, *attacks]
+    rates = {detector: 0.0 for detector in DETECTOR_ORDER}
+    for detector in DETECTOR_ORDER:
+        alerts = [
+            alert
+            for alert in signals.alerts
+            if signals.detectors.get(alert.alert_id) == detector
+        ]
+        if not alerts:
+            continue
+        metrics = evaluate(
+            alerts,
+            [],
+            runs,
+            detection_run_kinds=signals.kinds,
+        )
+        rates[detector] = metrics["alert_fp_per_day"]["value"]
+    unmapped = [
+        alert
+        for alert in signals.alerts
+        if signals.detectors.get(alert.alert_id) is None
+    ]
+    unmapped_rate = (
+        evaluate(unmapped, [], runs, detection_run_kinds=signals.kinds)[
+            "alert_fp_per_day"
+        ]["value"]
+        if unmapped
+        else 0.0
+    )
+    return rates, unmapped_rate
+
+
 def _view(metrics: dict) -> dict:
     recall = metrics["run_recall"]
     fp = metrics["alert_fp_per_day"]
     return {
-        "recall": recall["value"],
+        "recall": recall["value"] if recall["total"] else None,
         "recall_ci": [recall["ci_low"], recall["ci_high"]],
         "fp_per_day": fp["value"],
         "fp_ci": [fp["ci_low"], fp["ci_high"]],
@@ -430,7 +484,12 @@ def _view(metrics: dict) -> dict:
     }
 
 
-def _arm_report(signals: _Signals, split: _CorpusSplit) -> dict:
+def _arm_report(
+    signals: _Signals,
+    split: _CorpusSplit,
+    *,
+    budgets: Mapping[str, float] | None = None,
+) -> dict:
     benign = [run.record for run in split.benign]
     attacks = [run.record for run in split.attacks]
     plain = [run for run in attacks if not _run_is_evasive(run)]
@@ -450,6 +509,8 @@ def _arm_report(signals: _Signals, split: _CorpusSplit) -> dict:
             "evasive": _view(_metrics(signals, benign, evasive)),
         }
     )
+    if budgets is not None:
+        report["budgets"] = dict(budgets)
     return report
 
 
@@ -613,152 +674,56 @@ def _iforest_events(
     ]
 
 
-def _ablation_rows(
-    detector: str,
-    model_dir: Path,
-    metadata: ModelMetadata,
-    run: _Run,
-    level: str | None,
-) -> list[tuple[FeatureSnapshot, int, str]]:
-    snapshots = snapshots_for_run(
-        detector, model_dir, run.path, metadata, level=level
-    )
-    rows: list[tuple[FeatureSnapshot, int, str]] = []
-    for snapshot in snapshots:
-        label = int(
-            run.record.kind == "attack"
-            and snapshot.entity.src_ip == run.record.attacker_ip
-        )
-        group = run.record.variant if label else BENIGN_GROUP
-        rows.append((snapshot, label, group))
-    return rows
-
-
 def _train_ablation(
     detector: str,
     metadata: ModelMetadata,
     model_dir: Path,
     split: _CorpusSplit,
     budget: float,
-) -> _Ablation:
+) -> TwoComponentFit:
+    """Fit the full pair through the trainer with ``l0_*`` removed.
+
+    The run split is identical to the corpus selection used by every other
+    arm; only the feature-name list differs, so the ablation isolates the
+    layer-0 contribution instead of mixing in different training data.
+    """
+
     features = tuple(
         name
         for name in detector_features(detector)
         if not name.startswith("l0_")
     )
-    train_attacks = [
-        run
-        for run in split.train_attacks
-        if detector in run.record.expected_detection
-    ]
     if not split.train_benign:
         raise _AblationUnavailable("no benign train-day runs")
-    if not train_attacks:
-        raise _AblationUnavailable(
-            f"no train-day attack runs for {detector}"
-        )
     if not split.calibration:
-        raise _AblationUnavailable("no calibration-day benign runs")
-
-    supervised: dict[str | None, Any] = {}
-    iforest: dict[str | None, Any] = {}
-    calibration_supervised: dict[str | None, BenignCalibrator] = {}
-    calibration_iforest: dict[str | None, BenignCalibrator] = {}
-    thresholds: dict[str | None, float] = {}
-    train_runs = sorted(
-        [*split.train_benign, *train_attacks],
-        key=lambda run: (run.record.start_ts, run.record.run_id),
+        raise _AblationUnavailable("no held-out calibration-day runs")
+    run_split = RunSplit(
+        train=[
+            run.path
+            for run in (*split.train_benign, *split.train_attacks)
+        ],
+        calibration=[run.path for run in split.calibration],
+        report=[run.path for run in split.report],
     )
-    guard = calibration_guard(detector)
-    calibration_records = [run.record for run in split.calibration]
-
-    for level in component_levels(detector) or (None,):
-        matrix_rows: list[list[float]] = []
-        labels: list[int] = []
-        groups: list[str] = []
-        for run in train_runs:
-            for snapshot, label, group in _ablation_rows(
-                detector, model_dir, metadata, run, level
-            ):
-                matrix_rows.append(
-                    [snapshot.features[name] for name in features]
-                )
-                labels.append(label)
-                groups.append(group)
-        label_array = np.asarray(labels, dtype=int)
-        if not label_array.any():
-            raise _AblationUnavailable(
-                f"{detector}: no train-day attack windows for the ablation"
-            )
-        if not (label_array == 0).any():
-            raise _AblationUnavailable(
-                f"{detector}: no benign train-day windows for the ablation"
-            )
-        matrix = np.asarray(matrix_rows, dtype=float)
-        dataset = LabDataset(
-            matrix=matrix,
-            labels=label_array,
-            groups=groups,
-            feature_names=list(features),
+    try:
+        return _fit_two_component(
+            detector,
+            run_split,
+            model_dir,
+            int(metadata.training.get("seed", 42)),
+            budget,
+            features=features,
+            baseline_dir=model_dir,
+            persist=False,
         )
-        forest = fit_iforest(matrix[label_array == 0])
-        model, _ = train_supervised(dataset)
-
-        calibration_snapshots: list[FeatureSnapshot] = []
-        for run in split.calibration:
-            calibration_snapshots.extend(
-                snapshots_for_run(
-                    detector, model_dir, run.path, metadata, level=level
-                )
-            )
-        eligible = [
-            snapshot
-            for snapshot in calibration_snapshots
-            if guard is None or guard(snapshot.features)
-        ]
-        if not eligible:
-            raise _AblationUnavailable(
-                f"{detector}: no guard-eligible calibration windows"
-            )
-        eligible_matrix = feature_matrix(eligible, features)
-        try:
-            calibrator_supervised, threshold = calibrate_benign(
-                supervised_raw_scores(model, eligible_matrix),
-                calibration_records,
-                f"{detector}-no-layer0-supervised",
-                budget,
-                components=COMPONENTS,
-            )
-            calibrator_iforest, _ = calibrate_benign(
-                iforest_raw_scores(forest, eligible_matrix),
-                calibration_records,
-                f"{detector}-no-layer0-iforest",
-                budget,
-                components=COMPONENTS,
-            )
-        except InsufficientBenignWindows as exc:
-            raise _AblationUnavailable(str(exc)) from exc
-
-        supervised[level] = model
-        iforest[level] = forest
-        calibration_supervised[level] = calibrator_supervised
-        calibration_iforest[level] = calibrator_iforest
-        thresholds[level] = threshold
-
-    return _Ablation(
-        features=features,
-        supervised=supervised,
-        iforest=iforest,
-        calibration_supervised=calibration_supervised,
-        calibration_iforest=calibration_iforest,
-        thresholds=thresholds,
-    )
+    except (InsufficientBenignWindows, ValueError) as exc:
+        raise _AblationUnavailable(str(exc)) from exc
 
 
 def _ablation_events(
     detector: str,
     level: str | None,
-    ablation: _Ablation,
+    ablation: TwoComponentFit,
     snapshots: Sequence[FeatureSnapshot],
     metadata: ModelMetadata,
 ) -> list[DetectionEvent]:
@@ -823,13 +788,19 @@ def _collect(
 def _model_signals(
     models: Path,
     split: _CorpusSplit,
-    budget: float,
-) -> tuple[dict[str, _Signals], list[dict[str, str]]]:
+    budgets: Mapping[str, float],
+) -> tuple[
+    dict[str, _Signals],
+    list[dict[str, str]],
+    bool,
+    dict[str, float],
+]:
     dirs = model_dirs_from_root(Path(models))
     signals = {name: _Signals() for name in MODEL_ARMS}
     skipped: list[dict[str, str]] = []
     scored = 0
     ablation_ready = False
+    applied: dict[str, float] = {}
     for detector in DETECTOR_ORDER:
         model_key = DETECTOR_MODELS[detector]
         model_dir = dirs.get(model_key)
@@ -851,6 +822,8 @@ def _model_signals(
             )
             continue
         scored += 1
+        budget = float(budgets[detector])
+        applied[detector] = budget
         levels = component_levels(detector) or (None,)
         heuristic = _heuristic_calibrators(detector, model_dir)
         forests = {
@@ -935,7 +908,7 @@ def _model_signals(
             f"{models}: no two-component model directory for any of "
             f"{list(DETECTOR_ORDER)}"
         )
-    return signals, skipped, ablation_ready
+    return signals, skipped, ablation_ready, applied
 
 
 def evaluate_lab(
@@ -950,9 +923,11 @@ def evaluate_lab(
     """Evaluate the five arms on the report split and write ``out``.
 
     ``splits`` is the collection variant map; benign report runs are selected
-    by the local day window of the report attack runs. ``match_budget``
-    re-scores the model arms at the Zeek arm's observed FP/day (``F = 1`` when
-    that arm has no false positive, recorded as ``match_budget_zero_fp``).
+    by the UTC day window of the report attack runs. ``match_budget`` gives
+    each detector-level the Zeek arm's FP/day for that detector's notices
+    (``F = 1`` for a detector whose Zeek arm has no false positive, and for
+    D6, which has no lab notice policy); the fallbacks are recorded in
+    ``match_budget_detectors``.
     """
 
     requested = float(budget)
@@ -970,18 +945,47 @@ def evaluate_lab(
         SURICATA_ARM: _arm_report(suricata, split),
     }
 
-    zero_fp = False
+    zeek_rates, zeek_unmapped = _fp_per_day_by_detector(zeek, split)
+    observed = float(reports[ZEEK_ARM]["plain"]["fp_per_day"])
+    zero_fp = observed == 0.0
     budget_used = requested
+    detector_budgets = {
+        detector: requested for detector in DETECTOR_ORDER
+    }
+    budget_details: dict[str, dict[str, Any]] = {
+        detector: {"budget": requested, "source": "requested"}
+        for detector in DETECTOR_ORDER
+    }
     if match_budget:
-        observed = float(reports[ZEEK_ARM]["plain"]["fp_per_day"])
-        if observed > 0.0:
-            budget_used = observed
-        else:
-            budget_used = 1.0
-            zero_fp = True
+        budget_used = observed if observed > 0.0 else 1.0
+        notice_detectors = set(NOTICE_DETECTORS.values())
+        for detector in DETECTOR_ORDER:
+            if detector not in notice_detectors:
+                detector_budgets[detector] = 1.0
+                budget_details[detector] = {
+                    "zeek_fp_per_day": None,
+                    "budget": 1.0,
+                    "source": "no_zeek_arm",
+                }
+                continue
+            rate = float(zeek_rates[detector])
+            if rate > 0.0:
+                detector_budgets[detector] = rate
+                budget_details[detector] = {
+                    "zeek_fp_per_day": rate,
+                    "budget": rate,
+                    "source": "zeek",
+                }
+            else:
+                detector_budgets[detector] = 1.0
+                budget_details[detector] = {
+                    "zeek_fp_per_day": 0.0,
+                    "budget": 1.0,
+                    "source": "zero_fp",
+                }
 
-    signals, skipped, ablation_ready = _model_signals(
-        Path(models), split, budget_used
+    signals, skipped, ablation_ready, applied = _model_signals(
+        Path(models), split, detector_budgets
     )
     for name in MODEL_ARMS:
         if name == NO_LAYER0_ARM and not ablation_ready:
@@ -995,14 +999,21 @@ def evaluate_lab(
             )
             reports[name] = {"skipped": reason}
             continue
-        reports[name] = _arm_report(signals[name], split)
+        reports[name] = _arm_report(
+            signals[name], split, budgets=applied
+        )
 
     result = {
         "arms": {name: reports[name] for name in ARM_NAMES},
         "budget_used": budget_used,
         "budget_requested": requested,
+        "budget_applied": detector_budgets,
+        "budget_applied_scored": applied,
+        "zeek_fp_per_detector": zeek_rates,
+        "zeek_fp_unmapped": zeek_unmapped,
         "match_budget": bool(match_budget),
         "match_budget_zero_fp": zero_fp,
+        "match_budget_detectors": budget_details,
         "excluded_resolver": {
             name: reports[name].get("excluded_resolver", 0)
             for name in ARM_NAMES

@@ -104,9 +104,14 @@ def fixture_corpus(tmp_path: Path) -> Path:
         benign / "eve.jsonl",
         [_eve(report_day + 8 * HOUR + 120, BENIGN_SRC, VICTIM)],
     )
-    write_run(
+    benign_b = write_run(
         root, "report-benign-b", "D5", kind="benign", variant="browsing",
         start=report_day + 9 * HOUR, duration=1800,
+    )
+    _append(
+        benign_b / "notice.jsonl",
+        [_notice(report_day + 9 * HOUR + 60, BENIGN_SRC,
+                 "NDR::C2_Beacon", VICTIM)],
     )
 
     attack = write_run(
@@ -190,29 +195,30 @@ def test_eval_reports_exact_arm_metrics_and_evasive_split(
     assert result["match_budget"] is False
     assert result["match_budget_zero_fp"] is False
 
-    # One benign-origin notice and one benign-origin eve alert over the two
-    # 30-minute report benign runs: 1 / (3600 / 86400) = 24 false positives
+    # Two benign-origin notices and one benign-origin eve alert over the two
+    # 30-minute report benign runs: 2 / (3600 / 86400) = 48 false positives
     # per observed day. The calibration-day notice is out of the report days.
     zeek = arms["zeek_script"]
     assert zeek["recall"] == 1.0
     assert zeek["detected"] == 1
     assert zeek["runs"] == 1
-    assert zeek["alerts"] == 2
-    assert zeek["fp_alerts"] == 1
-    assert zeek["fp_per_day"] == 24.0
+    assert zeek["alerts"] == 3
+    assert zeek["fp_alerts"] == 2
+    assert zeek["fp_per_day"] == 48.0
     assert zeek["mttd_sec"] == 60.0
     assert zeek["attack_unmatched"] == 0
     assert zeek["recall_ci"] == pytest.approx(
         [0.20654329147389294, 1.0]
     )
     assert zeek["fp_ci"] == pytest.approx(
-        [0.6076273916229575, 133.71944138253357]
+        [5.813022685055162, 173.39250402537505]
     )
-    assert zeek["plain"]["recall"] == 0.0
+    assert zeek["plain"]["recall"] is None
     assert zeek["plain"]["detected"] == 0
+    assert zeek["plain"]["runs"] == 0
     assert zeek["evasive"]["recall"] == 1.0
     assert zeek["evasive"]["detected"] == 1
-    assert zeek["evasive"]["fp_per_day"] == 24.0
+    assert zeek["evasive"]["fp_per_day"] == 48.0
     assert zeek["excluded_resolver"] == 1
 
     suricata = arms["suricata"]
@@ -222,7 +228,8 @@ def test_eval_reports_exact_arm_metrics_and_evasive_split(
     assert suricata["fp_alerts"] == 1
     assert suricata["fp_per_day"] == 24.0
     assert suricata["mttd_sec"] == 120.0
-    assert suricata["plain"]["recall"] == 0.0
+    assert suricata["plain"]["recall"] is None
+    assert suricata["plain"]["runs"] == 0
     assert suricata["evasive"]["recall"] == 1.0
     assert suricata["excluded_resolver"] == 1
 
@@ -236,7 +243,7 @@ def test_eval_reports_exact_arm_metrics_and_evasive_split(
         assert arm["fp_alerts"] == 0
         assert arm["fp_per_day"] == 0.0
         assert arm["mttd_sec"] is None
-        assert arm["plain"]["recall"] == 0.0
+        assert arm["plain"]["recall"] is None
         assert arm["evasive"]["recall"] == 0.0
         assert arm["attack_unmatched"] == 0
 
@@ -248,18 +255,20 @@ def test_eval_reports_exact_arm_metrics_and_evasive_split(
     assert full["fp_per_day"] == 0.0
     assert full["fp_ci"] == pytest.approx([0.0, 88.53310689873446])
     assert full["mttd_sec"] == 300.0
-    assert full["plain"]["recall"] == 0.0
+    assert full["plain"]["recall"] is None
     assert full["plain"]["detected"] == 0
     assert full["evasive"]["recall"] == 1.0
     assert full["evasive"]["detected"] == 1
     assert full["evasive"]["mttd_sec"] == 300.0
     assert full["attack_unmatched"] == 0
+    assert full["budgets"] == {"D5": 1.0}
 
     ablation = arms["full_no_layer0"]
     assert ablation["recall"] == 1.0
     assert ablation["fp_per_day"] == 0.0
     assert ablation["evasive"]["recall"] == 1.0
-    assert ablation["plain"]["recall"] == 0.0
+    assert ablation["plain"]["recall"] is None
+    assert ablation["budgets"] == {"D5": 1.0}
 
     assert result["excluded_resolver"] == {
         "zeek_script": 1,
@@ -275,6 +284,10 @@ def test_eval_reports_exact_arm_metrics_and_evasive_split(
     assert result["days"]["attack_runs"] == 1
     assert result["days"]["benign_days"] == 1
     assert result["days"]["ablation_calibration"] == "held-out"
+    assert result["budget_applied"] == {
+        "D2": 1.0, "D3": 1.0, "D5": 1.0, "D6": 1.0, "D7": 1.0,
+    }
+    assert result["budget_applied_scored"] == {"D5": 1.0}
     assert {
         entry["detector"]
         for entry in result["skipped"]
@@ -285,19 +298,65 @@ def test_eval_reports_exact_arm_metrics_and_evasive_split(
     assert payload == result
 
 
-def test_match_budget_uses_zeek_fp_rate(tmp_path: Path) -> None:
+def test_match_budget_uses_per_detector_zeek_fp_rates(
+    tmp_path: Path,
+) -> None:
     result = _evaluate(tmp_path, match_budget=True)
 
     zeek_fp = result["arms"]["zeek_script"]["plain"]["fp_per_day"]
-    assert zeek_fp == 24.0
+    assert zeek_fp == 48.0
     assert result["budget_used"] == pytest.approx(zeek_fp)
-    assert result["budget_used"] == 24.0
+    assert result["budget_used"] == 48.0
     assert result["match_budget"] is True
     assert result["match_budget_zero_fp"] is False
 
-    # The model arms are re-scored at F=24/day, so they now alert on benign
-    # report windows (the F=1 run above had zero false positives).
+    assert result["zeek_fp_per_detector"] == {
+        "D2": 24.0,
+        "D3": 0.0,
+        "D5": 24.0,
+        "D6": 0.0,
+        "D7": 0.0,
+    }
+    assert (
+        sum(result["zeek_fp_per_detector"].values())
+        + result["zeek_fp_unmapped"]
+    ) == pytest.approx(zeek_fp)
+    details = result["match_budget_detectors"]
+    assert details["D2"] == {
+        "zeek_fp_per_day": 24.0, "budget": 24.0, "source": "zeek",
+    }
+    assert details["D5"] == {
+        "zeek_fp_per_day": 24.0, "budget": 24.0, "source": "zeek",
+    }
+    assert details["D3"]["source"] == "zero_fp"
+    assert details["D3"]["budget"] == 1.0
+    assert details["D7"]["source"] == "zero_fp"
+    assert details["D6"] == {
+        "zeek_fp_per_day": None, "budget": 1.0, "source": "no_zeek_arm",
+    }
+    expected = {
+        detector: (
+            detail["zeek_fp_per_day"]
+            if detail["source"] == "zeek"
+            else 1.0
+        )
+        for detector, detail in details.items()
+    }
+    assert result["budget_applied"] == expected
+    assert sum(result["budget_applied"].values()) == pytest.approx(
+        sum(expected.values())
+    )
+    # Only the D5 model directory exists in the fixture, so its applied
+    # budget equals the D5 Zeek rate and the scored sum matches that rate.
+    assert result["budget_applied_scored"] == {"D5": 24.0}
+    assert sum(result["budget_applied_scored"].values()) == pytest.approx(
+        result["zeek_fp_per_detector"]["D5"]
+    )
+
+    # The model arm is re-scored at the D5 Zeek rate, so it now alerts on
+    # benign report windows (the F=1 run above had zero false positives).
     assert result["arms"]["full"]["evasive"]["recall"] == 1.0
+    assert result["arms"]["full"]["budgets"] == {"D5": 24.0}
     assert result["arms"]["full"]["fp_per_day"] == 144.0
     assert result["arms"]["iforest_only"]["fp_per_day"] == 192.0
     assert result["arms"]["full_no_layer0"]["fp_per_day"] == 96.0
@@ -306,6 +365,7 @@ def test_match_budget_uses_zeek_fp_rate(tmp_path: Path) -> None:
 def test_match_budget_zero_zeek_fp_uses_f1(tmp_path: Path) -> None:
     root = fixture_corpus(tmp_path)
     (root / "report-benign-a" / "notice.jsonl").unlink()
+    (root / "report-benign-b" / "notice.jsonl").unlink()
 
     result = _evaluate(tmp_path, match_budget=True)
 
@@ -313,6 +373,9 @@ def test_match_budget_zero_zeek_fp_uses_f1(tmp_path: Path) -> None:
     assert result["budget_used"] == 1.0
     assert result["match_budget"] is True
     assert result["match_budget_zero_fp"] is True
+    assert result["match_budget_detectors"]["D5"]["source"] == "zero_fp"
+    assert result["match_budget_detectors"]["D5"]["budget"] == 1.0
+    assert set(result["budget_applied"].values()) == {1.0}
     assert result["arms"]["full"]["evasive"]["recall"] == 1.0
 
 
@@ -329,6 +392,111 @@ def test_attack_origin_unmatched_is_not_a_benign_fp(tmp_path: Path) -> None:
 
     assert zeek["recall"] == 1.0
     assert zeek["attack_unmatched"] == 1
-    assert zeek["alerts"] == 3
-    assert zeek["fp_alerts"] == 1
-    assert zeek["fp_per_day"] == 24.0
+    assert zeek["alerts"] == 4
+    assert zeek["fp_alerts"] == 2
+    assert zeek["fp_per_day"] == 48.0
+
+
+def test_attack_run_without_evasive_note_raises(tmp_path: Path) -> None:
+    root = fixture_corpus(tmp_path)
+    note = root / "report-attack" / "run.json"
+    payload = json.loads(note.read_text(encoding="utf-8"))
+    payload["notes"] = ""
+    note.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="evasive"):
+        _evaluate(tmp_path)
+
+
+def test_overlapping_report_and_train_days_raise(tmp_path: Path) -> None:
+    root = fixture_corpus(tmp_path)
+    note = root / "report-attack" / "run.json"
+    payload = json.loads(note.read_text(encoding="utf-8"))
+    start = DAY + 12 * HOUR
+    payload["start_ts"] = datetime.fromtimestamp(start, UTC).isoformat()
+    payload["end_ts"] = datetime.fromtimestamp(
+        start + 900, UTC
+    ).isoformat()
+    note.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="share day"):
+        _evaluate(tmp_path)
+
+
+def test_day_membership_is_timezone_independent(tmp_path: Path) -> None:
+    import os
+    import time
+
+    original = os.environ.get("TZ")
+    results = []
+    try:
+        for zone in ("Pacific/Honolulu", "Asia/Ho_Chi_Minh"):
+            os.environ["TZ"] = zone
+            time.tzset()
+            results.append(_evaluate(tmp_path))
+    finally:
+        if original is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original
+        time.tzset()
+
+    assert results[0]["days"] == results[1]["days"]
+    assert results[0]["arms"] == results[1]["arms"]
+    assert set(results[0]["days"]["report_dates"]).isdisjoint(
+        results[0]["days"]["train_dates"]
+    )
+
+
+def test_cli_lab_eval_compare_defaults_and_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ndr.cli import main
+
+    corpus = fixture_corpus(tmp_path)
+    models = fixture_models(tmp_path)
+    splits = fixture_splits(tmp_path)
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "lab-v3-splits.json").write_text(
+        splits.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    workdir = tmp_path / "cli-work"
+
+    rc = main(
+        [
+            "lab-eval",
+            "--compare",
+            "--runs",
+            str(corpus),
+            "--models",
+            str(models),
+            "--workdir",
+            str(workdir),
+        ]
+    )
+    assert rc == 0
+    default_out = workdir / "eval.json"
+    assert default_out.is_file()
+    payload = json.loads(default_out.read_text(encoding="utf-8"))
+    assert set(payload["arms"]) == set(ARM_NAMES)
+
+    custom = tmp_path / "custom-eval.json"
+    rc = main(
+        [
+            "lab-eval",
+            "--compare",
+            "--runs",
+            str(corpus),
+            "--models",
+            str(models),
+            "--workdir",
+            str(workdir),
+            "--out",
+            str(custom),
+        ]
+    )
+    assert rc == 0
+    assert custom.is_file()
+    assert json.loads(custom.read_text(encoding="utf-8")) == payload

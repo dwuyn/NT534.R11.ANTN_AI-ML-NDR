@@ -11,10 +11,11 @@ import shutil
 import subprocess
 from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 import joblib
 import numpy as np
@@ -26,6 +27,7 @@ from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.dns.train import train_dns_heuristic
 from ndr.evaluation import detection_matches_run, evaluate
 from ndr.features.calibration import (
+    BenignCalibrator,
     InsufficientBenignWindows,
     calibrate_benign,
     zero_window_floor,
@@ -531,16 +533,47 @@ def _lab_rows(
     return dataset, [run for run, _ in benign], [run for run, _ in attacks]
 
 
+@dataclass(frozen=True)
+class TwoComponentFit:
+    """In-memory artifacts fitted by :func:`_fit_two_component`."""
+
+    metadata: ModelMetadata
+    features: tuple[str, ...]
+    supervised: dict[str | None, Any]
+    iforest: dict[str | None, Any]
+    calibration_supervised: dict[str | None, BenignCalibrator]
+    calibration_iforest: dict[str | None, BenignCalibrator]
+    thresholds: dict[str | None, float]
+
+
 def _fit_two_component(
     detector: str,
     split: RunSplit,
     out_dir: Path,
     seed: int,
     fp_budget_per_day: float,
-) -> ModelMetadata:
-    features = list(detector_features(detector))
+    *,
+    features: Sequence[str] | None = None,
+    baseline_dir: Path | None = None,
+    persist: bool = True,
+) -> TwoComponentFit:
+    """Fit the supervised/Isolation-Forest pair on an explicit feature list.
+
+    ``baseline_dir`` holds the detector's snapshot baselines and metadata;
+    ``out_dir`` receives the artifacts when ``persist`` is true. The lab
+    evaluator calls this with ``features`` stripped of ``l0_*`` and
+    ``persist=False`` so the no-layer-0 ablation differs from the full arm
+    only by its feature list, never by its training or calibration data.
+    """
+
+    feature_names = (
+        tuple(features)
+        if features is not None
+        else tuple(detector_features(detector))
+    )
+    baseline = Path(out_dir) if baseline_dir is None else Path(baseline_dir)
     metadata = ModelMetadata.model_validate_json(
-        (out_dir / "metadata.json").read_text(encoding="utf-8")
+        (baseline / "metadata.json").read_text(encoding="utf-8")
     )
     calibration_runs = benign_runs(
         load_runs(split.calibration, LAB_RUN_FILENAMES[detector]),
@@ -549,7 +582,11 @@ def _fit_two_component(
     guard = calibration_guard(detector)
     levels = component_levels(detector)
     calibration_levels: dict[str, dict] = {}
-    thresholds: dict[str, float] = {}
+    thresholds: dict[str | None, float] = {}
+    supervised_models: dict[str | None, Any] = {}
+    iforest_models: dict[str | None, Any] = {}
+    calibrated_supervised: dict[str | None, BenignCalibrator] = {}
+    calibrated_iforest: dict[str | None, BenignCalibrator] = {}
     benign_train: list[GroundTruthRun] = []
     attack_train: list[GroundTruthRun] = []
     level_windows: dict[str, int] = {}
@@ -557,7 +594,7 @@ def _fit_two_component(
 
     for level in levels or (None,):
         dataset, benign_train, attack_train = _lab_rows(
-            detector, split, out_dir, features, metadata, level=level
+            detector, split, baseline, feature_names, metadata, level=level
         )
         benign_mask = dataset.labels == 0
         iforest = fit_iforest(dataset.matrix[benign_mask])
@@ -569,7 +606,7 @@ def _fit_two_component(
             calibration_snapshots.extend(
                 snapshots_for_run(
                     detector,
-                    out_dir,
+                    baseline,
                     data_path.parent,
                     metadata,
                     level=level,
@@ -591,7 +628,7 @@ def _fit_two_component(
                 zero_window_floor(COMPONENTS),
                 len(calibration_snapshots),
             )
-        matrix = feature_matrix(eligible, features)
+        matrix = feature_matrix(eligible, feature_names)
         run_records = [run for run, _ in calibration_runs]
         calibrator_supervised, threshold = calibrate_benign(
             supervised_raw_scores(supervised, matrix),
@@ -608,15 +645,20 @@ def _fit_two_component(
             components=COMPONENTS,
         )
 
-        joblib.dump(supervised, out_dir / supervised_filename(level))
-        joblib.dump(iforest, out_dir / iforest_filename(level))
-        calibrator_supervised.save(
-            out_dir / calibration_supervised_filename(level)
-        )
-        calibrator_iforest.save(
-            out_dir / calibration_iforest_filename(level)
-        )
-        thresholds[str(level)] = float(threshold)
+        if persist:
+            joblib.dump(supervised, out_dir / supervised_filename(level))
+            joblib.dump(iforest, out_dir / iforest_filename(level))
+            calibrator_supervised.save(
+                out_dir / calibration_supervised_filename(level)
+            )
+            calibrator_iforest.save(
+                out_dir / calibration_iforest_filename(level)
+            )
+        supervised_models[level] = supervised
+        iforest_models[level] = iforest
+        calibrated_supervised[level] = calibrator_supervised
+        calibrated_iforest[level] = calibrator_iforest
+        thresholds[level] = float(threshold)
         level_calibration = {
             "alpha": float(
                 calibrator_supervised.summary(fp_budget_per_day)["alpha"]
@@ -635,7 +677,7 @@ def _fit_two_component(
             "m": float(COMPONENTS),
             **calibration_levels["None"],
         }
-        threshold = thresholds["None"]
+        threshold = thresholds[None]
 
     training = dict(metadata.training)
     training.update(
@@ -663,7 +705,7 @@ def _fit_two_component(
     updated = metadata.model_copy(
         update={
             "created_at": datetime.now(UTC),
-            "features": features,
+            "features": list(feature_names),
             "scorer": TWO_COMPONENT_SCORER,
             "calibration_source": "lab",
             "threshold": float(threshold),
@@ -676,10 +718,19 @@ def _fit_two_component(
             },
         }
     )
-    (out_dir / "metadata.json").write_text(
-        updated.model_dump_json(indent=2), encoding="utf-8"
+    if persist:
+        (out_dir / "metadata.json").write_text(
+            updated.model_dump_json(indent=2), encoding="utf-8"
+        )
+    return TwoComponentFit(
+        metadata=updated,
+        features=feature_names,
+        supervised=supervised_models,
+        iforest=iforest_models,
+        calibration_supervised=calibrated_supervised,
+        calibration_iforest=calibrated_iforest,
+        thresholds=thresholds,
     )
-    return updated
 
 
 def _level_label(level: str | None) -> str:
@@ -718,7 +769,7 @@ def train_lab_detector(
     )
     return _fit_two_component(
         detector, split, out_dir, seed, fp_budget_per_day
-    )
+    ).metadata
 
 
 def train_lab_models(
