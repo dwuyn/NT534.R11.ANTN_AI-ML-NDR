@@ -23,7 +23,7 @@ Theo spec [09](./09-ml-redesign.md) §6.1, §6.3–6.4:
 - Không dùng public để chọn ngưỡng hay báo cáo FP/ngày; mọi ngưỡng chỉ calibrate trên benign của môi trường mục tiêu.
 - Scorer train từ public chỉ được dùng sau 3 kiểm tra §6.4: environment probe, leave-one-source-out, và phải thắng heuristic cùng detector.
 - **D3 public chỉ guard-limited**: benign CIC-IDS-2017 gần như không có failed auth nên calibration suy biến; model public dùng như guard `auth_fail_count ≥ 5`, threshold triển khai vẫn lấy từ benign target.
-- `models-public/` được phép calibrate trên benign public theo spec §6.1, ghi `calibration_source="public"` + ngân sách trong metadata; trước triển khai vẫn phải chạy `ndr recalibrate` trên benign của mạng đích.
+- `models-public/` được phép calibrate trên benign public theo spec §6.1, ghi `calibration_source="public"` + ngân sách trong metadata. **Giai đoạn lab-v3 không triển khai `models-public/`**: model triển khai là model lab-v3 recalibrate trên benign mạng đích ([`11-lab-ml.md`](./11-lab-ml.md)); public chỉ giữ để so sánh.
 
 ## Quy trình public v3
 
@@ -83,6 +83,36 @@ PCAP MTA có thể chứa malware sống. Chỉ xử lý trong VM dataset cô l�
 - Image v2 chỉ chứa code; model do `ndr lab-train` sinh theo split manifest và mount lúc chạy. Image v1 `ndr-ml:0.2.0` có model + smoke fixture là artifact lịch sử, không tái lập từ repo.
 - Chưa chuyển sang ML VM target, chưa chạy `run-infer.sh` cron, chưa `--export-elk` vì thiếu `ML_HOST` và ELK credentials/CA.
 
+## Lab PVE v3 (`data/lab-v3`)
+
+Nguồn dữ liệu chính của giai đoạn lab-v3 là corpus tự thu trên PVE, không phải public:
+
+- Capture `tcpdump` trên `vmbr1` tách hai luồng internal (LAN↔LAN) / external (qua gateway), merge theo giờ rồi replay bằng Docker ghim Zeek 9.0.1 + Suricata 8.0.x + ET Open snapshot (sha256 rule ghi trong manifest).
+- `lab/pve/daily.sh` dựng day manifest, prepare run `data/lab-v3/<run-id>/` (mỗi `run.json` + `conn,dns,http,ssl,ssh,ftp,files,smb_*,dce_rpc,notice.jsonl` + `eve.jsonl`), cắt benign theo host nguồn, rồi `dataset-qc`.
+- Lịch ngày 1–2 train, 3–5 calibration (benign), 6–7 report; ngày của run tính theo UTC; biến thể train/report chốt trong `configs/lab-v3-splits.json`.
+
+```bash
+# Kiểm tra topology và chạy một ngày thu (trên PVE)
+uv run ndr labgen inventory --json
+lab/pve/daily.sh --day 2026-12-12 --dry-run   # chỉ liệt kê retention, không merge
+lab/pve/daily.sh --day 2026-12-12
+
+# Chạy attack/benign thủ công khi cần
+uv run ndr labgen attack --split train --day 2026-12-13 --seed 7
+uv run ndr labgen benign --profile client --day 2026-12-13
+uv run ndr labgen day-manifest --day 2026-12-13 --out /mnt/hdd-other/ndr-lab/manifests/2026-12-13.json
+
+# Train/eval corpus đã chép về repo
+uv run ndr lab-train --runs data/lab-v3 --splits configs/lab-v3-splits.json --out models-lab-v3
+uv run ndr lab-eval --runs data/lab-v3 --models models-lab-v3 --compare \
+  --out data/lab-v3/eval/eval.json
+uv run ndr lab-eval --runs data/lab-v3 --models models-lab-v3 --compare \
+  --match-budget --out data/lab-v3/eval/eval-matched.json
+```
+
+- `data/lab-v3/` gitignore (pcap/log lớn); artifact báo cáo là `data/lab-v3/eval/eval.json`, `data/lab-v3/eval/eval-matched.json`, `models-lab-v3/*/metadata.json` và `docs/ai-ml-ndr/audits/lab-v3.md`.
+- Chi tiết topology, biến thể né ngưỡng, hai thành phần model và stream worker: [`11-lab-ml.md`](./11-lab-ml.md).
+
 ## Artifact của đồ án
 
 - `models-public/` (gitignore) build bằng `ndr public-train` từ `data/runs-v3` +
@@ -90,7 +120,7 @@ PCAP MTA có thể chứa malware sống. Chỉ xử lý trong VM dataset cô l�
   detector được build riêng (`--detectors Dx`) rồi ghép cây cuối, sinh lại
   `MANIFEST.json`/`public-eval.json`/`SHA256SUMS`. `public-eval.json` là số report
   authoritative; audit doc tương ứng đã cập nhật theo.
-- Không commit model: `models/`, `models-lab/`, `models-public/`, `artifacts/smoke/` đều gitignore.
+- Không commit model: `models/`, `models-lab/`, `models-public/`, `artifacts/smoke/` đều gitignore; `models-lab-v3/` (output của `lab-train` lab-v3) cũng là artifact, không commit.
 - `configs/lab-splits.json` v0 chỉ để smoke pipeline (benign laptop vs attack PVE, D3 lấy từ CIC), chưa dùng để báo cáo.
 - Model lab sinh bằng `uv run ndr lab-train --runs data/lab --splits configs/lab-splits.json --out models-lab`; đánh giá bằng `lab-eval` trên đúng tập Report.
 

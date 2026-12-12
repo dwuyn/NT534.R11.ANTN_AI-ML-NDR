@@ -8,12 +8,25 @@ from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
 from statistics import fmean
-from typing import TYPE_CHECKING, Iterable, Sequence
+from typing import TYPE_CHECKING, Collection, Iterable, Sequence
 
 from publicsuffix2 import PublicSuffixList
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
+from ndr.features.heuristics import dns_contributions, raw_score
+from ndr.features.layer0 import (
+    LAYER0_ALL_FEATURES,
+    LAYER0_HEURISTIC_FEATURE,
+    Layer0Index,
+    zero_layer0_features,
+)
+from ndr.features.long_window import (
+    LONG_WINDOW_DNS_ENTITY_FEATURES,
+    LONG_WINDOW_DNS_FEATURES,
+    LongWindowDnsEntityIndex,
+    LongWindowDnsIndex,
+)
 from ndr.features.windows import (
     DNS_MIN_EVENTS,
     DNS_WINDOW_HOP_SECONDS,
@@ -27,7 +40,7 @@ from ndr.zeek import DnsRecord
 if TYPE_CHECKING:
     from ndr.features.dns_baseline import DnsBaselineProfile
 
-DNS_FEATURE_SET_VERSION = "v0.5.1"
+DNS_FEATURE_SET_VERSION = "v0.7.0"
 
 DNS_FEATURE_NAMES: tuple[str, ...] = (
     "query_count",
@@ -60,6 +73,18 @@ DNS_FEATURE_NAMES: tuple[str, ...] = (
     "subdomain_rarity_mean",
     "dga_like_score_mean",
     "tunnel_score",
+) + LONG_WINDOW_DNS_FEATURES + LONG_WINDOW_DNS_ENTITY_FEATURES + LAYER0_ALL_FEATURES
+
+#: D7's learned-arm input. ``l0_heuristic`` is exactly the DNS heuristic score
+#: the separate heuristic component consumes, and it is derivable from the
+#: ``unique_subdomains`` and ``entropy_mean`` columns already in the matrix, so
+#: feeding it to the LGBM would make the two Bonferroni-combined p-values
+#: depend on the same evidence. The layer-0 log counts stay in the matrix so a
+#: lab capture with the notice/suricata policies can use them. Snapshots still
+#: carry every ``DNS_FEATURE_NAMES`` key and Task 7's supervised lab models
+#: consume ``l0_heuristic`` directly.
+DNS_LGBM_FEATURES: tuple[str, ...] = tuple(
+    name for name in DNS_FEATURE_NAMES if name != LAYER0_HEURISTIC_FEATURE
 )
 
 VOWELS = frozenset("aeiou")
@@ -351,15 +376,37 @@ def build_dns_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    resolvers: Collection[str] = (),
+    layer0: Layer0Index | None = None,
 ) -> list[FeatureSnapshot]:
+    """Build (host, parent domain) DNS snapshots.
+
+    ``resolvers`` names the internal caching/forwarding hosts. The spec
+    scores client queries only, so a resolver source is dropped from the
+    entity set entirely instead of teaching D7 that its upstream fan-out is a
+    tunnel.
+    """
+
     snapshots: list[FeatureSnapshot] = []
+    excluded = set(resolvers)
+    candidates = list(
+        dns_candidates(
+            record for record in records if record.orig_h not in excluded
+        )
+    )
+    long_window = LongWindowDnsIndex(candidates, exclude_hosts=excluded)
+    entity_long_window = LongWindowDnsEntityIndex(candidates)
+    long_window_cache: dict[tuple[str, float], dict[str, float]] = {}
+    entity_long_window_cache: dict[
+        tuple[str, str, float], dict[str, float]
+    ] = {}
     pairs, total = select_window_pairs(
-        (
-            pair
-            for pair in group_dns_windows(
-                dns_candidates(records), window_sec=window_sec, hop_sec=hop_sec
-            )
-            if len(pair[1]) >= min_events
+        group_dns_windows(
+            candidates,
+            window_sec=window_sec,
+            hop_sec=hop_sec,
+            min_events=min_events,
+            entity_min_events=min_events,
         ),
         limit,
         seed,
@@ -367,6 +414,30 @@ def build_dns_snapshots(
     if stats is not None:
         stats["total_windows"] = total
     for key, window_records in pairs:
+        end_ts = key.start_ts + window_sec
+        features = compute_dns_features(
+            window_records, baseline, key.start_ts, window_sec
+        )
+        cached = long_window_cache.get((key.src_ip, end_ts))
+        if cached is None:
+            cached = long_window.features(key.src_ip, end_ts=end_ts)
+            long_window_cache[(key.src_ip, end_ts)] = cached
+        features.update(cached)
+        entity_key = (key.src_ip, key.parent_domain, end_ts)
+        entity_cached = entity_long_window_cache.get(entity_key)
+        if entity_cached is None:
+            entity_cached = entity_long_window.features(
+                key.src_ip, key.parent_domain, end_ts=end_ts
+            )
+            entity_long_window_cache[entity_key] = entity_cached
+        features.update(entity_cached)
+        heuristic = raw_score(dns_contributions(features))
+        features.update(
+            layer0.features(key.src_ip, start=key.start_ts, end=end_ts)
+            if layer0 is not None
+            else zero_layer0_features()
+        )
+        features["l0_heuristic"] = heuristic
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
@@ -385,9 +456,7 @@ def build_dns_snapshots(
                     src_ip=key.src_ip,
                     domain=key.parent_domain,
                 ),
-                features=compute_dns_features(
-                    window_records, baseline, key.start_ts, window_sec
-                ),
+                features=features,
                 context={
                     "query_count": len(window_records),
                     "uids": sorted({record.uid for record in window_records})[:100],

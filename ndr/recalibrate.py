@@ -31,33 +31,42 @@ from ndr.dataqc import qc_run
 from ndr.features.calibration import (
     BenignCalibrator,
     InsufficientBenignWindows,
+    calibrate_benign,
     zero_window_floor,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.windows import MIN_EVENTS, WINDOW_HOP_SECONDS, WINDOW_SECONDS
 from ndr.splits import observed_days
+from ndr.two_component import (
+    COMPONENTS,
+    IFOREST_MODEL_NAME,
+    MODEL_NAMES,
+    SUPERVISED_MODEL_NAME,
+    calibration_guard,
+    calibration_iforest_filename,
+    calibration_supervised_filename,
+    component_levels,
+    detector_features,
+    detector_for_model_name,
+    feature_matrix,
+    fit_iforest,
+    has_two_component,
+    iforest_filename,
+    iforest_raw_scores,
+    snapshots_for_run,
+    supervised_filename,
+    supervised_raw_scores,
+)
 
-MODEL_NAMES = {
-    "anomaly_iforest": "D1",
-    "scan_heuristic": "D2",
-    "brute_heuristic": "D3",
-    "malware_heuristic": "D4",
-    "beaconing_heuristic_iforest": "D5",
-    "lateral_rule": "D6",
-    "beaconing_heuristic": "D5",
-    "dns_tunnel_lgbm": "D7",
-    "dns_tunnel_heuristic": "D7",
-}
 SUPPORTED = ", ".join(f"{name} ({detector})" for name, detector in MODEL_NAMES.items())
 MANIFEST = "run.json"
 
 
 def _detector(metadata: ModelMetadata) -> str:
-    detector = MODEL_NAMES.get(metadata.model_name)
-    if detector is None:
-        raise ValueError(
-            f"unsupported model {metadata.model_name!r}; expected one of: {SUPPORTED}"
-        )
-    return detector
+    try:
+        return detector_for_model_name(metadata.model_name)
+    except ValueError as exc:
+        raise ValueError(f"{exc}; expected one of: {SUPPORTED}") from exc
 
 
 def _expected_contract(detector: str) -> tuple[str, tuple[str, ...]]:
@@ -94,9 +103,9 @@ def _expected_contract(detector: str) -> tuple[str, tuple[str, ...]]:
         )
 
         return LATERAL_FEATURE_SET_VERSION, LATERAL_FEATURE_NAMES
-    from ndr.features.dns import DNS_FEATURE_NAMES, DNS_FEATURE_SET_VERSION
+    from ndr.features.dns import DNS_FEATURE_SET_VERSION, DNS_LGBM_FEATURES
 
-    return DNS_FEATURE_SET_VERSION, DNS_FEATURE_NAMES
+    return DNS_FEATURE_SET_VERSION, DNS_LGBM_FEATURES
 
 
 def _check_contract(metadata: ModelMetadata, detector: str) -> None:
@@ -110,6 +119,22 @@ def _check_contract(metadata: ModelMetadata, detector: str) -> None:
         raise ValueError(
             f"model {detector} feature list differs from {detector} features; "
             "refusing to recalibrate a mismatched scorer"
+        )
+
+
+def _check_two_component_contract(metadata: ModelMetadata, detector: str) -> None:
+    version, _ = _expected_contract(detector)
+    if metadata.feature_set_version != version:
+        raise ValueError(
+            f"model {detector} feature_set_version "
+            f"{metadata.feature_set_version!r} != current {version!r}; "
+            "refusing to recalibrate a mismatched scorer"
+        )
+    expected = list(detector_features(detector))
+    if list(metadata.features) != expected:
+        raise ValueError(
+            f"model {detector} feature list differs from its full lab "
+            "feature vector; refusing to recalibrate a mismatched scorer"
         )
 
 
@@ -194,6 +219,8 @@ def _write_metadata(
     old_model: Path,
     budget: float,
     windows: int,
+    *,
+    iforest_runs: Sequence[GroundTruthRun] | None = None,
 ) -> ModelMetadata:
     training = dict(metadata.training)
     training["previous_calibration_source"] = training.get(
@@ -204,6 +231,8 @@ def _write_metadata(
     )
     training["calibration_source"] = "target"
     training["calibration_runs"] = [run.run_id for run in runs]
+    if iforest_runs is not None:
+        training["iforest_runs"] = [run.run_id for run in iforest_runs]
     training["calibration_windows"] = windows
     training["fp_budget_per_day"] = float(budget)
     training["recalibrated_from"] = str(old_model)
@@ -212,11 +241,17 @@ def _write_metadata(
     if isinstance(allowlist, dict):
         allowlist = dict(allowlist)
         allowlist["popularity_source"] = "target"
-        allowlist["popularity_runs"] = [run.run_id for run in runs]
+        allowlist.setdefault(
+            "popularity_runs", [run.run_id for run in runs]
+        )
         training["allowlist"] = allowlist
     updated = ModelMetadata.model_validate(
         metadata.model_copy(
-            update={"training": training, "created_at": datetime.now(UTC)}
+            update={
+                "training": training,
+                "calibration_source": "target",
+                "created_at": datetime.now(UTC),
+            }
         ).model_dump()
     )
     (out_dir / "metadata.json").write_text(
@@ -307,6 +342,7 @@ def _recalibrate_d2(
                 profile,
                 min_events=min_events,
                 window_sec=window,
+                layer0=Layer0Index.from_run_dir(path.parent),
             )
         )
     if not profile_snapshots:
@@ -320,6 +356,7 @@ def _recalibrate_d2(
                 profile,
                 min_events=min_events,
                 window_sec=window,
+                layer0=Layer0Index.from_run_dir(path.parent),
             )
         )
     if not snapshots:
@@ -373,6 +410,7 @@ def _recalibrate_d3(
                 profile,
                 min_events=min_events,
                 window_sec=window,
+                layer0=Layer0Index.from_run_dir(run_dir),
             )
         )
     raw = np.asarray(
@@ -440,6 +478,7 @@ def _recalibrate_d5(
         save_profile,
     )
     from ndr.features.beacon import build_beacon_snapshots
+    from ndr.features.heuristics import beacon_guard
     from ndr.zeek import iter_conn_jsonl
 
     scorecard = metadata.scorer == BEACON_SCORER_SCORECARD
@@ -459,6 +498,9 @@ def _recalibrate_d5(
         joblib.load(out_dir / "iforest.joblib") if scorecard else None
     )
     records = [run for run, _ in runs]
+    layer0_by_run = {
+        run_dir: Layer0Index.from_run_dir(run_dir) for _, run_dir in runs
+    }
     levels_info = metadata.training.get("levels", {})
     levels: dict[str, dict] = {}
     calibration: dict[str, float] = {}
@@ -481,16 +523,26 @@ def _recalibrate_d5(
                     hop_sec=hop_sec,
                     level=level,
                     popularity_baseline=popularity,
+                    layer0=layer0_by_run[run_dir],
                 )
             )
         if not snapshots:
             raise InsufficientBenignWindows(
                 f"D5-{level}", zero_window_floor(components), 0
             )
+        eligible = [
+            snapshot
+            for snapshot in snapshots
+            if beacon_guard(snapshot.features)
+        ]
+        if not eligible:
+            raise InsufficientBenignWindows(
+                f"D5-{level}", zero_window_floor(components), 0
+            )
         windows += len(snapshots)
         calibrator_heuristic, threshold = _fit(
             f"D5-{level}-heuristic",
-            heuristic_raw_scores(snapshots),
+            heuristic_raw_scores(eligible),
             records,
             budget,
             components=components,
@@ -505,16 +557,18 @@ def _recalibrate_d5(
             "threshold": float(threshold),
             "fp_budget_per_day": float(budget),
             "calibration_windows": len(snapshots),
+            "guard_windows": len(eligible),
             "components": components,
             "heuristic": calibrator_heuristic.summary(budget),
         }
         calibration[f"{level}_threshold"] = float(threshold)
         calibration[f"{level}_window_seconds"] = float(window_sec)
         calibration[f"{level}_hop_seconds"] = float(hop_sec)
+        calibration[f"{level}_guard_windows"] = float(len(eligible))
         for key, value in calibrator_heuristic.summary(budget).items():
             calibration[f"{level}_heuristic_{key}"] = value
         if iforest is not None:
-            matrix = iforest_matrix(snapshots)
+            matrix = iforest_matrix(eligible)
             calibrator_iforest, _ = _fit(
                 f"D5-{level}-iforest",
                 anomaly_raw(iforest, matrix),
@@ -524,7 +578,7 @@ def _recalibrate_d5(
             )
             calibrator_novelty, _ = _fit(
                 f"D5-{level}-novelty",
-                novelty_raw_scores(snapshots),
+                novelty_raw_scores(eligible),
                 records,
                 budget,
                 components=components,
@@ -571,7 +625,10 @@ def _recalibrate_d6(
     for _, run_dir in runs:
         snapshots.extend(
             build_lateral_snapshots(
-                load_lateral_events(run_dir), profile, min_events=min_events
+                load_lateral_events(run_dir),
+                profile,
+                min_events=min_events,
+                layer0=Layer0Index.from_run_dir(run_dir),
             )
         )
     raw = np.asarray(
@@ -597,8 +654,9 @@ def _recalibrate_d7(
     budget: float,
 ) -> tuple[ModelMetadata, int]:
     from ndr.dns.train import COMPONENTS, heuristic_raw_scores
-    from ndr.features.dns import DNS_FEATURE_NAMES, build_dns_snapshots
+    from ndr.features.dns import DNS_LGBM_FEATURES, build_dns_snapshots
     from ndr.features.dns_baseline import load_dns_profile
+    from ndr.features.heuristics import dns_guard
     from ndr.features.lgbm import raw_scores
     from ndr.zeek import iter_dns_jsonl
 
@@ -606,6 +664,9 @@ def _recalibrate_d7(
     heuristic_only = metadata.scorer == "heuristic"
     lgbm = None if heuristic_only else joblib.load(out_dir / "lgbm.joblib")
     min_events = int(metadata.training.get("min_events", 10))
+    resolvers = tuple(
+        str(host) for host in (metadata.training.get("resolvers") or ())
+    )
     snapshots = []
     for _, run_dir in runs:
         snapshots.extend(
@@ -613,13 +674,22 @@ def _recalibrate_d7(
                 list(iter_dns_jsonl(run_dir / "dns.jsonl")),
                 profile,
                 min_events=min_events,
+                resolvers=resolvers,
+                layer0=Layer0Index.from_run_dir(run_dir),
             )
         )
     records = [run for run, _ in runs]
+    guard_snapshots = [
+        snapshot for snapshot in snapshots if dns_guard(snapshot.features)
+    ]
+    if not guard_snapshots:
+        raise InsufficientBenignWindows(
+            "D7", zero_window_floor(COMPONENTS if not heuristic_only else 1), 0
+        )
     if heuristic_only:
         calibrator_heuristic, threshold = _fit(
             "D7-heuristic",
-            heuristic_raw_scores(snapshots),
+            heuristic_raw_scores(guard_snapshots),
             records,
             budget,
         )
@@ -629,17 +699,18 @@ def _recalibrate_d7(
             for key, value in calibrator_heuristic.summary(budget).items()
         }
         calibration["threshold"] = float(threshold)
+        calibration["guard_windows"] = float(len(guard_snapshots))
     else:
         calibrator_lgbm, threshold = _fit(
             "D7-lgbm",
-            raw_scores(lgbm, _matrix(snapshots, DNS_FEATURE_NAMES)),
+            raw_scores(lgbm, _matrix(guard_snapshots, DNS_LGBM_FEATURES)),
             records,
             budget,
             components=COMPONENTS,
         )
         calibrator_heuristic, _ = _fit(
             "D7-heuristic",
-            heuristic_raw_scores(snapshots),
+            heuristic_raw_scores(guard_snapshots),
             records,
             budget,
             components=COMPONENTS,
@@ -657,13 +728,208 @@ def _recalibrate_d7(
             }
         )
         calibration["threshold"] = float(threshold)
+        calibration["guard_windows"] = float(len(guard_snapshots))
+    training = dict(metadata.training)
+    training["calibration_windows"] = len(snapshots)
+    training["calibration_guard_windows"] = len(guard_snapshots)
     metadata = metadata.model_copy(
         update={
             "threshold": float(threshold),
             "calibration": calibration,
+            "training": training,
         }
     )
     return metadata, len(snapshots)
+
+
+def _recalibrate_two_component(
+    out_dir: Path,
+    runs: Sequence[tuple[GroundTruthRun, Path]],
+    metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    """Refit each target Isolation Forest and both conformal calibrators.
+
+    Spec §5.3 splits the target benign runs: the first third (sorted by
+    ``run_id``) refits the Isolation Forest, the remainder calibrates the
+    supervised and forest components on disjoint traffic. Fewer than two
+    target runs cannot provide both sides and is refused. D5 keeps one pair
+    per window level; the target destination-popularity allowlist is rebuilt
+    from the same benign runs before any snapshot is built (R33).
+    """
+
+    if len(runs) < 2:
+        raise ValueError(
+            "two-component recalibration needs >= 2 target benign runs: "
+            "the first third refits the Isolation Forest and the rest "
+            "calibrates the p-values"
+        )
+    detector = _detector(metadata)
+    features = list(detector_features(detector))
+    split_at = max(1, len(runs) // 3)
+    iforest_runs = list(runs[:split_at])
+    calibration_runs = list(runs[split_at:])
+
+    popularity = None
+    if detector == "D5":
+        from ndr.features.baseline import build_raw_profile, save_profile
+        from ndr.zeek import iter_conn_jsonl
+
+        popularity = build_raw_profile(
+            record
+            for _, run_dir in runs
+            for record in iter_conn_jsonl(run_dir / "conn.jsonl")
+        )
+        save_profile(popularity, out_dir / "popularity.json")
+
+    guard = calibration_guard(detector)
+    levels = component_levels(detector)
+    calibration_levels: dict[str, dict] = {}
+    thresholds: dict[str, float] = {}
+    total_windows = 0
+    total_iforest_windows = 0
+
+    for level in levels or (None,):
+        forest_snapshots: list = []
+        for _, run_dir in iforest_runs:
+            forest_snapshots.extend(
+                snapshots_for_run(
+                    detector,
+                    out_dir,
+                    run_dir,
+                    metadata,
+                    level=level,
+                    popularity_baseline=popularity,
+                )
+            )
+        if not forest_snapshots:
+            raise InsufficientBenignWindows(
+                detector, zero_window_floor(COMPONENTS), 0
+            )
+
+        calibration_snapshots: list = []
+        for _, run_dir in calibration_runs:
+            calibration_snapshots.extend(
+                snapshots_for_run(
+                    detector,
+                    out_dir,
+                    run_dir,
+                    metadata,
+                    level=level,
+                    popularity_baseline=popularity,
+                )
+            )
+        eligible = (
+            calibration_snapshots
+            if guard is None
+            else [
+                snapshot
+                for snapshot in calibration_snapshots
+                if guard(snapshot.features)
+            ]
+        )
+        if not eligible:
+            raise InsufficientBenignWindows(
+                detector,
+                zero_window_floor(COMPONENTS),
+                len(calibration_snapshots),
+            )
+
+        iforest = fit_iforest(feature_matrix(forest_snapshots, features))
+        joblib.dump(iforest, out_dir / iforest_filename(level))
+        supervised = joblib.load(out_dir / supervised_filename(level))
+
+        matrix = feature_matrix(eligible, features)
+        run_records = [run for run, _ in calibration_runs]
+        calibrator_supervised, threshold = calibrate_benign(
+            supervised_raw_scores(supervised, matrix),
+            run_records,
+            f"{detector}{_level_label(level)}-{SUPERVISED_MODEL_NAME}",
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_iforest, _ = calibrate_benign(
+            iforest_raw_scores(iforest, matrix),
+            run_records,
+            f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_supervised.save(
+            out_dir / calibration_supervised_filename(level)
+        )
+        calibrator_iforest.save(
+            out_dir / calibration_iforest_filename(level)
+        )
+
+        thresholds[str(level)] = float(threshold)
+        level_calibration = {
+            "alpha": float(
+                calibrator_supervised.summary(budget)["alpha"]
+            ),
+            "benign_windows": float(len(calibration_snapshots)),
+        }
+        if guard is not None:
+            level_calibration["guard_eligible_windows"] = float(len(eligible))
+        calibration_levels[str(level)] = level_calibration
+        total_windows += len(eligible)
+        total_iforest_windows += len(forest_snapshots)
+
+    if levels:
+        calibration = {"m": float(COMPONENTS), "levels": calibration_levels}
+        threshold = thresholds[levels[-1]]
+    else:
+        calibration = {"m": float(COMPONENTS), **calibration_levels["None"]}
+        threshold = thresholds["None"]
+
+    training = dict(metadata.training)
+    training["iforest_runs"] = [run.run_id for run, _ in iforest_runs]
+    training["iforest_windows"] = total_iforest_windows
+    training["calibration_windows"] = total_windows
+    if guard is not None:
+        training["calibration_guard_windows"] = total_windows
+    if popularity is not None:
+        allowlist = training.get("allowlist")
+        if isinstance(allowlist, dict):
+            allowlist = dict(allowlist)
+            allowlist["popularity_source"] = "target"
+            allowlist["popularity_runs"] = [
+                run.run_id for run, _ in runs
+            ]
+            training["allowlist"] = allowlist
+    updated = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": calibration,
+            "training": training,
+        }
+    )
+    return updated, total_windows
+
+
+def _level_label(level: str | None) -> str:
+    return "" if level is None else f"-{level}"
+
+
+def _drop_legacy_calibrators(out_dir: Path) -> None:
+    """Remove lab-era single-component calibrators after target recalibration.
+
+    R32: a target-labelled model must not keep a lab threshold that a legacy
+    scorer could still load. Per-level ``*_heuristic``/``*_novelty`` files are
+    legacy D5 artifacts; the two-component ``*_supervised``/``*_iforest`` ones
+    are kept.
+    """
+
+    names = ["calibration.npz", "calibration_heuristic.npz", "calibration_lgbm.npz"]
+    for level in component_levels("D5"):
+        names.extend(
+            [
+                f"calibration_{level}_heuristic.npz",
+                f"calibration_{level}_novelty.npz",
+            ]
+        )
+    for name in names:
+        (out_dir / name).unlink(missing_ok=True)
 
 
 _REFIT = {
@@ -694,7 +960,11 @@ def recalibrate_model(
         metadata_path.read_text(encoding="utf-8")
     )
     detector = _detector(metadata)
-    _check_contract(metadata, detector)
+    two_component = has_two_component(model)
+    if two_component:
+        _check_two_component_contract(metadata, detector)
+    else:
+        _check_contract(metadata, detector)
 
     runs = _load_target_runs(run_dirs)
     budget = float(
@@ -716,6 +986,23 @@ def recalibrate_model(
 
     shutil.copytree(model, out)
     try:
+        if two_component:
+            updated, windows = _recalibrate_two_component(
+                out, runs, metadata, budget
+            )
+            split_at = max(1, len(runs) // 3)
+            written = _write_metadata(
+                out,
+                updated,
+                detector,
+                [run for run, _ in runs[split_at:]],
+                model,
+                budget,
+                windows,
+                iforest_runs=[run for run, _ in runs[:split_at]],
+            )
+            _drop_legacy_calibrators(out)
+            return written
         updated, windows = _REFIT[detector](
             out, runs, metadata, budget
         )

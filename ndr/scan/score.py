@@ -9,6 +9,7 @@ import numpy as np
 from ndr.anomaly.train import discover_runs
 from ndr.beacon.model import top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
+from ndr.two_component import refuse_two_component
 from ndr.features.baseline import load_profile
 from ndr.features.calibration import BenignCalibrator, score_rows
 from ndr.features.heuristics import (
@@ -17,6 +18,7 @@ from ndr.features.heuristics import (
     scan_contributions,
     scan_guard,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.scan import (
     SCAN_FEATURE_NAMES,
     SCAN_FEATURE_SET_VERSION,
@@ -31,6 +33,7 @@ def score_scan(
     metadata = ModelMetadata.model_validate_json(
         (model_dir / "metadata.json").read_text(encoding="utf-8")
     )
+    refuse_two_component(model_dir, metadata, "D2")
     if metadata.feature_set_version != SCAN_FEATURE_SET_VERSION:
         raise ValueError(
             f"model feature_set_version {metadata.feature_set_version} "
@@ -44,7 +47,11 @@ def score_scan(
 
     events: list[DetectionEvent] = []
     for _, conn_path in discover_runs(input_dir):
-        snapshots = build_scan_snapshots(iter_conn_jsonl(conn_path), baseline)
+        snapshots = build_scan_snapshots(
+            iter_conn_jsonl(conn_path),
+            baseline,
+            layer0=Layer0Index.from_run_dir(conn_path.parent),
+        )
         if not snapshots:
             continue
         contributions = [

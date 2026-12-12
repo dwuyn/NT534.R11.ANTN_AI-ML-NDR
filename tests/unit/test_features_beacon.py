@@ -140,7 +140,7 @@ def test_build_beacon_snapshots_entity_and_min_events() -> None:
     assert entity.dst_ip == "10.0.0.2"
     assert entity.dst_port == 443
     assert entity.proto == "tcp"
-    assert snapshots[0].feature_set_version == "v0.5.0"
+    assert snapshots[0].feature_set_version == "v0.7.0"
     assert snapshots[0].window.size_sec == 900
 
 

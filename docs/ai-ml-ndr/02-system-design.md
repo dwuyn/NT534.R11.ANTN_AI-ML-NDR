@@ -105,17 +105,18 @@ flowchart TB
   end
 
   subgraph MGMT["MGMT 192.168.230.0/24"]
-    SENS[Sensor<br/>Zeek + Suricata + Filebeat<br/>.130]
+    SENS["Sensor<br/>Zeek + Suricata<br/>Filebeat#1 (ECS) + Filebeat#2 (raw)<br/>.130"]
     ELK[ELK<br/>ES + Kibana + response<br/>.131]
-    ML[ML VM<br/>Redis + feature + inference + risk<br/>192.168.230.133]
+    ML[ML VM<br/>Redis + ndr stream + model<br/>192.168.230.133]
   end
 
   KALI --- PFS
   KALI_LAN --- LAN
   PFS --- LAN
   SENS -. SPAN .- LAN
-  SENS -->|Filebeat TLS| ML
-  ML -->|detections/alerts| ELK
+  SENS -->|Filebeat#1 ECS| ELK
+  SENS -->|Filebeat#2 raw, disk queue| ML
+  ML -->|ndr-ml-detections/alerts/health| ELK
   ELK -->|REST API| PFS
   ELK -->|webhook| NOTI[Teams / Telegram / Email]
 ```
@@ -125,6 +126,8 @@ flowchart TB
 - ML VM nằm trong vùng MGMT, không lộ với attacker trong LAN.
 - Nếu không đủ tài nguyên, có thể chạy ML service trên ELK VM với Docker resource limit, nhưng không khuyến nghị cho production.
 - Sensor chỉ chịu trách nhiệm thu thập và gửi log; không chạy model.
+- **Luồng v3:** Filebeat#2 là instance riêng (registry + disk queue riêng) gửi log Zeek/Suricata **nguyên bản** vào Redis list `ndr:raw`; `ndr stream` trên ML VM micro-batch 60 s theo event time, giữ trạng thái 6 h, khởi động lại thì dựng lại 6 h log từ ES; ghi `ndr-ml-detections`, `ndr-ml-alerts`, `ndr-ml-health`. Filebeat#1 → ES giữ nguyên cho Kibana hiện có.
+- Kibana Detection Engine chạy rule `ndr-ml-*` trên `ndr-ml-alerts` (`ndr.risk >= 60`) → `ndr-response`; mặc định **chỉ alert-only** (Kibana + Cases, không block/isolate), blocking là opt-in có tag và allowlist (kể cả resolver `10.77.0.30`). Chi tiết: [`11-lab-ml.md`](./11-lab-ml.md) §6–§7 và §9.
 
 ### 2.3 Các phương án tích hợp và quyết định
 

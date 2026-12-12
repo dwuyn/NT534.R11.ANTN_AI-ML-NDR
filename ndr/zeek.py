@@ -43,8 +43,8 @@ class DnsRecord:
     query: str
     qtype_name: str | None
     rcode_name: str | None
-    answers: tuple[str, ...]
-    ttls: tuple[float, ...]
+    answers: tuple[str, ...] = ()
+    ttls: tuple[float, ...] = ()
 
 
 def _require(obj: dict, key: str, where: str, prefix: str = "") -> object:

@@ -47,6 +47,16 @@ def test_beacon_two_levels(tmp_path: Path) -> None:
     assert meta.calibration["suspicion_novelty_fp_budget_per_day"] == (
         SYNTH_FP_BUDGET_PER_DAY
     )
+    for level in ("suspicion", "confirmed"):
+        info = meta.training["levels"][level]
+        guard_windows = info["guard_windows"]
+        assert guard_windows <= info["calibration_windows"]
+        assert meta.calibration[f"{level}_guard_windows"] == guard_windows
+        for component in ("heuristic", "iforest", "novelty"):
+            assert info[component]["n_benign"] == guard_windows
+            assert info[component]["windows_per_day"] == pytest.approx(
+                guard_windows / info[component]["days"]
+            )
 
     model_dir = tmp_path / "m"
     for artifact in (

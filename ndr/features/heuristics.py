@@ -221,11 +221,25 @@ def brute_guard(f: Mapping[str, float]) -> bool:
 
 
 def beacon_guard(f: Mapping[str, float]) -> bool:
-    return f["conn_count"] >= BEACON_GUARD_THRESHOLD
+    """D5 guard follows the emission gate: a slow beacon window that holds
+    fewer than eight connections still passes when its host pair has eight
+    contacts over the 6 h (``lwp_count``)."""
+
+    return (
+        f["conn_count"] >= BEACON_GUARD_THRESHOLD
+        or f.get("lwp_count", 0.0) >= BEACON_GUARD_THRESHOLD
+    )
 
 
 def dns_guard(f: Mapping[str, float]) -> bool:
-    return f["unique_subdomains"] >= DNS_GUARD_THRESHOLD
+    """D7 guard follows the emission gate: a 1-query/60 s exfil window that
+    holds fewer than ten queries still passes when its (source, domain) entity
+    has ten unique names over the 6 h (``lwd_unique_names``)."""
+
+    return (
+        f["unique_subdomains"] >= DNS_GUARD_THRESHOLD
+        or f.get("lwd_unique_names", 0.0) >= DNS_GUARD_THRESHOLD
+    )
 
 
 def malware_guard(f: Mapping[str, float]) -> bool:

@@ -37,13 +37,23 @@ from ndr.features.conn import (
     port_entropy,
     scan_first_contact_outcome,
 )
+from ndr.features.heuristics import raw_score, scan_contributions
+from ndr.features.layer0 import (
+    LAYER0_ALL_FEATURES,
+    Layer0Index,
+    zero_layer0_features,
+)
+from ndr.features.long_window import (
+    LONG_WINDOW_CONN_FEATURES,
+    LongWindowIndex,
+)
 from ndr.features.windows import group_windows, select_window_pairs, window_type
 from ndr.zeek import ConnRecord
 
 SCAN_WINDOW_SECONDS = 300
 SCAN_WINDOW_HOP_SECONDS = 60
 SCAN_MIN_EVENTS = 10
-SCAN_FEATURE_SET_VERSION = "v0.6.2"
+SCAN_FEATURE_SET_VERSION = "v0.8.0"
 
 #: TRW steps: a failure multiplies the likelihood ratio by
 #: (1-theta1)/(1-theta0), a success by theta1/theta0.  The alert bound is the
@@ -73,7 +83,7 @@ SCAN_FEATURE_NAMES: tuple[str, ...] = (
     "scan_no_payload_ratio",
     "scan_trw_llr",
     "scan_trw_alert",
-)
+) + LONG_WINDOW_CONN_FEATURES + LAYER0_ALL_FEATURES
 
 
 @dataclass
@@ -276,8 +286,26 @@ def _snapshot_for_window(
     baseline: BaselineProfile,
     window_sec: int,
     hop_sec: int,
+    long_window: LongWindowIndex,
+    layer0: Layer0Index | None,
 ) -> FeatureSnapshot:
     start = key.start_ts
+    end_ts = start + window_sec
+    features = compute_scan_features(
+        window_records,
+        baseline,
+        window_sec,
+        trw_llr=llr,
+        novel_dst_ratio=novel,
+    )
+    features.update(long_window.features(key.src_ip, end_ts=end_ts))
+    heuristic = raw_score(scan_contributions(features))
+    features.update(
+        layer0.features(key.src_ip, start=start, end=end_ts)
+        if layer0 is not None
+        else zero_layer0_features()
+    )
+    features["l0_heuristic"] = heuristic
     return FeatureSnapshot(
         snapshot_id=f"fs-scan-{int(start)}-{window_sec}-{key.src_ip}",
         feature_set_version=SCAN_FEATURE_SET_VERSION,
@@ -288,13 +316,7 @@ def _snapshot_for_window(
             type=window_type(window_sec, hop_sec),
         ),
         entity=Entity(src_ip=key.src_ip),
-        features=compute_scan_features(
-            window_records,
-            baseline,
-            window_sec,
-            trw_llr=llr,
-            novel_dst_ratio=novel,
-        ),
+        features=features,
         context={
             "conn_count": len(window_records),
             "uids": sorted({record.uid for record in window_records})[:100],
@@ -311,10 +333,13 @@ def build_scan_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    layer0: Layer0Index | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
+    all_records = list(records)
+    long_window = LongWindowIndex(all_records)
     pairs = _tracked_pairs(
-        records,
+        all_records,
         baseline,
         min_events,
         window_sec,
@@ -328,14 +353,30 @@ def build_scan_snapshots(
             total += 1
             snapshots.append(
                 _snapshot_for_window(
-                    key, window_records, llr, novel, baseline, window_sec, hop_sec
+                    key,
+                    window_records,
+                    llr,
+                    novel,
+                    baseline,
+                    window_sec,
+                    hop_sec,
+                    long_window,
+                    layer0,
                 )
             )
     else:
         sampled, total = select_window_pairs(pairs, limit, seed)
         snapshots.extend(
             _snapshot_for_window(
-                key, window_records, llr, novel, baseline, window_sec, hop_sec
+                key,
+                window_records,
+                llr,
+                novel,
+                baseline,
+                window_sec,
+                hop_sec,
+                long_window,
+                layer0,
             )
             for key, window_records, llr, novel in sampled
         )

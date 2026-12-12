@@ -148,7 +148,7 @@ def test_run_infer_builds_hour_windows_from_lookback_and_emits_slice(
     assert all(
         slice_start < event.window.end <= slice_end for event in emitted
     )
-    # Every emitted window starts inside the 4200 s lookback and spans its
+    # Every emitted window starts inside the 22200 s lookback and spans its
     # full 3600 s, so no confirmed window is built from truncated data.
     assert min(event.window.start.timestamp() for event in emitted) >= (
         lookback_start_ts

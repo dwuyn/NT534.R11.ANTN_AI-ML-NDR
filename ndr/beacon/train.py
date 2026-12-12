@@ -51,6 +51,7 @@ from ndr.features.heuristics import (
     beacon_heuristic_score,
     beacon_novelty,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.windows import BEACON_MIN_EVENTS
 from ndr.splits import RunSplit, benign_runs, load_runs
 from ndr.zeek import iter_conn_jsonl
@@ -88,6 +89,7 @@ def _snapshots_for_run(
     hop_sec: int,
     level: str,
     min_events: int = BEACON_MIN_EVENTS,
+    layer0: Layer0Index | None = None,
 ) -> list:
     return build_beacon_snapshots(
         list(iter_conn_jsonl(conn_path)),
@@ -96,6 +98,7 @@ def _snapshots_for_run(
         window_sec=window_sec,
         hop_sec=hop_sec,
         level=level,
+        layer0=layer0,
     )
 
 
@@ -168,6 +171,10 @@ def train_beacon(
     profile.feature_set_version = BEACON_FEATURE_SET_VERSION
 
     train_snapshots: dict[str, list] = {}
+    train_layer0 = {
+        conn_path.parent: Layer0Index.from_run_dir(conn_path.parent)
+        for _, conn_path in benign_train
+    }
     for level, (window_sec, hop_sec) in _level_windows().items():
         snapshots: list = []
         for _, conn_path in benign_train:
@@ -179,6 +186,7 @@ def train_beacon(
                     hop_sec,
                     level,
                     min_events=min_events,
+                    layer0=train_layer0[conn_path.parent],
                 )
             )
         if not snapshots:
@@ -208,6 +216,10 @@ def train_beacon(
         iforest.fit(iforest_matrix(train_snapshots[IFOREST_LEVEL]))
 
     calibration_runs = benign_runs(load_runs(split.calibration), "calibration")
+    calibration_layer0 = {
+        conn_path.parent: Layer0Index.from_run_dir(conn_path.parent)
+        for _, conn_path in calibration_runs
+    }
     run_records = [run for run, _ in calibration_runs]
     levels: dict[str, dict] = {}
     calibrators: dict[str, tuple[BenignCalibrator, ...]] = {}
@@ -224,6 +236,7 @@ def train_beacon(
                     hop_sec,
                     level,
                     min_events=min_events,
+                    layer0=calibration_layer0[conn_path.parent],
                 )
             )
         if not snapshots:
@@ -232,9 +245,20 @@ def train_beacon(
                 zero_window_floor(components=components),
                 0,
             )
-        matrix = iforest_matrix(snapshots) if iforest is not None else None
+        eligible = [
+            snapshot
+            for snapshot in snapshots
+            if beacon_guard(snapshot.features)
+        ]
+        if not eligible:
+            raise InsufficientBenignWindows(
+                f"{CALIBRATOR_NAME}-{level}",
+                zero_window_floor(components=components),
+                0,
+            )
+        matrix = iforest_matrix(eligible) if iforest is not None else None
         calibrator_heuristic, threshold = calibrate_benign(
-            heuristic_raw_scores(snapshots),
+            heuristic_raw_scores(eligible),
             run_records,
             f"{CALIBRATOR_NAME}-{level}-heuristic",
             fp_budget_per_day,
@@ -251,7 +275,7 @@ def train_beacon(
                 components=components,
             )
             calibrator_novelty, _ = calibrate_benign(
-                novelty_raw_scores(snapshots),
+                novelty_raw_scores(eligible),
                 run_records,
                 f"{CALIBRATOR_NAME}-{level}-novelty",
                 fp_budget_per_day,
@@ -306,6 +330,7 @@ def train_beacon(
             "threshold": threshold,
             "fp_budget_per_day": fp_budget_per_day,
             "calibration_windows": len(snapshots),
+            "guard_windows": len(eligible),
             "components": components,
             "heuristic": calibrator_heuristic.summary(fp_budget_per_day),
         }
@@ -320,6 +345,7 @@ def train_beacon(
         calibration[f"{level}_threshold"] = threshold
         calibration[f"{level}_window_seconds"] = float(window_sec)
         calibration[f"{level}_hop_seconds"] = float(hop_sec)
+        calibration[f"{level}_guard_windows"] = float(len(eligible))
         for key, value in calibrator_heuristic.summary(
             fp_budget_per_day
         ).items():

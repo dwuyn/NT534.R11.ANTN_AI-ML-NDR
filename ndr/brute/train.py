@@ -31,6 +31,7 @@ from ndr.features.heuristics import (
     brute_guard,
     raw_score,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.splits import RunSplit, benign_runs, load_runs
 
 BRUTE_MODEL_VERSION = "0.1.0"
@@ -57,7 +58,10 @@ def _snapshots_for_run(
     min_events: int,
 ) -> list:
     return build_brute_snapshots(
-        load_auth_records(run_dir), baseline, min_events=min_events
+        load_auth_records(run_dir),
+        baseline,
+        min_events=min_events,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 

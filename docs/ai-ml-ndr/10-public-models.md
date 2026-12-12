@@ -111,6 +111,9 @@ uv run ndr infer --runs <run dirs> --models models-target --workdir <out>
   thường xuyên; D8 dedup alert-level là con số FP/ngày chính thức.
 - `models-public/` ghi `calibration_source="public"`; card mỗi model lặp lại cảnh báo
   recalibrate.
+- **Giai đoạn lab-v3, `models-public/` không phải đường triển khai**: model triển khai là hai
+  thành phần train trên lab PVE và recalibrate trên benign mạng đích
+  ([`11-lab-ml.md`](./11-lab-ml.md)); public chỉ giữ để so sánh/kiểm tra feature.
 
 ## 5. Hạn chế
 

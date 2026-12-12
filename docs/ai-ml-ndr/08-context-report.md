@@ -122,6 +122,26 @@ flowchart LR
 - D9 không gọi response; response không dùng LLM.
 - Human approval là cổng cuối.
 
+**Luồng streaming v3 (bổ sung cho batch):**
+
+```mermaid
+flowchart LR
+  RAW[Zeek + Suricata raw trên sensor] --> FB2[Filebeat#2<br/>registry + disk queue riêng]
+  FB2 --> RDS[(Redis list<br/>ndr:raw → ndr:processing)]
+  RDS --> SW[ndr stream<br/>micro-batch 60 s, state 6 h]
+  ES2[(ES<br/>Filebeat#1)] -->|khởi động lại: 6 h log| SW
+  SW --> IDX1[(ndr-ml-detections)]
+  SW --> IDX2[(ndr-ml-alerts)]
+  SW --> IDX3[(ndr-ml-health)]
+  IDX2 --> KIB[Kibana rule ndr-ml-*]
+  KIB --> RESP2[ndr-response<br/>alert-only mặc định]
+```
+
+- `ndr stream` dùng chung code feature/scoring với `ndr infer`; `_id` idempotent theo detector + entity + window + level, Redis entry chỉ `LREM` sau khi batch ghi ES xong.
+- ES lỗi → spool JSONL trên đĩa; model chỉ được nạp khi qua `SHA256SUMS`, đúng `feature_set_version` và `calibration_source == "target"`.
+- Heartbeat mỗi phút vào `ndr-ml-health`; Kibana báo khi mất heartbeat > 5 phút.
+- Chi tiết: [`11-lab-ml.md`](./11-lab-ml.md) §6–§7.
+
 ---
 
 ## 5. Data contract
@@ -454,9 +474,20 @@ PVE của mạng đích.
 
 ### 12.2 Lab/PVE
 
-- Trên `configs/lab-splits.json` v0, `ndr lab-train` skip cả 5 detector (D1/D2/D3/D5/D7) vì thiếu benign calibration window ở ngân sách production; D4/D6 chưa có split lab.
+Corpus lab-v3 theo lịch 7 ngày PVE (train 2 + calibration 3 + report 2), mỗi detector hai thành phần LightGBM + Isolation Forest (D1 chỉ iforest), calibration conformal trên benign mạng đích với `F = 1` alert/ngày cho mỗi detector/mức D5. Nhánh đánh giá: Zeek script, Suricata, heuristic, iforest-only, full (và ablation `full_no_layer0`) trên cùng các run report.
+
+| Detector | Model | Recall evasive (`full`, biến thể) | FP/ngày (`full`, rule) |
+|---|---|---|---|
+| D2 | scan (2 thành phần) | TBD(eval.json#arms.full.recall_by_variant.nmap_horizontal) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-SCAN-001) |
+| D3 | brute (2 thành phần) | TBD(eval.json#arms.full.recall_by_variant.success_after_fail) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-BRUTE-001) |
+| D5 | beacon `suspicion`/`confirmed` | TBD(eval.json#arms.full.recall_by_variant.beacon_https) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-BEACON-001) |
+| D6 | lateral (2 thành phần) | TBD(eval.json#arms.full.recall_by_variant.smb_valid_account) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-LATERAL-001) |
+| D7 | DNS (2 thành phần) | TBD(eval.json#arms.full.recall_by_variant.dns_slow) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-DNS-001) |
+
+- Số authoritative nằm trong `data/lab-v3/eval/eval.json`; audit trong `docs/ai-ml-ndr/audits/lab-v3.md`. Số liệu public (`models-public/`, §12.1) chỉ để so sánh, không triển khai.
+- Trên `configs/lab-splits.json` v0 (lịch sử), `ndr lab-train` skip cả 5 detector vì thiếu benign calibration window ở ngân sách production; D4/D6 chưa có split lab.
 - Synthetic test xanh, xác nhận pipeline/hợp đồng, không phải kết quả lab.
-- Số liệu v2 cho triển khai chỉ báo cáo sau khi có benign PVE ≥ 7 ngày + attack chồng benign (§6.2 của 09) và chạy `lab-eval` trên Report sau `ndr recalibrate`.
+- Tiêu chí trên VMware (recall evasive > script Zeek ở cùng FP/ngày, FP ≤ F sau recalibrate, độ trễ) chỉ báo cáo sau khi teammate chạy benign ≥ 3 ngày + ngày tấn công.
 
 ## 13. Runtime và CLI
 
@@ -510,7 +541,7 @@ uv run ndr infer \
   --window-minutes 10
 ```
 
-`infer` chỉ score các detector có model dir dưới `--models`; detector thiếu model được ghi trong `summary.json` → `missing_detectors` và không sinh detection file (lab-train có thể chỉ train 5 detector). Với `--raw`, lần chạy đọc lookback `[slice_end − 4200 s, slice_end]` = window D5 confirmed 1 h + slice emit 10 phút, nên window confirmed đầu tiên kết thúc trong slice vẫn có đủ 3600 s dữ liệu; chỉ emit detection có `window.end` trong slice 10 phút `(slice_end − 600 s, slice_end]` để cron không lặp window. `--window-start/--window-end` phải cách nhau đúng `--window-minutes` và cả hai align 600 s.
+`infer` chỉ score các detector có model dir dưới `--models`; detector thiếu model được ghi trong `summary.json` → `missing_detectors` và không sinh detection file (lab-train có thể chỉ train 5 detector). Với `--raw`, lần chạy đọc lookback `[slice_end − 22200 s, slice_end]` = horizon long-window 6 h + slice emit 10 phút, nên window confirmed đầu tiên kết thúc trong slice vẫn có đủ 3600 s dữ liệu và đủ 6 h lịch sử cho feature long-window; chỉ emit detection có `window.end` trong slice 10 phút `(slice_end − 600 s, slice_end]` để cron không lặp window. `--window-start/--window-end` phải cách nhau đúng `--window-minutes` và cả hai align 600 s.
 
 Hoặc:
 
@@ -606,7 +637,8 @@ Test bao gồm:
 
 | Hạng mục | Trạng thái |
 |---|---|
-| D1–D7 model | Code v2; chưa có model lab |
+| D1–D7 model | Hai thành phần lab-v3 trong code; **chưa train trên corpus report**; số report điền `TBD(eval.json)` (§12.2) |
+| Stream worker | `ndr stream` + compose/runbook; chưa chạy trên VMware |
 | Synthetic demo | Test pipeline xanh |
 | Public baseline | Chỉ feature dev/robustness |
 | Docker inference | Build được, code-only |
@@ -615,7 +647,7 @@ Test bao gồm:
 | Response | Simulator |
 | Production | Chưa |
 
-Artifact model/data không commit: `data/`, `models/`, `models-lab/`, `artifacts/smoke/` được gitignore.
+Artifact model/data không commit: `data/`, `models/`, `models-lab/`, `models-lab-v3/`, `artifacts/smoke/`.
 
 ---
 

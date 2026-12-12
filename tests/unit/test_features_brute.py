@@ -113,7 +113,7 @@ def test_build_brute_snapshots_drops_small_windows() -> None:
     assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 5
     snapshot = snapshots[0]
-    assert snapshot.feature_set_version == "v0.7.1"
+    assert snapshot.feature_set_version == "v0.9.0"
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"
     assert snapshot.context["service"] == "ssh"

@@ -42,6 +42,7 @@ from ndr.features.heuristics import (
     beacon_novelty_contributions,
     contribution_vector,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.windows import BEACON_MIN_EVENTS
 from ndr.zeek import iter_conn_jsonl
 
@@ -113,6 +114,7 @@ def score_beacon(
     events: list[DetectionEvent] = []
     for _, conn_path in discover_runs(input_dir):
         records = list(iter_conn_jsonl(conn_path))
+        layer0 = Layer0Index.from_run_dir(conn_path.parent)
         for level in LEVEL_ORDER:
             spec = levels[level]
             window_sec = int(spec["window_seconds"])
@@ -126,6 +128,7 @@ def score_beacon(
                 hop_sec=hop_sec,
                 level=level,
                 popularity_baseline=popularity,
+                layer0=layer0,
             )
             if not snapshots:
                 continue

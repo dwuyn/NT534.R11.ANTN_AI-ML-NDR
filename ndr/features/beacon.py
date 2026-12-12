@@ -12,6 +12,18 @@ import numpy as np
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.baseline import BaselineProfile
+from ndr.features.heuristics import beacon_heuristic_score
+from ndr.features.layer0 import (
+    LAYER0_ALL_FEATURES,
+    Layer0Index,
+    zero_layer0_features,
+)
+from ndr.features.long_window import (
+    LONG_WINDOW_CONN_FEATURES,
+    LONG_WINDOW_PAIR_FEATURES,
+    LongWindowIndex,
+    LongWindowPairIndex,
+)
 from ndr.features.windows import (
     BEACON_MIN_EVENTS,
     BEACON_WINDOW_HOP_SECONDS,
@@ -22,7 +34,7 @@ from ndr.features.windows import (
 )
 from ndr.zeek import ConnRecord
 
-BEACON_FEATURE_SET_VERSION = "v0.5.0"
+BEACON_FEATURE_SET_VERSION = "v0.7.0"
 BEACON_BIN_SECONDS = 5
 BEACON_SIZE_MAD_SCALE = 32.0
 BEACON_SIZE_SMALLNESS_SCALE = 65535.0
@@ -109,7 +121,7 @@ BEACON_FEATURE_NAMES: tuple[str, ...] = (
     "coverage",
     "periodic_service",
     "dst_source_fanout",
-)
+) + LONG_WINDOW_CONN_FEATURES + LONG_WINDOW_PAIR_FEATURES + LAYER0_ALL_FEATURES
 
 
 def autocorr_lag1(values: Sequence[float]) -> float:
@@ -412,14 +424,23 @@ def build_beacon_snapshots(
     seed: int = 0,
     stats: dict | None = None,
     popularity_baseline: BaselineProfile | None = None,
+    layer0: Layer0Index | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
+    all_records = list(records)
+    long_window = LongWindowIndex(all_records)
+    pair_long_window = LongWindowPairIndex(all_records)
+    long_window_cache: dict[tuple[str, float], dict[str, float]] = {}
+    pair_long_window_cache: dict[
+        tuple[str, str, int, str, float], dict[str, float]
+    ] = {}
     pairs, total = select_window_pairs(
         group_host_pair_windows(
-            records,
+            all_records,
             window_sec=window_sec,
             hop_sec=hop_sec,
             min_events=min_events,
+            entity_min_events=min_events,
         ),
         limit,
         seed,
@@ -441,6 +462,44 @@ def build_beacon_snapshots(
         }
         if level is not None:
             context["level"] = level
+        end_ts = key.start_ts + window_sec
+        features = compute_beacon_features(
+            window_records,
+            baseline,
+            key.start_ts,
+            window_sec,
+            popularity_baseline=popularity_baseline,
+        )
+        cached = long_window_cache.get((key.src_ip, end_ts))
+        if cached is None:
+            cached = long_window.features(key.src_ip, end_ts=end_ts)
+            long_window_cache[(key.src_ip, end_ts)] = cached
+        features.update(cached)
+        pair_key = (
+            key.src_ip,
+            key.dst_ip,
+            key.dst_port,
+            key.proto,
+            end_ts,
+        )
+        pair_cached = pair_long_window_cache.get(pair_key)
+        if pair_cached is None:
+            pair_cached = pair_long_window.features(
+                key.src_ip,
+                key.dst_ip,
+                key.dst_port,
+                key.proto,
+                end_ts=end_ts,
+            )
+            pair_long_window_cache[pair_key] = pair_cached
+        features.update(pair_cached)
+        heuristic = beacon_heuristic_score(features)
+        features.update(
+            layer0.features(key.src_ip, start=key.start_ts, end=end_ts)
+            if layer0 is not None
+            else zero_layer0_features()
+        )
+        features["l0_heuristic"] = heuristic
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
@@ -461,13 +520,7 @@ def build_beacon_snapshots(
                     dst_port=key.dst_port,
                     proto=key.proto,
                 ),
-                features=compute_beacon_features(
-                    window_records,
-                    baseline,
-                    key.start_ts,
-                    window_sec,
-                    popularity_baseline=popularity_baseline,
-                ),
+                features=features,
                 context=context,
             )
         )

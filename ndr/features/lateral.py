@@ -26,8 +26,19 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
+from ndr.features.heuristics import lateral_contributions, raw_score
+from ndr.features.layer0 import (
+    LAYER0_ALL_FEATURES,
+    Layer0Index,
+    zero_layer0_features,
+)
+from ndr.features.long_window import (
+    LONG_WINDOW_CONN_FEATURES,
+    LongWindowIndex,
+)
 from ndr.features.windows import record_window_starts, select_window_pairs
 from ndr.zeek import (
+    ConnRecord,
     iter_dce_rpc_jsonl,
     iter_smb_files_jsonl,
     iter_smb_mapping_jsonl,
@@ -37,7 +48,7 @@ LATERAL_WINDOW_SECONDS = 600
 LATERAL_HOP_SECONDS = 60
 LATERAL_MIN_EVENTS = 3
 LATERAL_CHAIN_SECONDS = 600
-LATERAL_FEATURE_SET_VERSION = "v0.8.0"
+LATERAL_FEATURE_SET_VERSION = "v0.10.0"
 
 LATERAL_FEATURE_NAMES: tuple[str, ...] = (
     "smb_unique_dsts",
@@ -59,7 +70,7 @@ LATERAL_FEATURE_NAMES: tuple[str, ...] = (
     "graph_out_degree",
     "graph_new_edges",
     "dst_criticality",
-)
+) + LONG_WINDOW_CONN_FEATURES + LAYER0_ALL_FEATURES
 
 EXECUTABLE_EXTENSIONS = frozenset({"exe", "dll", "ps1", "bat", "js", "vbs", "scr"})
 SERVICE_BINARY_EXTENSIONS = frozenset(
@@ -552,6 +563,31 @@ def _utc(timestamp: float) -> datetime:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
+#: SMB mapping/file events travel on 445, DCE-RPC endpoints on the RPC
+#: endpoint mapper port; the long-window index only needs the service class.
+_LATERAL_PORTS = {"mapping": 445, "file": 445, "dce_rpc": 135}
+
+
+def _conn_view(event: LateralEvent) -> ConnRecord:
+    return ConnRecord(
+        ts=event.ts,
+        uid=event.uid,
+        orig_h=event.src_ip,
+        orig_p=0,
+        resp_h=event.dst_ip,
+        resp_p=_LATERAL_PORTS.get(event.kind, 0),
+        proto="tcp",
+        service=None,
+        duration=None,
+        orig_bytes=max(0, event.size),
+        resp_bytes=0,
+        orig_pkts=0,
+        resp_pkts=0,
+        conn_state="SF",
+        history=None,
+    )
+
+
 def build_lateral_snapshots(
     events: Iterable[LateralEvent],
     baseline: LateralBaselineProfile,
@@ -561,13 +597,19 @@ def build_lateral_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    layer0: Layer0Index | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
+    all_events = list(events)
+    long_window = LongWindowIndex(
+        _conn_view(event) for event in all_events
+    )
+    long_window_cache: dict[tuple[str, float], dict[str, float]] = {}
     pairs, total = select_window_pairs(
         (
             pair
             for pair in group_lateral_windows(
-                events, window_sec=window_sec, hop_sec=hop_sec
+                all_events, window_sec=window_sec, hop_sec=hop_sec
             )
             if len(pair[1]) >= min_events
         ),
@@ -577,6 +619,22 @@ def build_lateral_snapshots(
     if stats is not None:
         stats["total_windows"] = total
     for key, window_events in pairs:
+        end_ts = key.start_ts + window_sec
+        features = compute_lateral_features(
+            window_events, baseline, key.start_ts
+        )
+        cached = long_window_cache.get((key.src_ip, end_ts))
+        if cached is None:
+            cached = long_window.features(key.src_ip, end_ts=end_ts)
+            long_window_cache[(key.src_ip, end_ts)] = cached
+        features.update(cached)
+        heuristic = raw_score(lateral_contributions(features))
+        features.update(
+            layer0.features(key.src_ip, start=key.start_ts, end=end_ts)
+            if layer0 is not None
+            else zero_layer0_features()
+        )
+        features["l0_heuristic"] = heuristic
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
@@ -589,9 +647,7 @@ def build_lateral_snapshots(
                     size_sec=window_sec,
                 ),
                 entity=Entity(type="host", src_ip=key.src_ip),
-                features=compute_lateral_features(
-                    window_events, baseline, key.start_ts
-                ),
+                features=features,
                 context={
                     "event_count": len(window_events),
                     "uids": sorted(

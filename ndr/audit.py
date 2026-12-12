@@ -78,6 +78,7 @@ from ndr.features.conn import build_snapshots
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
     DNS_FEATURE_SET_VERSION,
+    DNS_LGBM_FEATURES,
     build_dns_snapshots,
 )
 from ndr.features.dns_baseline import (
@@ -107,6 +108,7 @@ from ndr.features.lateral import (
     build_raw_lateral_profile,
     load_lateral_events,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.lgbm import fit_lgbm
 from ndr.features.lgbm import raw_scores as lgbm_raw_scores
 from ndr.features.malware import (
@@ -200,6 +202,7 @@ def _build_scan(
         limit=limit,
         seed=seed,
         stats=stats,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 
@@ -216,6 +219,7 @@ def _build_brute(
         limit=limit,
         seed=seed,
         stats=stats,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 
@@ -251,6 +255,7 @@ def _beacon_builder(level: str):
             limit=limit,
             seed=seed,
             stats=stats,
+            layer0=Layer0Index.from_run_dir(run_dir),
         )
 
     return build
@@ -272,6 +277,7 @@ def _build_lateral(
         limit=limit,
         seed=seed,
         stats=stats,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 
@@ -288,6 +294,7 @@ def _build_dns(
         limit=limit,
         seed=seed,
         stats=stats,
+        layer0=Layer0Index.from_run_dir(run_dir),
     )
 
 
@@ -371,7 +378,7 @@ DETECTORS: dict[str, DetectorSpec] = {
         learned="iforest",
         notes=(
             "TRW first-contact walk + corrected RSTO/RSTR failure + scale-free "
-            "fan-out (v0.6.2); iforest is audited only as the learned arm."
+            "fan-out (v0.7.0); iforest is audited only as the learned arm."
         ),
     ),
     "D3": DetectorSpec(
@@ -598,6 +605,7 @@ DETECTORS: dict[str, DetectorSpec] = {
         baseline=_dns_baseline,
         empty_baseline=lambda: build_raw_dns_profile([]),
         learned="lgbm",
+        learned_features=DNS_LGBM_FEATURES,
         behavioral_features=(
             "query_len_mean",
             "query_len_max",

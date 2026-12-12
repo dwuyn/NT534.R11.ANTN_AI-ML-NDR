@@ -14,13 +14,23 @@ import numpy as np
 
 from ndr.contracts import Entity, FeatureSnapshot, Window
 from ndr.features.conn import interval_cv
+from ndr.features.heuristics import brute_contributions, raw_score
+from ndr.features.layer0 import (
+    LAYER0_ALL_FEATURES,
+    Layer0Index,
+    zero_layer0_features,
+)
+from ndr.features.long_window import (
+    LONG_WINDOW_CONN_FEATURES,
+    LongWindowIndex,
+)
 from ndr.features.windows import record_window_starts, select_window_pairs, window_type
-from ndr.zeek import iter_conn_jsonl, iter_ftp_jsonl, iter_ssh_jsonl
+from ndr.zeek import ConnRecord, iter_conn_jsonl, iter_ftp_jsonl, iter_ssh_jsonl
 
 BRUTE_WINDOW_SECONDS = 300
 BRUTE_WINDOW_HOP_SECONDS = 60
 BRUTE_MIN_EVENTS = 5
-BRUTE_FEATURE_SET_VERSION = "v0.7.1"
+BRUTE_FEATURE_SET_VERSION = "v0.9.0"
 
 BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "auth_fail_count",
@@ -33,7 +43,7 @@ BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "ftp_530_ratio",
     "auth_fails_before_success",
     "auth_success_after_burst",
-)
+) + LONG_WINDOW_CONN_FEATURES + LAYER0_ALL_FEATURES
 
 SSH_SERVICE = "ssh"
 FTP_SERVICE = "ftp"
@@ -238,6 +248,33 @@ def _utc(timestamp: float) -> datetime:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
+def _conn_view(record: AuthRecord) -> ConnRecord:
+    """Connection shape of one auth event for the long-window index.
+
+    D3 loads auth records, not ``conn.log``: the long view needs only the
+    source, destination, service port and success/failure, all of which the
+    auth record carries.
+    """
+
+    return ConnRecord(
+        ts=record.ts,
+        uid=record.uid,
+        orig_h=record.src_ip,
+        orig_p=0,
+        resp_h=record.dst_ip,
+        resp_p=record.dst_port,
+        proto="tcp",
+        service=record.service,
+        duration=None,
+        orig_bytes=record.orig_bytes,
+        resp_bytes=0,
+        orig_pkts=0,
+        resp_pkts=0,
+        conn_state="S0" if record.failed else "SF",
+        history=None,
+    )
+
+
 def build_brute_snapshots(
     records: Iterable[AuthRecord],
     baseline: "BruteBaselineProfile",
@@ -247,13 +284,19 @@ def build_brute_snapshots(
     limit: int | None = None,
     seed: int = 0,
     stats: dict | None = None,
+    layer0: Layer0Index | None = None,
 ) -> list[FeatureSnapshot]:
     snapshots: list[FeatureSnapshot] = []
+    all_records = list(records)
+    long_window = LongWindowIndex(
+        _conn_view(record) for record in all_records
+    )
+    long_window_cache: dict[tuple[str, float], dict[str, float]] = {}
     pairs, total = select_window_pairs(
         (
             pair
             for pair in group_auth_windows(
-                records, window_sec=window_sec, hop_sec=hop_sec
+                all_records, window_sec=window_sec, hop_sec=hop_sec
             )
             if len(pair[1]) >= min_events
         ),
@@ -264,6 +307,20 @@ def build_brute_snapshots(
         stats["total_windows"] = total
     for key, window_records in pairs:
         start = key.start_ts
+        end_ts = start + window_sec
+        features = compute_brute_features(window_records, baseline)
+        cached = long_window_cache.get((key.src_ip, end_ts))
+        if cached is None:
+            cached = long_window.features(key.src_ip, end_ts=end_ts)
+            long_window_cache[(key.src_ip, end_ts)] = cached
+        features.update(cached)
+        heuristic = raw_score(brute_contributions(features))
+        features.update(
+            layer0.features(key.src_ip, start=start, end=end_ts)
+            if layer0 is not None
+            else zero_layer0_features()
+        )
+        features["l0_heuristic"] = heuristic
         snapshots.append(
             FeatureSnapshot(
                 snapshot_id=(
@@ -277,7 +334,7 @@ def build_brute_snapshots(
                     type=window_type(window_sec, hop_sec),
                 ),
                 entity=Entity(src_ip=key.src_ip),
-                features=compute_brute_features(window_records, baseline),
+                features=features,
                 context={
                     "service": key.service,
                     "auth_events": len(window_records),

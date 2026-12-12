@@ -101,11 +101,14 @@ def test_query_normalization_helpers() -> None:
 def test_build_dns_snapshots_drops_small_windows() -> None:
     assert build_dns_snapshots(_records(9), _baseline()) == []
     snapshots = build_dns_snapshots(_records(10), _baseline())
-    assert len(snapshots) == 4
+    # The (source, domain) entity reaches ten queries in the 6 h ending at the
+    # later window ends, so the entity gate emits the 60 s-hop window that
+    # holds only four of them too.
+    assert len(snapshots) == 5
     assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
-    assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
+    assert len({snapshot.snapshot_id for snapshot in snapshots}) == 5
     snapshot = snapshots[0]
-    assert snapshot.feature_set_version == "v0.5.1"
+    assert snapshot.feature_set_version == "v0.7.0"
     assert snapshot.entity.type == "host_domain"
     assert snapshot.entity.domain == "example.com"
     assert snapshot.entity.src_ip == "10.0.0.1"

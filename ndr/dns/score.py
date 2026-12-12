@@ -19,6 +19,7 @@ from ndr.features.calibration import (
 from ndr.features.dns import (
     DNS_FEATURE_NAMES,
     DNS_FEATURE_SET_VERSION,
+    DNS_LGBM_FEATURES,
     build_dns_snapshots,
 )
 from ndr.features.dns_baseline import load_dns_profile
@@ -27,6 +28,7 @@ from ndr.features.heuristics import (
     dns_contributions,
     dns_guard,
 )
+from ndr.features.layer0 import Layer0Index
 from ndr.features.lgbm import raw_scores
 from ndr.features.windows import DNS_MIN_EVENTS
 from ndr.zeek import iter_dns_jsonl
@@ -43,8 +45,8 @@ def score_dns(
             f"model feature_set_version {metadata.feature_set_version} "
             f"!= {DNS_FEATURE_SET_VERSION}"
         )
-    if list(metadata.features) != list(DNS_FEATURE_NAMES):
-        raise ValueError("model feature order does not match DNS_FEATURE_NAMES")
+    if list(metadata.features) != list(DNS_LGBM_FEATURES):
+        raise ValueError("model feature order does not match DNS_LGBM_FEATURES")
 
     baseline = load_dns_profile(model_dir / "dns_baseline.json")
     heuristic_only = metadata.scorer == "heuristic"
@@ -62,6 +64,9 @@ def score_dns(
             model_dir / "calibration_heuristic.npz"
         )
     min_events = int(metadata.training.get("min_events", DNS_MIN_EVENTS))
+    resolvers = tuple(
+        str(host) for host in (metadata.training.get("resolvers") or ())
+    )
 
     events: list[DetectionEvent] = []
     for _, dns_path in discover_runs(input_dir, "dns.jsonl"):
@@ -69,10 +74,13 @@ def score_dns(
             list(iter_dns_jsonl(dns_path)),
             baseline,
             min_events=min_events,
+            resolvers=resolvers,
+            layer0=Layer0Index.from_run_dir(dns_path.parent),
         )
         if not snapshots:
             continue
         ids = [snapshot.snapshot_id for snapshot in snapshots]
+        top_names = DNS_FEATURE_NAMES if heuristic_only else DNS_LGBM_FEATURES
         if heuristic_only:
             raw = heuristic_raw_scores(snapshots)
             rows = score_rows(
@@ -90,7 +98,7 @@ def score_dns(
         else:
             matrix = np.asarray(
                 [
-                    [snapshot.features[name] for name in DNS_FEATURE_NAMES]
+                    [snapshot.features[name] for name in DNS_LGBM_FEATURES]
                     for snapshot in snapshots
                 ],
                 dtype=float,
@@ -130,7 +138,7 @@ def score_dns(
                         snapshot,
                         baseline,
                         contribution,
-                        DNS_FEATURE_NAMES,
+                        top_names,
                     ),
                     entity=snapshot.entity,
                     window=snapshot.window,

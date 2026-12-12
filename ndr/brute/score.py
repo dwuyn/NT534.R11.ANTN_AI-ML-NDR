@@ -9,6 +9,7 @@ import numpy as np
 from ndr.anomaly.train import discover_runs
 from ndr.beacon.model import top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
+from ndr.two_component import refuse_two_component
 from ndr.features.brute import (
     BRUTE_FEATURE_NAMES,
     BRUTE_FEATURE_SET_VERSION,
@@ -24,6 +25,7 @@ from ndr.features.heuristics import (
     contribution_vector,
     raw_score,
 )
+from ndr.features.layer0 import Layer0Index
 
 
 def score_brute(
@@ -32,6 +34,7 @@ def score_brute(
     metadata = ModelMetadata.model_validate_json(
         (model_dir / "metadata.json").read_text(encoding="utf-8")
     )
+    refuse_two_component(model_dir, metadata, "D3")
     if metadata.feature_set_version != BRUTE_FEATURE_SET_VERSION:
         raise ValueError(
             f"model feature_set_version {metadata.feature_set_version} "
@@ -50,6 +53,7 @@ def score_brute(
             load_auth_records(ssh_path.parent),
             baseline,
             min_events=min_events,
+            layer0=Layer0Index.from_run_dir(ssh_path.parent),
         )
         if not snapshots:
             continue

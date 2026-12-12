@@ -163,7 +163,8 @@ class ModelMetadata(StrictModel):
     threshold: float
     normalization: dict[str, float]
     scorer: str | None = None
-    calibration: dict[str, float] = Field(default_factory=dict)
+    calibration_source: Literal["public", "lab", "target"] | None = None
+    calibration: dict[str, Any] = Field(default_factory=dict)
     training: dict[str, Any]
     metrics: dict[str, float] = Field(default_factory=dict)
     owner: str = "team-ndr"

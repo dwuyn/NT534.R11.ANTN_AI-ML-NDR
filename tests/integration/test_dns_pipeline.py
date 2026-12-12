@@ -10,7 +10,11 @@ from ndr.anomaly.train import discover_runs
 from ndr.contracts import DetectionEvent
 from ndr.dns.score import score_dns
 from ndr.dns.train import train_dns
-from ndr.features.dns import DNS_FEATURE_NAMES, build_dns_snapshots
+from ndr.features.dns import (
+    DNS_FEATURE_NAMES,
+    DNS_LGBM_FEATURES,
+    build_dns_snapshots,
+)
 from ndr.features.dns_baseline import load_dns_profile
 from ndr.features.heuristics import dns_guard
 from ndr.splits import ordered_split
@@ -41,7 +45,7 @@ def test_dns_combines_two_components(tmp_path: Path) -> None:
     )
 
     assert meta.scorer == "lgbm+heuristic"
-    assert meta.features == list(DNS_FEATURE_NAMES)
+    assert meta.features == list(DNS_LGBM_FEATURES)
     for artifact in (
         "lgbm.joblib",
         "calibration_lgbm.npz",
@@ -60,6 +64,14 @@ def test_dns_combines_two_components(tmp_path: Path) -> None:
 
     assert meta.calibration["lgbm_fp_budget_per_day"] == FP_BUDGET_PER_DAY
     assert meta.calibration["heuristic_fp_budget_per_day"] == FP_BUDGET_PER_DAY
+    guard_windows = meta.training["calibration_guard_windows"]
+    assert guard_windows <= meta.training["calibration_windows"]
+    assert meta.calibration["guard_windows"] == guard_windows
+    for component in ("lgbm", "heuristic"):
+        assert meta.calibration[f"{component}_n_benign"] == guard_windows
+        assert meta.calibration[f"{component}_windows_per_day"] == pytest.approx(
+            guard_windows / meta.calibration[f"{component}_days"]
+        )
     assert 0.99 < meta.threshold < 1.0
 
 
@@ -80,7 +92,7 @@ def test_dns_pipeline_end_to_end(tmp_path: Path) -> None:
         fp_budget_per_day=FP_BUDGET_PER_DAY,
     )
 
-    assert metadata.features == list(DNS_FEATURE_NAMES)
+    assert metadata.features == list(DNS_LGBM_FEATURES)
     assert len(metadata.training["runs"]) == len(split.train)
     assert sorted(metadata.training["calibration_runs"]) == sorted(
         path.name for path in split.calibration
@@ -113,6 +125,10 @@ def test_dns_pipeline_end_to_end(tmp_path: Path) -> None:
         for event in alerts
         for feature in event.top_features
     )
+    for event in events:
+        features = features_of[event.snapshot_id]
+        for feature in event.top_features:
+            assert feature.value == pytest.approx(features[feature.name])
 
     summary = build_report(
         detections_path,
@@ -143,7 +159,7 @@ def test_dns_heuristic_only_model_scores_without_lgbm(tmp_path: Path) -> None:
 
     corpus = tmp_path / "s"
     model = tmp_path / "m"
-    generate_dns_corpus(corpus, seed=7, benign_runs=8, attack_runs=5)
+    generate_dns_corpus(corpus, seed=7, benign_runs=12, attack_runs=5)
 
     meta = train_dns_heuristic(
         ordered_split(corpus), model, fp_budget_per_day=500.0

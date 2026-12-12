@@ -155,7 +155,7 @@ Chuyển từ tumbling sang **sliding**: window `W`, bước `H`. Snapshot lặp
 | D6 | src | 10m / 1m | 3 SMB/DCE | rule chuỗi + heuristic | có `ADMIN$`/`C$` write hoặc `svcctl/atsvc` |
 | D7 | (src, registered domain) | 5m / 1m | 10 query | lgbm lexical (public) + heuristic | `unique_subdomains ≥ 10` |
 
-`lookback` của `ndr infer` = W lớn nhất (1h) + slice emit (600 s) = 4200 s: window confirmed đầu tiên kết thúc trong slice vẫn có đủ dữ liệu.
+`lookback` của `ndr infer` = horizon long-window 6 h + slice emit (600 s) = 22200 s: window confirmed đầu tiên kết thúc trong slice vẫn có đủ dữ liệu và đủ lịch sử cho feature long-window.
 
 ### 5.2 D2 scan, D3 brute — heuristic
 
@@ -283,6 +283,8 @@ Ba kiểm tra bắt buộc trước khi dùng scorer train từ public:
 Qua đủ 3 kiểm tra thì scorer học từ public được dùng; ngưỡng vẫn calibrate trên benign lab theo §4.2.
 
 **Trạng thái public (2026-12-11):** đủ 7 config `configs/public/D1..D7.json` và artifact `models-public/` (scorer, calibration public, `public-eval.json`, card, manifest). Kết quả §6.4: D1 iforest fail probe (0.987) → chỉ corroboration; D2/D3/D4/D5/D6/D7 dùng heuristic vì probe fail hoặc probe/LOSO không khả dụng (chi tiết và bảng audit trong `docs/ai-ml-ndr/audits/D*.md`, tổng hợp trong `10-public-models.md`). Mọi ngưỡng vẫn là public-calibrated và phải `ndr recalibrate` trên benign mạng đích.
+
+**Giai đoạn lab-v3 (từ 2026-12-12):** ba kiểm tra ở trên được **thay** bằng điều kiện giữ LightGBM tại [spec 2026-12-12 §5.4](../superpowers/specs/2026-12-12-ml-lab-streaming-design.md#54-điều-kiện-giữ-lightgbm): model học trên lab PVE, chỉ giữ thành phần có giám sát khi probe PVE↔VMware ≤ 0.75, thắng baseline ở cùng FP/ngày trên biến thể né ngưỡng, và ablation bỏ feature lưu lượng không làm mất lợi thế. Heuristic và scorer public chỉ còn baseline/feature; thiết kế và kết quả: [`11-lab-ml.md`](./11-lab-ml.md).
 
 ## 7. Giao thức đánh giá (thay 03 §5.4, §10.2)
 
