@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+import os
+from datetime import UTC, date, datetime
+from pathlib import Path
 
 from ndr.contracts import GroundTruthRun
 from ndr.labgen.daily import (
     build_day_manifest,
     filter_runs_with_conn,
+    pending_days,
     retention_candidates,
     slice_benign_runs,
 )
@@ -274,3 +277,76 @@ def test_retention_candidates_need_earlier_day_complete_and_qc(tmp_path):
     (raw / "2026-12-10" / "11" / ".complete").write_text("ok\n")
     (qc / "2026-12-10.jsonl").unlink()
     assert retention_candidates(pcap, raw, qc, "2026-12-12") == []
+
+
+def _capture(
+    pcap: Path,
+    day: date,
+    *,
+    hour: int = 10,
+    stream: str = "internal",
+    age_seconds: float = 3600.0,
+) -> None:
+    path = pcap / stream / f"{day:%Y%m%d}T{hour:02d}0000.pcap"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+    stamp = datetime.now(UTC).timestamp() - age_seconds
+    os.utime(path, (stamp, stamp))
+
+
+def test_pending_days_missing_and_incomplete_runs(tmp_path):
+    today = date(2026, 12, 12)
+    pcap = tmp_path / "pcap"
+    runs = tmp_path / "runs"
+
+    _capture(pcap, date(2026, 12, 10))
+    _capture(pcap, date(2026, 12, 11), stream="external")
+    # A runs directory without qc.json is still pending.
+    (runs / "2026-12-11").mkdir(parents=True)
+    # A complete day is ignored even though its captures are still on disk.
+    _capture(pcap, date(2026, 12, 9))
+    (runs / "2026-12-09").mkdir(parents=True)
+    (runs / "2026-12-09" / "qc.json").write_text("{}", encoding="utf-8")
+
+    assert pending_days(pcap, runs, today) == [
+        date(2026, 12, 10),
+        date(2026, 12, 11),
+    ]
+
+
+def test_pending_days_window_open_captures_and_order(tmp_path):
+    today = date(2026, 12, 12)
+    pcap = tmp_path / "pcap"
+    runs = tmp_path / "runs"
+
+    # Outside the window: older than today-window and today itself.
+    _capture(pcap, date(2026, 12, 4))
+    _capture(pcap, date(2026, 12, 12))
+    # The oldest day inside the window is included.
+    _capture(pcap, date(2026, 12, 5))
+    # Every capture still open: skipped until one file closes.
+    _capture(pcap, date(2026, 12, 8), hour=1, age_seconds=60)
+    _capture(pcap, date(2026, 12, 8), hour=2, stream="external", age_seconds=0)
+    # Mixed day: one open file is tolerated when another is closed.
+    _capture(pcap, date(2026, 12, 9), hour=1, age_seconds=0)
+    _capture(pcap, date(2026, 12, 9), hour=2)
+    # Inserted newest first to prove the result is sorted ascending.
+    _capture(pcap, date(2026, 12, 11))
+    _capture(pcap, date(2026, 12, 10))
+
+    assert pending_days(pcap, runs, today) == [
+        date(2026, 12, 5),
+        date(2026, 12, 9),
+        date(2026, 12, 10),
+        date(2026, 12, 11),
+    ]
+
+    # Once a closed capture exists the all-open day becomes pending.
+    _capture(pcap, date(2026, 12, 8), hour=3)
+    assert pending_days(pcap, runs, today) == [
+        date(2026, 12, 5),
+        date(2026, 12, 8),
+        date(2026, 12, 9),
+        date(2026, 12, 10),
+        date(2026, 12, 11),
+    ]

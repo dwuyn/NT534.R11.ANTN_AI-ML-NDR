@@ -17,11 +17,13 @@ REPO=${NDR_HOST_REPO:-/opt/ndr-lab/repo}
 UV=/usr/local/bin/uv
 
 DAY_ARG=yesterday
+DAY_EXPLICIT=0
 DRY_RUN=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --day)
             DAY_ARG=${2:?--day needs a value}
+            DAY_EXPLICIT=1
             shift 2
             ;;
         --dry-run)
@@ -40,9 +42,6 @@ if ! DAY=$(date -d "$DAY_ARG" +%F 2>/dev/null); then
     echo "invalid --day $DAY_ARG (use yesterday, today or YYYY-MM-DD)" >&2
     exit 2
 fi
-DAY_COMPACT=${DAY//-/}
-PREV_DAY=$(date -d "$DAY -1 day" +%F)
-PREV_COMPACT=${PREV_DAY//-/}
 LOGS="$LAB_ROOT/logs"
 mkdir -p "$LOGS" "$LAB_ROOT/tmp"
 # Tee everything; the cron/timer journal keeps the exit status.
@@ -55,6 +54,15 @@ RULES_DIR="$LAB_ROOT/rules/$RULES_DATE"
     echo "missing rules snapshot $RULES_DIR" >&2
     exit 1
 }
+
+# Process one collection day. It is a function so the bounded catch-up sweep
+# can replay an older pending day through exactly the same pipeline.
+process_day() {
+    local DAY=$1
+    local DAY_COMPACT=${DAY//-/}
+    local PREV_DAY PREV_COMPACT
+    PREV_DAY=$(date -d "$DAY -1 day" +%F)
+    PREV_COMPACT=${PREV_DAY//-/}
 
 MERGE="$LAB_ROOT/merge/$DAY"
 RAW="$LAB_ROOT/raw/$DAY"
@@ -204,7 +212,7 @@ PY
 then
     rm -f "$retention_list"
     echo "retention selector failed; refusing to run" >&2
-    exit 1
+    return 1
 fi
 mapfile -t retention_files < "$retention_list"
 rm -f "$retention_list"
@@ -213,7 +221,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
         echo "would compress $file"
     done
     echo "==> dry run: ${#retention_files[@]} captures would be compressed"
-    exit 0
+    return 0
 fi
 for file in "${retention_files[@]}"; do
     # Extra safety for a capture that is somehow still being written.
@@ -230,7 +238,7 @@ AVAIL_KB=$(df -Pk "$LAB_ROOT" | awk 'NR==2 {print $4}')
 if [ "${AVAIL_KB:-0}" -lt $((25 * 1024 * 1024)) ]; then
     echo "free space on $LAB_ROOT is $((AVAIL_KB / 1024 / 1024)) GB (< 25 GB);" \
          "skipping new merges for $DAY; capture continues" >&2
-    exit 1
+    return 1
 fi
 
 # --------------------------------------------------------------------------
@@ -329,7 +337,7 @@ done
 
 if [ "${#hour_prefixes[@]}" -eq 0 ]; then
     echo "==> no capture files or completed hours for $DAY; nothing to collect yet"
-    exit 0
+    return 0
 fi
 
 mapfile -t prefixes < <(printf '%s\n' "${!hour_prefixes[@]}" | sort)
@@ -363,7 +371,7 @@ for key in "${prefixes[@]}"; do
         "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
         "$merged" "${merge_prefixes[@]}" || {
         echo "merge failed for hour $hour" >&2
-        exit 1
+        return 1
     }
     echo "==> replay hour $hour"
     rm -rf "$raw_hour"
@@ -391,7 +399,7 @@ for raw_hour in "$RAW"/*; do
 done
 if [ "${#available_hours[@]}" -eq 0 ]; then
     echo "no replayed hours to prepare for $DAY" >&2
-    exit 1
+    return 1
 fi
 labels_file="$LAB_ROOT/labels/labels-$DAY.json"
 manifest_args=(labgen day-manifest --day "$DAY" --out "$MANIFEST")
@@ -488,7 +496,7 @@ PY
 echo "==> dataset QC"
 "$UV" run -q --project "$REPO" ndr dataset-qc \
     --runs "$RUNS" --json "$RUNS/qc.json"
-[ -s "$RUNS/qc.json" ] || { echo "dataset-qc did not write $RUNS/qc.json" >&2; exit 1; }
+[ -s "$RUNS/qc.json" ] || { echo "dataset-qc did not write $RUNS/qc.json" >&2; return 1; }
 python3 - "$RUNS/qc.json" "$QC_HISTORY" <<'PY'
 import json
 import sys
@@ -532,3 +540,58 @@ PY
 # and passed a clean QC (see step 0); a partial or flagged day is never
 # compressed. Compressed captures are kept (R62), never deleted.
 echo "==> daily collection for $DAY complete"
+}
+
+process_day "$DAY"
+
+# Default (timer) invocations sweep the bounded catch-up window: a host that
+# was off at 01:10, or a run that failed, leaves days that would otherwise be
+# lost. Explicit --day runs keep their single-day behaviour. At most two
+# catch-up days run per invocation to bound the timer's runtime; any remaining
+# days are picked up by the next invocation.
+if [ "$DAY_EXPLICIT" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+    today=$(date +%F)
+    catch_up_list=$(mktemp)
+    catch_up_days=()
+    if "$UV" run -q --project "$REPO" python - "$LAB_ROOT/pcap" \
+        "$LAB_ROOT/runs" "$today" <<'PY' > "$catch_up_list"
+import sys
+from datetime import date
+from pathlib import Path
+
+from ndr.labgen.daily import pending_days
+
+for day in pending_days(
+    Path(sys.argv[1]), Path(sys.argv[2]), date.fromisoformat(sys.argv[3])
+):
+    print(day.isoformat())
+PY
+    then
+        mapfile -t catch_up_days < "$catch_up_list"
+    else
+        echo "catch-up scan failed; continuing" >&2
+    fi
+    rm -f "$catch_up_list"
+
+    caught=0
+    for day in "${catch_up_days[@]}"; do
+        [ "$day" = "$DAY" ] && continue
+        # Never delete or overwrite a day that already has a prepared QC.
+        if [ -s "$LAB_ROOT/runs/$day/qc.json" ]; then
+            continue
+        fi
+        if [ "$caught" -ge 2 ]; then
+            echo "==> catch-up deferred; more pending days remain"
+            break
+        fi
+        echo "==> catch-up $day"
+        set +e
+        ( set -e; process_day "$day" )
+        status=$?
+        set -e
+        if [ "$status" -ne 0 ]; then
+            echo "catch-up $day failed with status $status" >&2
+        fi
+        caught=$((caught + 1))
+    done
+fi
