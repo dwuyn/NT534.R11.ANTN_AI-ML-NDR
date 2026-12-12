@@ -4,8 +4,9 @@ The harness compares the teammate's Zeek notices and Suricata alerts with the
 heuristic baseline, the Isolation Forest component alone and the full
 supervised+forest model on the same report runs. The split file is the
 variant→``train|report`` map written for collection; attack runs follow that
-map, while benign runs belong to a day window only when their UTC start date
-is a report day (days 3–5 are the held-out calibration days).
+map, while benign runs belong to a window only when their lab-local (+07)
+collection day (``lab_day``) matches a train or report attack day (days 3–5
+are the held-out calibration days).
 
 Every arm produces ``AlertEvent``s and is scored through the same
 :func:`ndr.evaluation.evaluate` contract, so recall (Wilson), FP/day (Poisson)
@@ -1007,7 +1008,8 @@ def evaluate_lab(
     """Evaluate the five arms on the report split and write ``out``.
 
     ``splits`` is the collection variant map; benign report runs are selected
-    by the UTC day window of the report attack runs. ``match_budget`` gives
+    by the lab-local (+07) collection days of the report attack runs.
+    ``match_budget`` gives
     each detector-level the Zeek arm's FP/day for that detector's notices
     (``F = 1`` for a detector whose Zeek arm has no false positive, and for
     D6, which has no lab notice policy); the fallbacks are recorded in

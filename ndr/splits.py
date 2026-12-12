@@ -174,7 +174,10 @@ def load_splits(path: Path, runs_root: Path) -> dict[str, RunSplit]:
 
 
 def parse_day_ranges(spec: str) -> frozenset[int]:
-    """Parse ``1-2`` or ``3,5-7`` into 1-based UTC day indices."""
+    """Parse ``1-2`` or ``3,5-7`` into 1-based ``lab_day`` (+07) indices.
+
+    Day 1 is the lab-local collection day of the first train attack run.
+    """
 
     days: set[int] = set()
     for chunk in spec.split(","):
@@ -246,7 +249,7 @@ def build_lab_v3_split(
     """
 
     runs_root = Path(runs_root)
-    manifests = sorted(runs_root.glob(f"*/{MANIFEST_NAME}"))
+    manifests = sorted(runs_root.glob(f"**/{MANIFEST_NAME}"))
     if not manifests:
         raise ValueError(f"no {MANIFEST_NAME} under {runs_root}")
     runs: list[tuple[GroundTruthRun, Path]] = []
@@ -254,7 +257,10 @@ def build_lab_v3_split(
     for manifest in manifests:
         record = _read_run(manifest.parent)
         if record.run_id in seen:
-            raise ValueError(f"{manifest}: duplicate run_id {record.run_id}")
+            # ``daily.sh`` nests runs as ``runs/<day>/<run-id>``; a corpus that
+            # also holds flat copies has the same run twice. Keep the first
+            # manifest in sorted order and ignore the duplicate.
+            continue
         seen.add(record.run_id)
         runs.append((record, manifest.parent))
     runs.sort(key=lambda item: (item[0].start_ts, item[0].run_id))

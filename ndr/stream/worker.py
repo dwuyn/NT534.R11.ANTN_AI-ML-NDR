@@ -1541,7 +1541,7 @@ def run_worker(
     client: RedisClient | None = None,
     sink: ElasticSink | None = None,
     rebuild: Callable[
-        [StreamConfig], tuple[list[dict[str, Any]], bool]
+        [StreamConfig], tuple[list[dict[str, Any]], bool, int]
     ]
     | None = None,
 ) -> None:
