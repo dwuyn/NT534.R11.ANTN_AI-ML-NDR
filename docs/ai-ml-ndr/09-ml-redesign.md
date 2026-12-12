@@ -284,6 +284,8 @@ Qua đủ 3 kiểm tra thì scorer học từ public được dùng; ngưỡng v
 
 **Trạng thái public (2026-12-11):** đủ 7 config `configs/public/D1..D7.json` và artifact `models-public/` (scorer, calibration public, `public-eval.json`, card, manifest). Kết quả §6.4: D1 iforest fail probe (0.987) → chỉ corroboration; D2/D3/D4/D5/D6/D7 dùng heuristic vì probe fail hoặc probe/LOSO không khả dụng (chi tiết và bảng audit trong `docs/ai-ml-ndr/audits/D*.md`, tổng hợp trong `10-public-models.md`). Mọi ngưỡng vẫn là public-calibrated và phải `ndr recalibrate` trên benign mạng đích.
 
+**Giai đoạn lab-v3 (từ 2026-12-12):** ba kiểm tra ở trên được **thay** bằng điều kiện giữ LightGBM tại [spec 2026-12-12 §5.4](../superpowers/specs/2026-12-12-ml-lab-streaming-design.md#54-điều-kiện-giữ-lightgbm): model học trên lab PVE, chỉ giữ thành phần có giám sát khi probe PVE↔VMware ≤ 0.75, thắng baseline ở cùng FP/ngày trên biến thể né ngưỡng, và ablation bỏ feature lưu lượng không làm mất lợi thế. Heuristic và scorer public chỉ còn baseline/feature; thiết kế và kết quả: [`11-lab-ml.md`](./11-lab-ml.md).
+
 ## 7. Giao thức đánh giá (thay 03 §5.4, §10.2)
 
 ### 7.1 Ba tập tách biệt

@@ -46,6 +46,7 @@ Thư mục này là bộ tài liệu thiết kế cho việc bổ sung lớp AI/
 | [`08-context-report.md`](./08-context-report.md) | Báo cáo ngữ cảnh hệ thống NDR hiện có, kiến trúc AI/ML, contract, detector, kết quả | Nhóm đồ án, giảng viên |
 | [`09-ml-redesign.md`](./09-ml-redesign.md) | Thiết kế lại lớp ML v2: score theo benign-percentile, ngưỡng theo FP/ngày, heuristic-first, giao thức đánh giá, nguồn dữ liệu | Kỹ sư triển khai, người review |
 | [`10-public-models.md`](./10-public-models.md) | Bộ model public D1–D7: nguồn, scorer + lý do, metric report split, hạn chế, quy trình triển khai | Kỹ sư triển khai, người review |
+| [`11-lab-ml.md`](./11-lab-ml.md) | Lab PVE lab-v3: topology/capture/replay, benign + biến thể né ngưỡng, cửa sổ dài + lớp 0, hai thành phần + calibration, `ndr stream`, D8, đánh giá, bàn giao VMware | Kỹ sư triển khai, người review |
 | [`audits/`](./audits/) | Audit §6.4 từng detector: probe, LOFO/LOSO, heuristic vs learned, quyết định, report split | Người review |
 
 ## 4. Phạm vi tối thiểu (MVP) và bản đầy đủ
