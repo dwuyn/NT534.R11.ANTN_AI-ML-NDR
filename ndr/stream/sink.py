@@ -71,6 +71,10 @@ def alert_doc(alert: AlertEvent) -> dict[str, Any]:
             "dataset": "ndr.alerts",
             "module": "ndr-risk",
             "category": ["network", "intrusion_detection"],
+            # Ingestion time, not event time: a spool replay or a backlog
+            # window inserted long after ``@timestamp`` must still be seen by
+            # a Kibana rule that looks back from now.
+            "ingested": _json_timestamp(datetime.now(timezone.utc)),
         },
         "alert": {
             "id": alert.alert_id,
