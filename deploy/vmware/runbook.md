@@ -24,7 +24,8 @@ kem rule Kibana va playbook response cho alert ML. Cac thanh phan dang chay
 ## 2. Cai Docker, lay repo
 
 ```bash
-sudo apt-get update && sudo apt-get install -y git curl jq ca-certificates
+sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+  git curl jq ca-certificates iptables-persistent
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER" && newgrp docker
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -115,11 +116,16 @@ benign cua mang dich; khong co duong nao bo qua buoc nay.
          [ -e "$f" ] && zcat "$f" >> "$out/$t.log"
        done
      done
-     # Suricata: chi lay file xoay vong co ngay (mtime) trung $d.
-     for f in /var/log/suricata/eve.*.json.gz /var/log/suricata/archive/eve.*.json.gz; do
+     # Suricata: gop MOI file xoay vong (ten tuy cau hinh; snapshot khong co
+     # logrotate config). prepare_lab_runs tu loc theo cua so thoi gian va
+     # dedup uid, nen dua ca file vao tung ngay la an toan.
+     for f in /var/log/suricata/eve.json /var/log/suricata/eve.json.1* \
+              /var/log/suricata/eve.json-*.gz; do
        [ -e "$f" ] || continue
-       [ "$(date -r "$f" +%F)" = "$d" ] || continue
-       zcat "$f" >> "$out/eve.json"
+       case "$f" in
+         *.gz) zcat "$f" >> "$out/eve.json" ;;
+         *) cat "$f" >> "$out/eve.json" ;;
+       esac
      done
    done
    ```
@@ -240,16 +246,21 @@ dung IP MGMT va chan bang DOCKER-USER:
 1. `filebeat-ndr-ml.yml`: `hosts: ["192.168.230.133:6379"]`.
 2. `docker-compose.yml`: mapping redis thanh `"192.168.230.133:6379:6379"`,
    roi `docker compose up -d redis`.
-3. Chi cho IP sensor trong DOCKER-USER (chen ACCEPT truoc DROP):
+3. Bind dung IP MGMT va chan bang DOCKER-USER. Phai co `-i <mgmt_if>`:
+   thieu interface, br_netfilter dua traffic worker->redis qua chain FORWARD
+   va rule DROP se cat luon compose network. Mot rule duy nhat, mien tru
+   sensor:
 
    ```bash
-   sudo iptables -I DOCKER-USER -p tcp --dport 6379 -j DROP
-   sudo iptables -I DOCKER-USER -s 192.168.230.130 -p tcp --dport 6379 -j ACCEPT
-   sudo netfilter-persistent save   # hoac them vao config cua ban
+   MGMT_IF=$(ip -o -4 addr show | awk '$4 ~ /^192\.168\.230\./ {print $2; exit}')
+   test -n "$MGMT_IF" || { echo "khong tim thay interface MGMT"; exit 1; }
+   sudo iptables -I DOCKER-USER -i "$MGMT_IF" ! -s 192.168.230.130 \
+     -p tcp --dport 6379 -j DROP
+   sudo netfilter-persistent save   # iptables-persistent da cai o muc 2
    ```
 
-   Ufw mot minh khong du: chain DOCKER-USER duoc evaluate truoc cac rule ufw
-   cho traffic vao container.
+   Ufw mot minh khong du: Docker publish truoc ufw va traffic vao container
+   di qua DOCKER-USER/FORWARD, nen phai chan o day.
 
 - **Khong dung TLS cho Redis**: pham vi ban giao khong co TLS. Redis chi nghe
   loopback (mac dinh) hoac dung IP MGMT + firewall/DOCKER-USER (thay the);
@@ -333,7 +344,23 @@ luon alert_only, resolver noi bo `10.77.0.30` khong bao gio bi block.
 
 ### Bat blocking (opt-in, chi khi thuc su can)
 
-Dung `response-policy-optin.toml` (active examples), khong dung snippet:
+Dung `response-policy-optin.toml` (active examples), khong dung snippet. Chon
+kieu theo nguon tan cong:
+
+| entry | nguon | status | action | tag rule |
+|---|---|---|---|---|
+| `bruteforce-wan` | WAN `192.168.85.x` | `blocked` | `BlockPeerIP` | `ndr-auto-block` |
+| `lan-scan-endpoint` | LAN (bi whitelist) | `alert_only` | `BlockPeerIP` (endpoint victim) | `ndr-alert-only` |
+| `lateral-endpoint` | LAN (bi whitelist) | `alert_only` | `BlockPeerIP` (endpoint victim) | `ndr-alert-only` |
+| `c2-block` | dich C2/exfil | `blocked` | `Isolate` | `ndr-auto-block-dst` |
+
+- WAN source: `decide()` chi block khi source ngoai `WHITELIST_IPS/NETS`.
+- LAN source (`192.168.217.0/24`) luon bi `decide()` tra alert_only o
+  pfSense, nen hai example LAN theo dung pattern `lan-scan` cua teammate:
+  endpoint victim chan IP nguon qua inventory.
+- c2: action `Isolate`, KHONG co `source_ip`; asset duoc chon theo
+  `source_ip` (may nhiem). `response.py` block dich qua tag
+  `ndr-auto-block-dst`.
 
 1. Backup policy, roi copy DUNG entry can bat vao
    `/etc/ndr/response-policy.toml`. Khong append ca file neu policy da co entry
@@ -343,11 +370,11 @@ Dung `response-policy-optin.toml` (active examples), khong dung snippet:
    ```bash
    sudo cp /etc/ndr/response-policy.toml /etc/ndr/response-policy.toml.bak
    ```
-2. Dien `source_ip` co dinh theo inventory + `asset` co trong `[assets.*]`
-   (asset phai cho phep action do).
-3. Gan tag vao rule Kibana tuong ung: `ndr-auto-block` cho block nguon,
-   `ndr-auto-block-dst` chi cho c2. Khong co tag thi `response.py` van
-   alert_only du playbook la `blocked`.
+2. Voi `BlockPeerIP` (ba example source): dien `source_ip` co dinh theo
+   inventory + `asset` co trong `[assets.*]` (asset phai cho phep action).
+   `c2-block` khong co `source_ip`.
+3. Gan tag vao rule Kibana tuong ung theo bang tren. Khong co tag thi
+   `response.py` van alert_only du playbook la `blocked`.
 4. Voi c2 block dich: them `10.77.0.30` vao `WHITELIST_IPS` cua
    `response/response.py` truoc khi bat. `decide_dst` co ton trong
    `WHITELIST_IPS`/`WHITELIST_NETS` (`response.py:57-76,138`); thieu muc nay

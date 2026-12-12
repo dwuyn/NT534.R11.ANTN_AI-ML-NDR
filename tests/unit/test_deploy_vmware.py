@@ -29,6 +29,20 @@ def _toml(name: str) -> dict:
     return tomllib.loads((DEPLOY / name).read_text(encoding="utf-8"))
 
 
+# Subset of response/response.py WHITELIST_NETS that matters for the lab.
+_WHITELIST_NETS = (
+    ipaddress.ip_network("192.168.217.0/24"),
+    ipaddress.ip_network("192.168.230.0/24"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+)
+
+
+def _whitelisted(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    return any(ip in net for net in _WHITELIST_NETS)
+
+
 def test_filebeat_second_instance_targets_redis():
     config = _yaml("filebeat-ndr-ml.yml")
     # Default topology: Filebeat runs on the ML VM beside Redis.
@@ -163,11 +177,12 @@ def test_response_policy_snippet_has_no_active_playbooks():
 
 
 def test_response_policy_optin_examples_pass_consumer_validation():
-    """Mirror response/cases_worker.py:192-201 for the opt-in examples."""
+    """Mirror cases_worker.py:192-201 and the response.py decision semantics."""
 
     policy = _toml("response-policy-optin.toml")
     assets = {"victim": {"actions": ["Isolate", "BlockPeerIP"]}}
     rules: set[str] = set()
+    kinds: set[str] = set()
     for name, playbook in policy["playbooks"].items():
         assert playbook["rule"].startswith("ndr-ml-"), name
         assert playbook["rule"] not in rules, f"duplicate rule in {name}"
@@ -175,13 +190,32 @@ def test_response_policy_optin_examples_pass_consumer_validation():
         assert 30 <= playbook["ttl"] <= 600, name
         assert 1 <= playbook["max_age"] <= 180, name
         assert playbook["action"] in {"Isolate", "BlockPeerIP"}, name
-        assert playbook["status"] == "blocked", name
-        assert playbook["direction"] in {"source", "destination"}, name
         if playbook["action"] == "BlockPeerIP":
             ipaddress.IPv4Address(playbook["source_ip"])
             assert playbook["asset"] in assets, name
-    assert policy["playbooks"]["c2-block"]["direction"] == "destination"
-    assert policy["playbooks"]["c2-block"]["rule"] == "ndr-ml-c2-beaconing"
+
+        if name == "c2-block":
+            assert playbook["action"] == "Isolate"
+            assert "source_ip" not in playbook
+            assert "asset" not in playbook
+            assert playbook["direction"] == "destination"
+            kinds.add("destination")
+            continue
+
+        assert playbook["direction"] == "source", name
+        if playbook["status"] == "blocked":
+            # decide() only blocks sources outside WHITELIST_IPS/NETS.
+            assert not _whitelisted(playbook["source_ip"]), name
+            kinds.add("wan")
+        else:
+            # LAN sources are whitelisted; the teammate's pattern is
+            # alert_only + endpoint inventory action.
+            assert playbook["status"] == "alert_only", name
+            assert _whitelisted(playbook["source_ip"]), name
+            assert playbook["asset"] in assets, name
+            kinds.add("endpoint")
+
+    assert kinds == {"wan", "endpoint", "destination"}
 
 
 def test_dns_tunnel_has_no_playbook():
