@@ -9,7 +9,7 @@ CHỈ LÀ MÔ PHỎNG CHO LAB NDR.
   every --interval seconds (+/- --jitter), User-Agent "ndr-sim-beacon/1.0".
 - Only contacts the IP given with --target. The response body is printed and
   discarded: NOTHING received is ever executed or interpreted.
-- Stops by itself after --duration seconds (default 300, hard max 1800).
+- Stops by itself after --duration seconds (default 300, hard max 4 h).
 - No persistence: run by hand only (no service, cron or timer).
 """
 import argparse
@@ -23,7 +23,9 @@ import time
 import urllib.error
 import urllib.request
 
-MAX_DURATION = 1800
+# 4 h: the evasive D5 variants run 6000 s and 9000 s so one run clears the
+# detector's >= 8 connection emission gate.
+MAX_DURATION = 4 * 3600
 
 
 def main():

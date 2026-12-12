@@ -40,6 +40,17 @@ from ndr.labgen.benign import (
 BUSINESS = (8 * 3600.0, 19 * 3600.0)
 MIN_DURATION = 60.0
 MAX_DURATION = 900.0
+# Slow variants must clear their detector's emission gate in one run: D5 needs
+# >= 8 connections per host pair and dns_guard needs 10 unique names per
+# (source, domain) over 6 h, so a run carries 10 beacons / 20 queries.
+BEACON_CONNECTIONS_PER_RUN = 10
+DNS_QUERIES_PER_RUN = 20
+SLOW_DURATION = 600.0
+# Attack days are train days 1-2 (plain variants) and report days 6-7 (evasive
+# variants); calibration days 3-5 carry no attacks. Two runs per variant per
+# attack day give the 6 h entity enough contacts even when a slow run's
+# jittered spacing lands near the gate.
+RUNS_PER_ATTACK_DAY = 2
 # The CT 201 listener runs under a guest-side timeout of planned end + 15 s and
 # still needs launch time, so back-to-back same-port runs leave a real gap.
 SERVER_GAP = 30.0
@@ -255,41 +266,73 @@ def _serialise_server_runs(
     hours instead of trusting independent random starts.
     """
 
-    groups: dict[int, list[AttackRun]] = {}
-    result: dict[str, AttackRun] = {}
-    for run in runs:
+    groups: dict[int, list[tuple[int, AttackRun]]] = {}
+    result: list[AttackRun | None] = [None] * len(runs)
+    for index, run in enumerate(runs):
         port = _server_port(run)
         if port is None:
-            result[run.variant_id] = run
+            result[index] = run
         else:
-            groups.setdefault(port, []).append(run)
+            groups.setdefault(port, []).append((index, run))
 
     for port in sorted(groups):
-        group = sorted(groups[port], key=lambda run: run.start_ts)
-        total = sum(run.end_ts - run.start_ts for run in group)
+        group = sorted(groups[port], key=lambda item: item[1].start_ts)
+        total = sum(run.end_ts - run.start_ts for _, run in group)
         total += SERVER_GAP * (len(group) - 1)
-        first = group[0].start_ts - day_start
+        first = group[0][1].start_ts - day_start
         offset = min(
             max(first, BUSINESS[0]),
             max(BUSINESS[0], BUSINESS[1] - total),
         )
         start = day_start + offset
-        for run in group:
+        for index, run in group:
             duration = run.end_ts - run.start_ts
-            result[run.variant_id] = replace(
+            result[index] = replace(
                 run, start_ts=start, end_ts=start + duration
             )
             start += duration + SERVER_GAP
-    return list(result.values())
+    return [run for run in result if run is not None]
+
+
+def _run_rng(
+    seed: int, day_start: float, variant_id: str, run_index: int
+) -> random.Random:
+    """Seed one run from (day, variant, run index).
+
+    Days differ even with the same ``--seed``; replaying the same day with the
+    same seed reproduces every run exactly.
+    """
+
+    return random.Random(f"{seed}:{day_start!r}:{variant_id}:{run_index}")
+
+
+def _variant_duration(variant: Variant, rng: random.Random) -> float:
+    """Duration for one run; slow variants last long enough for the guard.
+
+    Plain variants keep the 60-900 s spread. ``beacon_jitter`` and
+    ``beacon_https`` run ``max(600, interval * 10)`` s (6000 s and 9000 s) so
+    one run yields ten beacons, and ``dns_slow`` runs
+    ``max(600, query_interval * 20)`` s so ten unique names clear dns_guard.
+    """
+
+    if variant.variant_id in {"beacon_jitter", "beacon_https"}:
+        interval = float(variant.params["interval_sec"])
+        return float(max(SLOW_DURATION, interval * BEACON_CONNECTIONS_PER_RUN))
+    if variant.variant_id == "dns_slow":
+        interval = float(variant.params["query_interval_sec"])
+        return float(max(SLOW_DURATION, interval * DNS_QUERIES_PER_RUN))
+    return round(rng.uniform(MIN_DURATION, MAX_DURATION), 3)
 
 
 def plan_attacks(*, split: str, day_start: float, seed: int) -> list[AttackRun]:
     """Plan one seeded day of attacks for ``split``.
 
     The variant-to-split assignment comes from ``configs/lab-v3-splits.json``
-    (``load_variant_splits``); calibration days carry no attacks. Durations are
-    60-900 s, every run starts inside working hours, and runs sharing a
-    CT 201 listener port are serialised.
+    (``load_variant_splits``); calibration days carry no attacks. Each variant
+    runs twice so the day's traffic is not a single sample, slow evasive
+    variants get a duration long enough for their emission gate, every run
+    starts inside working hours, and runs sharing a CT 201 listener port are
+    serialised.
     """
 
     if split not in SPLITS:
@@ -298,42 +341,43 @@ def plan_attacks(*, split: str, day_start: float, seed: int) -> list[AttackRun]:
         return []
 
     splits = load_variant_splits(DEFAULT_SPLITS_PATH)
-    rng = random.Random(seed)
     runs: list[AttackRun] = []
     for detector, variants in VARIANTS.items():
         for variant in variants:
             if splits[variant.variant_id] != split:
                 continue
-            duration = round(rng.uniform(MIN_DURATION, MAX_DURATION), 3)
-            start_offset = round(rng.uniform(*BUSINESS), 3)
-            start_offset = min(start_offset, DAY_SECONDS - duration)
-            client = rng.choice(CLIENT_NAMES)
-            attacker = LAB_GUESTS[client]
-            if detector == "D5":
-                victim_ip = WAN_ATTACKER
-            elif detector == "D7":
-                victim_ip = LAN_SERVICE
-            elif detector == "D6":
-                victim_ip = LAN_WINDOWS
-            else:
-                victim_ip = LAN_VICTIM
-            runs.append(
-                AttackRun(
-                    detector=detector,
-                    variant_id=variant.variant_id,
-                    evasive=variant.evasive,
-                    attacker_ip=attacker.address,
-                    victim_ip=victim_ip,
-                    start_ts=day_start + start_offset,
-                    end_ts=day_start + start_offset + duration,
-                    params={
-                        **variant.params,
-                        "guest": attacker.vmid,
-                        "client": client,
-                        "duration": duration,
-                    },
+            for run_index in range(RUNS_PER_ATTACK_DAY):
+                rng = _run_rng(seed, day_start, variant.variant_id, run_index)
+                duration = _variant_duration(variant, rng)
+                start_offset = round(rng.uniform(*BUSINESS), 3)
+                start_offset = min(start_offset, DAY_SECONDS - duration)
+                client = rng.choice(CLIENT_NAMES)
+                attacker = LAB_GUESTS[client]
+                if detector == "D5":
+                    victim_ip = WAN_ATTACKER
+                elif detector == "D7":
+                    victim_ip = LAN_SERVICE
+                elif detector == "D6":
+                    victim_ip = LAN_WINDOWS
+                else:
+                    victim_ip = LAN_VICTIM
+                runs.append(
+                    AttackRun(
+                        detector=detector,
+                        variant_id=variant.variant_id,
+                        evasive=variant.evasive,
+                        attacker_ip=attacker.address,
+                        victim_ip=victim_ip,
+                        start_ts=day_start + start_offset,
+                        end_ts=day_start + start_offset + duration,
+                        params={
+                            **variant.params,
+                            "guest": attacker.vmid,
+                            "client": client,
+                            "duration": duration,
+                        },
+                    )
                 )
-            )
     runs = _serialise_server_runs(runs, day_start)
     return sorted(
         runs, key=lambda run: (run.start_ts, run.detector, run.variant_id)

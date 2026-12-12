@@ -204,10 +204,63 @@ def test_planner_is_seeded_deterministic_and_inside_working_hours():
     assert first != plan_attacks(split="train", day_start=1_000_000.0, seed=10)
     for run in first + plan_attacks(split="report", day_start=1_000_000.0, seed=9):
         offset = run.start_ts - 1_000_000.0
+        duration = run.end_ts - run.start_ts
         assert 8 * 3600 <= offset < 19 * 3600
-        assert 60 <= run.end_ts - run.start_ts <= 900
+        assert 60 <= duration
+        if run.variant_id not in {"beacon_jitter", "beacon_https", "dns_slow"}:
+            assert duration <= 900
         assert run.attacker_ip in CLIENTS
         assert ATTACKER_BY_ADDRESS[run.attacker_ip] == run.params["guest"]
+
+
+def test_slow_evasive_variants_clear_their_emission_gate():
+    runs = plan_attacks(split="report", day_start=0.0, seed=5)
+    by_variant: dict[str, list[attacks.AttackRun]] = {}
+    for run in runs:
+        by_variant.setdefault(run.variant_id, []).append(run)
+    for run in by_variant["beacon_jitter"]:
+        assert run.end_ts - run.start_ts >= 10 * run.params["interval_sec"]
+        assert run.end_ts - run.start_ts == 6000
+    for run in by_variant["beacon_https"]:
+        assert run.end_ts - run.start_ts >= 10 * run.params["interval_sec"]
+        assert run.end_ts - run.start_ts == 9000
+    for run in by_variant["dns_slow"]:
+        assert run.end_ts - run.start_ts >= 20 * run.params["query_interval_sec"]
+        assert run.end_ts - run.start_ts >= 600
+
+
+@pytest.mark.parametrize("split", ["train", "report"])
+def test_planner_plans_two_runs_per_variant_per_day(split):
+    runs = plan_attacks(split=split, day_start=0.0, seed=5)
+    counts: dict[str, int] = {}
+    for run in runs:
+        counts[run.variant_id] = counts.get(run.variant_id, 0) + 1
+    expected = {
+        variant.variant_id
+        for variants in VARIANTS.values()
+        for variant in variants
+        if variant.evasive == (split == "report")
+    }
+    assert set(counts) == expected
+    assert set(counts.values()) == {2}
+
+
+def test_planner_differs_by_day_and_replays_the_same_day():
+    def shapes(runs, day_start: float) -> list[tuple]:
+        return sorted(
+            (
+                run.variant_id,
+                round(run.start_ts - day_start, 3),
+                round(run.end_ts - run.start_ts, 3),
+                run.params["client"],
+            )
+            for run in runs
+        )
+
+    day_one = plan_attacks(split="train", day_start=0.0, seed=5)
+    day_two = plan_attacks(split="train", day_start=86_400.0, seed=5)
+    assert day_one == plan_attacks(split="train", day_start=0.0, seed=5)
+    assert shapes(day_one, 0.0) != shapes(day_two, 86_400.0)
 
 
 def test_planner_pairs_attacks_with_the_right_on_wire_peer():

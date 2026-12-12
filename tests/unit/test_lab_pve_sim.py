@@ -33,3 +33,9 @@ def test_dns_reassembler_decodes_two_label_lab_zone():
 def test_dns_exfil_defaults_to_the_lab_zone():
     dns_exfil = _load("victim/dns_exfil.py", "lab_dns_exfil")
     assert dns_exfil.DEFAULT_DOMAIN == "exfil.lab"
+
+
+def test_beacon_simulator_accepts_the_slow_variant_duration():
+    beacon = _load("victim/beacon.py", "lab_beacon")
+    assert beacon.MAX_DURATION == 4 * 3600
+    assert beacon.MAX_DURATION >= 9000
