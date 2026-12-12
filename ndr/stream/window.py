@@ -48,13 +48,14 @@ def _bucket_start(ts: float, batch_sec: int) -> float:
 class BatchStream(Iterator[Batch]):
     """Batches emitted from one buffer, with cross-call bookkeeping.
 
-    ``dropped_late`` counts the events this call discarded: those older than
-    the newest bucket end minus ``lateness_sec`` and those belonging to a
-    window that ends at or before ``last_emitted_end`` (already emitted by a
-    previous call).  ``last_emitted_end`` is the end of the last emitted
-    window and must be passed to the next call; ``pending`` holds the events
-    of the open trailing window, which must be prepended to the next call's
-    buffer (unless the stream is flushed).
+    ``dropped_late`` counts the events this call discarded: new arrivals at
+    or before ``last_emitted_end`` (already emitted windows) and new arrivals
+    older than ``max_ts_seen - lateness_sec``.
+
+    The other attributes must be threaded into the next call at the caller
+    level: ``last_emitted_end`` is the end of the last emitted window,
+    ``max_ts_seen`` the high-water mark shared with the state, and ``pending``
+    the events of the still-open trailing window.
     """
 
     __slots__ = (
@@ -62,6 +63,7 @@ class BatchStream(Iterator[Batch]):
         "_index",
         "dropped_late",
         "last_emitted_end",
+        "max_ts_seen",
         "pending",
     )
 
@@ -71,12 +73,14 @@ class BatchStream(Iterator[Batch]):
         *,
         dropped_late: int = 0,
         last_emitted_end: float | None = None,
+        max_ts_seen: float | None = None,
         pending: Iterable[dict[str, Any]] = (),
     ) -> None:
         self._batches = batches
         self._index = 0
         self.dropped_late = dropped_late
         self.last_emitted_end = last_emitted_end
+        self.max_ts_seen = max_ts_seen
         self.pending = tuple(pending)
 
     def __iter__(self) -> BatchStream:
@@ -96,31 +100,37 @@ def batch_events(
     batch_sec: int = DEFAULT_BATCH_SEC,
     lateness_sec: int = DEFAULT_LATENESS_SEC,
     flush: bool = False,
+    pending: Iterable[dict[str, Any]] = (),
     last_emitted_end: float | None = None,
+    max_ts_seen: float | None = None,
 ) -> BatchStream:
-    """Group raw log records into aligned event-time micro-batches.
+    """Group new log records into aligned event-time micro-batches.
 
-    The buffer is sorted by ``ts`` and the newest record fixes the
-    intra-buffer watermark ``newest_bucket_end - lateness_sec``; records older
-    than it are dropped as late (a record exactly at it is kept) and reported
-    by ``dropped_late``.  Only windows that end at or before the newest
-    record's ``ts`` are emitted, so the open trailing window is returned in
-    ``pending`` instead of being emitted early; ``flush=True`` emits it too
-    (tests and batch mode).
+    ``events`` are the new arrivals; ``pending`` carries the still-open
+    window returned by the previous call.  Lateness applies only to new
+    arrivals: an arrival is dropped (and counted in ``dropped_late``) when it
+    is at or before ``last_emitted_end`` or older than
+    ``max_ts_seen - lateness_sec``, the same watermark ``RollingState`` uses.
+    Held ``pending`` events are never dropped by lateness.
 
-    A live caller threads the bookkeeping between calls::
+    Every accepted event is placed in the aligned ``[start, end)`` window
+    containing its ``ts``.  A window is emitted once its end is at or before
+    the high-water mark; the still-open trailing window is returned in
+    ``pending`` unless ``flush=True`` (tests and batch mode).  A live caller
+    threads the returned state between calls::
 
         stream = batch_events(buffer)
         for batch in stream:
             ...
-        buffer = [*stream.pending, *new_events]
         stream = batch_events(
-            buffer, last_emitted_end=stream.last_emitted_end
+            new_events,
+            pending=stream.pending,
+            last_emitted_end=stream.last_emitted_end,
+            max_ts_seen=stream.max_ts_seen,
         )
 
     Passing ``last_emitted_end`` keeps a straggler from re-emitting an
-    already emitted ``(start, end)`` window; such events are counted in
-    ``dropped_late`` as well.
+    already emitted ``(start, end)`` window.
     """
 
     if batch_sec <= 0:
@@ -128,36 +138,47 @@ def batch_events(
     if lateness_sec < 0:
         raise ValueError(f"lateness_sec must be >= 0, got {lateness_sec}")
 
-    ordered = [(_event_ts(event), event) for event in events]
-    ordered.sort(key=lambda pair: pair[0])
-    if not ordered:
-        return BatchStream([], last_emitted_end=last_emitted_end)
+    carried = [(_event_ts(event), event) for event in pending]
+    arrivals = [(_event_ts(event), event) for event in events]
 
-    newest_ts = ordered[-1][0]
-    newest_end = _bucket_start(newest_ts, batch_sec) + batch_sec
-    watermark = newest_end - lateness_sec
+    seen = max_ts_seen
+    if seen is None:
+        seen = -math.inf
+    for ts, _ in carried:
+        if ts > seen:
+            seen = ts
 
-    groups: list[tuple[float, list[dict[str, Any]]]] = []
+    accepted = list(carried)
     dropped_late = 0
-    for ts, event in ordered:
-        if ts < watermark:
+    for ts, event in arrivals:
+        if ts > seen:
+            seen = ts
+        if last_emitted_end is not None and ts <= last_emitted_end:
             dropped_late += 1
             continue
+        if ts < seen - lateness_sec:
+            dropped_late += 1
+            continue
+        accepted.append((ts, event))
+
+    accepted.sort(key=lambda pair: pair[0])
+    groups: list[tuple[float, list[dict[str, Any]]]] = []
+    for ts, event in accepted:
         start = _bucket_start(ts, batch_sec)
         if not groups or groups[-1][0] != start:
             groups.append((start, []))
         groups[-1][1].append(event)
 
     batches: list[Batch] = []
-    pending: tuple[dict[str, Any], ...] = ()
+    open_events: tuple[dict[str, Any], ...] = ()
     emitted_end = last_emitted_end
     for start, group in groups:
         end = start + batch_sec
         if emitted_end is not None and end <= emitted_end:
             dropped_late += len(group)
             continue
-        if not flush and end > newest_ts:
-            pending = tuple(group)
+        if not flush and end > seen:
+            open_events = tuple(group)
             continue
         batches.append(Batch(start, end, tuple(group)))
         emitted_end = end
@@ -166,7 +187,8 @@ def batch_events(
         batches,
         dropped_late=dropped_late,
         last_emitted_end=emitted_end,
-        pending=pending,
+        max_ts_seen=None if seen == -math.inf else seen,
+        pending=open_events,
     )
 
 
@@ -175,10 +197,13 @@ class RollingState:
 
     The state owns lateness: ``add`` updates the high-water mark and drops any
     event older than ``max_ts_seen - lateness_sec``, counting it in
-    ``dropped_late``.  The buffer is bounded by eviction at snapshot time:
-    ``snapshot(end_ts)`` discards every event older than
-    ``end_ts - horizon_sec`` (counted in ``evicted``) and returns the retained
-    events up to ``end_ts`` in event-time order.
+    ``dropped_late``.  ``add`` is order-sensitive, so callers must feed events
+    in ascending event time; ``rebuild_from_events`` sorts before adding.
+
+    The buffer is bounded by eviction at snapshot time: ``snapshot(end_ts)``
+    discards every event older than ``end_ts - horizon_sec`` (counted in
+    ``evicted``) and returns the retained events up to ``end_ts`` in
+    event-time order.
     """
 
     __slots__ = (
@@ -223,19 +248,18 @@ class RollingState:
 
         return self._evicted
 
-    def _register(self, ts: float) -> bool:
-        """Update ``max_ts_seen`` first, then report whether ``ts`` is late."""
-
-        if ts > self._max_ts:
-            self._max_ts = ts
-            return False
-        return ts < self._max_ts - self._lateness_sec
-
     def add(self, event: dict[str, Any]) -> None:
-        """Insert one event, dropping it when it is older than lateness."""
+        """Insert one event, dropping it when it is older than lateness.
+
+        The high-water mark is updated first, so an event that advances it is
+        never late.  Feed events in ascending time; a descending arrival older
+        than ``max_ts_seen - lateness_sec`` is dropped and counted.
+        """
 
         ts = _event_ts(event)
-        if self._register(ts):
+        if ts > self._max_ts:
+            self._max_ts = ts
+        elif ts < self._max_ts - self._lateness_sec:
             self._dropped_late += 1
             return
         bisect.insort(self._events, event, key=_event_ts)
@@ -262,25 +286,22 @@ def rebuild_from_events(
 ) -> RollingState:
     """Rebuild the rolling state from the last ``horizon_sec`` of logs.
 
-    Events outside ``[now - horizon_sec, now]`` are skipped.  The survivors
-    are fed in their original (arrival) order so the lateness drops match
-    incremental ``add`` exactly, then sorted once for bulk insertion instead
-    of one ``insort`` per event.
+    Events outside ``[now - horizon_sec, now]`` are skipped, and survivors are
+    sorted ascending by ``ts`` before being fed through the public ``add``
+    path, so the state is order-independent here even though ``add`` itself
+    requires ascending arrival.
     """
 
     state = RollingState(
         horizon_sec=horizon_sec, lateness_sec=lateness_sec
     )
     earliest = now - horizon_sec
-    kept: list[tuple[float, dict[str, Any]]] = []
+    filtered: list[tuple[float, dict[str, Any]]] = []
     for event in events:
         ts = _event_ts(event)
-        if not earliest <= ts <= now:
-            continue
-        if state._register(ts):
-            state._dropped_late += 1
-            continue
-        kept.append((ts, event))
-    kept.sort(key=lambda pair: pair[0])
-    state._events = [event for _, event in kept]
+        if earliest <= ts <= now:
+            filtered.append((ts, event))
+    filtered.sort(key=lambda pair: pair[0])
+    for _, event in filtered:
+        state.add(event)
     return state
