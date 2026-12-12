@@ -505,6 +505,39 @@ def test_day_membership_is_timezone_independent(tmp_path: Path) -> None:
     assert set(results[0]["days"]["report_dates"]).isdisjoint(
         results[0]["days"]["train_dates"]
     )
+    # Membership is the fixed lab (+07) date, not the host zone: the fixture's
+    # UTC-midnight day is 07:00 on the same lab date.
+    assert results[0]["days"]["train_dates"] == ["2026-03-02"]
+    assert results[0]["days"]["report_dates"] == ["2026-03-08"]
+
+
+def test_run_day_uses_the_lab_local_date():
+    from datetime import date
+
+    from ndr.contracts import GroundTruthRun
+    from ndr.eval_lab import _run_day
+
+    def record(start: str, end: str) -> GroundTruthRun:
+        return GroundTruthRun(
+            run_id="boundary",
+            scenario="test",
+            kind="attack",
+            variant="beacon_https",
+            start_ts=datetime.fromisoformat(start),
+            end_ts=datetime.fromisoformat(end),
+            tool="pytest",
+        )
+
+    # 17:30Z on the 12th is local 00:30 on the 13th.
+    assert _run_day(
+        record("2026-12-13T00:30:00+07:00", "2026-12-13T01:00:00+07:00")
+    ) == date(2026, 12, 13)
+    assert _run_day(
+        record("2026-12-12T23:30:00+07:00", "2026-12-13T00:30:00+07:00")
+    ) == date(2026, 12, 12)
+    assert _run_day(
+        record("2026-12-12T17:30:00+00:00", "2026-12-12T18:00:00+00:00")
+    ) == date(2026, 12, 13)
 
 
 def test_cli_lab_eval_compare_defaults_and_out(

@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Collection, Mapping, Sequence
-from datetime import UTC, date
+from datetime import date
 from pathlib import Path
 
 from ndr.contracts import GroundTruthRun, StrictModel
+from ndr.labgen.day import lab_day
 
 MANIFEST_NAME = "run.json"
 SECTIONS = ("train", "calibration", "report")
@@ -219,9 +220,9 @@ def load_variant_map(path: Path) -> dict[str, str]:
 
 
 def _record_day(record: GroundTruthRun) -> date:
-    """UTC collection day, matching ``ndr.eval_lab._run_day``."""
+    """Lab-local (+07) collection day, matching ``ndr.eval_lab._run_day``."""
 
-    return record.start_ts.astimezone(UTC).date()
+    return lab_day(record.start_ts.timestamp())
 
 
 def build_lab_v3_split(
@@ -234,9 +235,10 @@ def build_lab_v3_split(
 ) -> dict[str, RunSplit]:
     """Build per-detector splits from a lab-v3 corpus and variant map.
 
-    Day 1 is the UTC day of the corpus's first benign run. Benign runs land in
-    the section whose day range holds their UTC day; attack runs are routed by
-    their variant's train/report mapping and must sit on a matching attack day.
+    Day 1 is the lab-local (+07) day of the corpus's first benign run. Benign
+    runs land in the section whose day range holds their lab day; attack runs
+    are routed by their variant's train/report mapping and must sit on a
+    matching attack day.
     Calibration days stay attack-free. ``D1`` receives every run (it is scored
     on all runs) while each other detector receives the attacks that name it in
     ``expected_detection``.

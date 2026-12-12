@@ -443,6 +443,45 @@ def test_build_lab_v3_split_rejects_runs_outside_the_day_ranges(
         build_lab_v3_split(root, variants)
 
 
+def test_build_lab_v3_split_uses_lab_local_days(tmp_path: Path) -> None:
+    root = tmp_path / "corpus"
+    # Day 1 anchors on the first benign run's lab date (2026-12-11).
+    _write_run(
+        root,
+        run(
+            run_id="benign-01",
+            variant="daily",
+            start="2026-12-11T00:00:00+07:00",
+            end="2026-12-11T01:00:00+07:00",
+        ),
+    )
+    # 17:30Z on the 12th is local 00:30 on the 13th: lab day 3 -> calibration.
+    _write_run(
+        root,
+        run(
+            run_id="benign-03",
+            variant="daily",
+            start="2026-12-13T00:30:00+07:00",
+            end="2026-12-13T01:30:00+07:00",
+        ),
+    )
+    # Local 23:30 on the 12th is still lab day 2 -> train.
+    _write_run(
+        root,
+        run(
+            run_id="benign-02",
+            variant="daily",
+            start="2026-12-12T23:30:00+07:00",
+            end="2026-12-13T00:30:00+07:00",
+        ),
+    )
+    variants = tmp_path / "variants.json"
+    variants.write_text(json.dumps({"variants": {}}), encoding="utf-8")
+    split = build_lab_v3_split(root, variants)
+    assert _names(split["D1"].train) == ["benign-01", "benign-02"]
+    assert _names(split["D1"].calibration) == ["benign-03"]
+
+
 def test_parse_day_ranges() -> None:
     assert parse_day_ranges("1-2") == frozenset({1, 2})
     assert parse_day_ranges("3,6-7") == frozenset({3, 6, 7})

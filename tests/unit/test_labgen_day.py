@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import date, datetime
 
 import pytest
 
@@ -9,9 +10,23 @@ from ndr.labgen.day import (
     day_seed,
     day_start_for,
     instance_plan,
+    lab_day,
     run_day,
     split_instance,
 )
+
+
+def test_lab_day_uses_the_fixed_lab_timezone():
+    assert lab_day(
+        datetime.fromisoformat("2026-12-13T00:30:00+07:00").timestamp()
+    ) == date(2026, 12, 13)
+    assert lab_day(
+        datetime.fromisoformat("2026-12-12T23:30:00+07:00").timestamp()
+    ) == date(2026, 12, 12)
+    # 17:30Z on the 12th is 00:30 on the 13th in the lab.
+    assert lab_day(
+        datetime.fromisoformat("2026-12-12T17:30:00+00:00").timestamp()
+    ) == date(2026, 12, 13)
 
 
 def test_split_instance_accepts_profile_and_vmid_forms():
