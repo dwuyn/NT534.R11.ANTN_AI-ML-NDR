@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from bisect import bisect_left
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from ndr.contracts import GroundTruthRun
@@ -19,6 +19,9 @@ from ndr.labgen.benign import LAB_GUESTS
 
 DAY_SECONDS = 86_400.0
 HOUR_SECONDS = 3600.0
+# A capture modified this recently is still being written; the day must not be
+# replayed until the file is closed.
+OPEN_CAPTURE_SECONDS = 600.0
 # An attack contaminates a benign window when it is within five minutes of it.
 ATTACK_MARGIN = 300.0
 RUN_ID_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -210,6 +213,56 @@ def filter_runs_with_conn(
         elif run.kind == "attack":
             missing_attacks.append(run.run_id)
     return kept, missing_attacks
+
+
+def pending_days(
+    pcap_root: Path,
+    runs_root: Path,
+    today: date,
+    window: int = 7,
+) -> list[date]:
+    """Days in ``[today-window, today-1]`` that still need a prepared run.
+
+    A day is pending when it has at least one capture under
+    ``pcap/{internal,external}`` and either no ``runs/<day>`` directory or a
+    ``runs/<day>`` without ``qc.json``. Days whose captures are all still open
+    (modified within :data:`OPEN_CAPTURE_SECONDS`) are skipped so an in-flight
+    capture is never replayed; one closed file is enough to consider the day.
+    """
+
+    first = today - timedelta(days=window)
+    last = today - timedelta(days=1)
+    cutoff = datetime.now(UTC).timestamp() - OPEN_CAPTURE_SECONDS
+    captures: dict[date, list[Path]] = {}
+    for stream in ("internal", "external"):
+        directory = pcap_root / stream
+        for path in sorted(directory.glob("*.pcap*")):
+            try:
+                file_day = date(
+                    int(path.name[0:4]),
+                    int(path.name[4:6]),
+                    int(path.name[6:8]),
+                )
+            except ValueError:
+                continue
+            if first <= file_day <= last:
+                captures.setdefault(file_day, []).append(path)
+
+    pending: list[date] = []
+    for file_day in sorted(captures):
+        if (runs_root / file_day.isoformat() / "qc.json").is_file():
+            continue
+        closed = False
+        for path in captures[file_day]:
+            try:
+                if path.stat().st_mtime <= cutoff:
+                    closed = True
+                    break
+            except OSError:
+                continue
+        if closed:
+            pending.append(file_day)
+    return pending
 
 
 def retention_candidates(
