@@ -245,7 +245,9 @@ def test_lab_train_then_eval_uses_report_only(tmp_path: Path) -> None:
     _, d1_attack = report_run_ids_by_kind(root, splits, "D1")
     assert set(out["total"]["runs"]) == report_run_ids(splits) - d1_attack
     assert set(out["detectors"]) == {"D1", "D2", "D3", "D5", "D7"}
-    assert out["skipped"] == []
+    assert out["skipped"] == [
+        {"detector": "D6", "reason": "not in split manifest"}
+    ]
     assert (tmp_path / "eval" / "summary.json").is_file()
     d1 = out["detectors"]["D1"]
     assert "detector_fp_per_day" in d1
@@ -278,6 +280,7 @@ def test_lab_train_records_calibration_skips(tmp_path: Path) -> None:
         "D2",
         "D3",
         "D5",
+        "D6",
         "D7",
     }
     assert out["total"] is None

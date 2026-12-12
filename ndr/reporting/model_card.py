@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from ndr.contracts import ModelMetadata
 
 
-def _calibration_text(calibration: dict[str, float]) -> str:
+def _calibration_value(value) -> str:
+    if isinstance(value, dict):
+        return json.dumps(value, sort_keys=True)
+    return f"{float(value):.6g}"
+
+
+def _calibration_text(calibration: dict) -> str:
     if not calibration:
         return "—"
     return ", ".join(
-        f"{key}={value:.6g}" for key, value in sorted(calibration.items())
+        f"{key}={_calibration_value(value)}"
+        for key, value in sorted(calibration.items())
     )
 
 

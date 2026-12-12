@@ -164,7 +164,7 @@ class ModelMetadata(StrictModel):
     normalization: dict[str, float]
     scorer: str | None = None
     calibration_source: Literal["public", "lab", "target"] | None = None
-    calibration: dict[str, float] = Field(default_factory=dict)
+    calibration: dict[str, Any] = Field(default_factory=dict)
     training: dict[str, Any]
     metrics: dict[str, float] = Field(default_factory=dict)
     owner: str = "team-ndr"

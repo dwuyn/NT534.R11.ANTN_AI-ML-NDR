@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import joblib
 import json
 import math
 import re
 import shutil
 import subprocess
-from functools import partial
 from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
+import joblib
 import numpy as np
 
 from ndr.anomaly.score import score
@@ -50,21 +50,22 @@ from ndr.scan.train import train_scan
 from ndr.splits import RunSplit, benign_runs, load_runs, load_splits
 from ndr.two_component import (
     COMPONENTS,
-    CALIBRATION_IFOREST_FILE,
-    CALIBRATION_SUPERVISED_FILE,
-    IFOREST_FILE,
     IFOREST_MODEL_NAME,
-    SUPERVISED_FILE,
     SUPERVISED_MODEL_NAME,
     TWO_COMPONENT_SCORER,
     calibration_guard,
+    calibration_iforest_filename,
+    calibration_supervised_filename,
+    component_levels,
     detector_features,
     feature_matrix,
     fit_iforest,
     has_two_component,
+    iforest_filename,
     iforest_raw_scores,
     score_two_component,
     snapshots_for_run,
+    supervised_filename,
     supervised_raw_scores,
 )
 
@@ -480,22 +481,17 @@ def _lab_rows(
     split: RunSplit,
     out_dir: Path,
     features: Sequence[str],
+    metadata: ModelMetadata,
+    level: str | None = None,
 ) -> tuple[LabDataset, list[GroundTruthRun], list[GroundTruthRun]]:
     """Assemble train rows in event-time order with attack variant groups."""
 
-    metadata = ModelMetadata.model_validate_json(
-        (out_dir / "metadata.json").read_text(encoding="utf-8")
-    )
     runs = load_runs(split.train, LAB_RUN_FILENAMES[detector])
     benign = [(run, path) for run, path in runs if run.kind == "benign"]
     attacks = [
         (run, path)
         for run, path in runs
-        if run.kind == "attack"
-        and (
-            detector in run.expected_detection
-            or (not run.expected_detection and run.scenario != "benign")
-        )
+        if run.kind == "attack" and detector in run.expected_detection
     ]
     if not benign:
         raise InsufficientBenignWindows(detector, 1, 0)
@@ -505,13 +501,19 @@ def _lab_rows(
             "the supervised component needs both classes"
         )
 
-    ordered = sorted(benign + attacks, key=lambda item: (item[0].start_ts, item[0].run_id))
+    ordered = sorted(
+        benign + attacks, key=lambda item: (item[0].start_ts, item[0].run_id)
+    )
     matrix_rows: list[list[float]] = []
     labels: list[int] = []
     groups: list[str] = []
     for run, data_path in ordered:
         snapshots = snapshots_for_run(
-            detector, out_dir, data_path.parent, metadata
+            detector,
+            out_dir,
+            data_path.parent,
+            metadata,
+            level=level,
         )
         for snapshot in snapshots:
             label = (
@@ -553,66 +555,104 @@ def _fit_two_component(
     fp_budget_per_day: float,
 ) -> ModelMetadata:
     features = list(detector_features(detector))
-    dataset, benign_train, attack_train = _lab_rows(
-        detector, split, out_dir, features
+    metadata = ModelMetadata.model_validate_json(
+        (out_dir / "metadata.json").read_text(encoding="utf-8")
     )
-
-    benign_mask = dataset.labels == 0
-    iforest = fit_iforest(dataset.matrix[benign_mask])
-    supervised, metrics = train_supervised(dataset)
-
     calibration_runs = benign_runs(
         load_runs(split.calibration, LAB_RUN_FILENAMES[detector]),
         "calibration",
     )
-    metadata = ModelMetadata.model_validate_json(
-        (out_dir / "metadata.json").read_text(encoding="utf-8")
-    )
-    calibration_snapshots = []
-    for _, data_path in calibration_runs:
-        calibration_snapshots.extend(
-            snapshots_for_run(detector, out_dir, data_path.parent, metadata)
-        )
     guard = calibration_guard(detector)
-    eligible = (
-        calibration_snapshots
-        if guard is None
-        else [snapshot for snapshot in calibration_snapshots if guard(snapshot.features)]
-    )
-    if not eligible:
-        raise InsufficientBenignWindows(
-            detector, zero_window_floor(COMPONENTS), len(calibration_snapshots)
+    levels = component_levels(detector)
+    calibration_levels: dict[str, dict] = {}
+    thresholds: dict[str, float] = {}
+    benign_train: list[GroundTruthRun] = []
+    attack_train: list[GroundTruthRun] = []
+    level_windows: dict[str, int] = {}
+    total_supervised_metrics: list[float] = []
+
+    for level in levels or (None,):
+        dataset, benign_train, attack_train = _lab_rows(
+            detector, split, out_dir, features, metadata, level=level
         )
-    matrix = feature_matrix(eligible, features)
-    run_records = [run for run, _ in calibration_runs]
-    calibrator_supervised, threshold = calibrate_benign(
-        supervised_raw_scores(supervised, matrix),
-        run_records,
-        f"{detector}-{SUPERVISED_MODEL_NAME}",
-        fp_budget_per_day,
-        components=COMPONENTS,
-    )
-    calibrator_iforest, _ = calibrate_benign(
-        iforest_raw_scores(iforest, matrix),
-        run_records,
-        f"{detector}-{IFOREST_MODEL_NAME}",
-        fp_budget_per_day,
-        components=COMPONENTS,
-    )
+        benign_mask = dataset.labels == 0
+        iforest = fit_iforest(dataset.matrix[benign_mask])
+        supervised, metrics = train_supervised(dataset)
+        total_supervised_metrics.append(metrics["pr_auc"])
 
-    joblib.dump(supervised, out_dir / SUPERVISED_FILE)
-    joblib.dump(iforest, out_dir / IFOREST_FILE)
-    calibrator_supervised.save(out_dir / CALIBRATION_SUPERVISED_FILE)
-    calibrator_iforest.save(out_dir / CALIBRATION_IFOREST_FILE)
+        calibration_snapshots = []
+        for _, data_path in calibration_runs:
+            calibration_snapshots.extend(
+                snapshots_for_run(
+                    detector,
+                    out_dir,
+                    data_path.parent,
+                    metadata,
+                    level=level,
+                )
+            )
+        eligible = (
+            calibration_snapshots
+            if guard is None
+            else [
+                snapshot
+                for snapshot in calibration_snapshots
+                if guard(snapshot.features)
+            ]
+        )
+        level_windows[str(level)] = len(eligible)
+        if not eligible:
+            raise InsufficientBenignWindows(
+                detector,
+                zero_window_floor(COMPONENTS),
+                len(calibration_snapshots),
+            )
+        matrix = feature_matrix(eligible, features)
+        run_records = [run for run, _ in calibration_runs]
+        calibrator_supervised, threshold = calibrate_benign(
+            supervised_raw_scores(supervised, matrix),
+            run_records,
+            f"{detector}{_level_label(level)}-{SUPERVISED_MODEL_NAME}",
+            fp_budget_per_day,
+            components=COMPONENTS,
+        )
+        calibrator_iforest, _ = calibrate_benign(
+            iforest_raw_scores(iforest, matrix),
+            run_records,
+            f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
+            fp_budget_per_day,
+            components=COMPONENTS,
+        )
 
-    alpha = calibrator_supervised.summary(fp_budget_per_day)["alpha"]
-    calibration = {
-        "m": float(COMPONENTS),
-        "alpha": float(alpha),
-        "benign_windows": float(len(calibration_snapshots)),
-    }
-    if guard is not None:
-        calibration["guard_eligible_windows"] = float(len(eligible))
+        joblib.dump(supervised, out_dir / supervised_filename(level))
+        joblib.dump(iforest, out_dir / iforest_filename(level))
+        calibrator_supervised.save(
+            out_dir / calibration_supervised_filename(level)
+        )
+        calibrator_iforest.save(
+            out_dir / calibration_iforest_filename(level)
+        )
+        thresholds[str(level)] = float(threshold)
+        level_calibration = {
+            "alpha": float(
+                calibrator_supervised.summary(fp_budget_per_day)["alpha"]
+            ),
+            "benign_windows": float(len(calibration_snapshots)),
+        }
+        if guard is not None:
+            level_calibration["guard_eligible_windows"] = float(len(eligible))
+        calibration_levels[str(level)] = level_calibration
+
+    if levels:
+        calibration: dict = {"m": float(COMPONENTS), "levels": calibration_levels}
+        threshold = thresholds[levels[-1]]
+    else:
+        calibration = {
+            "m": float(COMPONENTS),
+            **calibration_levels["None"],
+        }
+        threshold = thresholds["None"]
+
     training = dict(metadata.training)
     training.update(
         {
@@ -625,17 +665,17 @@ def _fit_two_component(
             "calibration_runs": [
                 run.run_id for run, _ in calibration_runs
             ],
-            "calibration_windows": len(eligible),
+            "calibration_windows": sum(level_windows.values()),
             "fp_budget_per_day": fp_budget_per_day,
             "seed": seed,
+            "component_windows": level_windows,
         }
     )
     if guard is not None:
-        training["calibration_guard_windows"] = len(eligible)
-    if detector == "D5":
-        from ndr.beacon.train import IFOREST_LEVEL
-
-        training["iforest_level"] = IFOREST_LEVEL
+        training["calibration_guard_windows"] = sum(
+            int(level["guard_eligible_windows"])
+            for level in calibration_levels.values()
+        )
     updated = metadata.model_copy(
         update={
             "created_at": datetime.now(UTC),
@@ -647,7 +687,8 @@ def _fit_two_component(
             "training": training,
             "metrics": {
                 **metadata.metrics,
-                "supervised_pr_auc": metrics["pr_auc"],
+                "supervised_pr_auc": sum(total_supervised_metrics)
+                / len(total_supervised_metrics),
             },
         }
     )
@@ -655,6 +696,10 @@ def _fit_two_component(
         updated.model_dump_json(indent=2), encoding="utf-8"
     )
     return updated
+
+
+def _level_label(level: str | None) -> str:
+    return "" if level is None else f"-{level}"
 
 
 def train_lab_detector(
@@ -777,27 +822,14 @@ def _stage_report_runs(
 def _score_lab_model(
     detector: str,
     model_dir: Path,
-    report_dirs: Sequence[Path],
     staging_dir: Path,
     out_path: Path,
 ) -> list:
-    """Score a lab model, dispatching on the two-component layout."""
+    """Score a lab model through the shared runtime dispatch."""
 
-    if not has_two_component(model_dir):
-        return LAB_SCORERS[detector](
-            input_dir=staging_dir,
-            model_dir=model_dir,
-            out_path=out_path,
-        )
-    snapshots = []
-    for run_dir in report_dirs:
-        snapshots.extend(snapshots_for_run(detector, model_dir, run_dir))
-    events = score_two_component(model_dir, snapshots)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as handle:
-        for event in events:
-            handle.write(event.model_dump_json() + "\n")
-    return events
+    from ndr.runtime import score_snapshots
+
+    return score_snapshots(detector, staging_dir, model_dir, out_path)
 
 
 def run_lab_eval(
@@ -846,7 +878,11 @@ def run_lab_eval(
     enrichment = load_enrichment(enrichment_path)
 
     detectors: dict[str, dict] = {}
-    skipped: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = [
+        {"detector": detector, "reason": "not in split manifest"}
+        for detector in LAB_MODEL_DIRS
+        if detector not in splits
+    ]
     all_events = []
     records_by_id: dict[str, GroundTruthRun] = {}
     report_runs: dict[str, list[GroundTruthRun]] = {}
@@ -876,7 +912,6 @@ def run_lab_eval(
         events = _score_lab_model(
             detector,
             model_dir,
-            splits[detector].report,
             staging[detector],
             detections_dir / f"{model_name}.jsonl",
         )

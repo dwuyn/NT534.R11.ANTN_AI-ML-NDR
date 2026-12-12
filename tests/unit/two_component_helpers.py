@@ -332,6 +332,7 @@ def write_target_runs(root: Path, detector: str, run_ids: tuple[str, ...]) -> li
             variant="target",
             start=BASE_TS + 400000 + index * DAY_SECONDS,
             duration=DAY_SECONDS,
+            source=f"10.77.0.{20 + index}",
         )
         for index, run_id in enumerate(run_ids)
     ]

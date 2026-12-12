@@ -37,10 +37,15 @@ def test_recalibrate_fits_iforest_on_disjoint_slice(tmp_path: Path) -> None:
     assert meta["training"]["calibration_runs"] == ["b2", "b3"]
     assert meta["training"]["previous_calibration_source"] == "lab"
     assert meta["calibration"]["m"] == 2
-    assert meta["calibration"]["guard_eligible_windows"] > 0
+    levels = meta["calibration"]["levels"]
+    assert set(levels) == {"suspicion", "confirmed"}
+    assert levels["suspicion"]["guard_eligible_windows"] > 0
+    assert levels["confirmed"]["guard_eligible_windows"] > 0
 
-    snapshots = snapshots_for_run("D5", model_dir, run_dirs["b2"])
-    events = score_two_component(model_dir, snapshots)
+    snapshots = snapshots_for_run(
+        "D5", model_dir, run_dirs["b2"], level="suspicion"
+    )
+    events = score_two_component(model_dir, snapshots, level="suspicion")
     assert any(
         event.rarity is not None and event.rarity.p_value < 1.0
         for event in events
@@ -79,3 +84,29 @@ def test_recalibrated_d7_keeps_resolver_exclusion(tmp_path: Path) -> None:
     assert meta["training"]["calibration_runs"] == ["b2", "b3"]
     assert meta["training"]["resolvers"] == ["10.77.0.30"]
     assert meta["calibration_source"] == "target"
+
+
+def test_d5_recalibration_rebuilds_target_popularity(tmp_path: Path) -> None:
+    model_dir, run_dirs = recalibrate_fixture(tmp_path, detector="D5")
+    lab_model = tmp_path / "model"
+    run = run_dirs["b2"]
+
+    before = snapshots_for_run(
+        "D5", lab_model, run, level="suspicion"
+    )
+    after = snapshots_for_run("D5", model_dir, run, level="suspicion")
+    assert (model_dir / "popularity.json").is_file()
+
+    before_fanout = {
+        snapshot.entity.src_ip: snapshot.features["dst_source_fanout"]
+        for snapshot in before
+    }
+    after_fanout = {
+        snapshot.entity.src_ip: snapshot.features["dst_source_fanout"]
+        for snapshot in after
+    }
+    assert after_fanout.keys() == before_fanout.keys()
+    assert any(
+        after_fanout[source] > before_fanout[source]
+        for source in after_fanout
+    )

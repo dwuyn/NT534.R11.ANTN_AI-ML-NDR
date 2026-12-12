@@ -38,44 +38,35 @@ from ndr.features.layer0 import Layer0Index
 from ndr.features.windows import MIN_EVENTS, WINDOW_HOP_SECONDS, WINDOW_SECONDS
 from ndr.splits import observed_days
 from ndr.two_component import (
-    CALIBRATION_IFOREST_FILE,
-    CALIBRATION_SUPERVISED_FILE,
     COMPONENTS,
-    IFOREST_FILE,
     IFOREST_MODEL_NAME,
+    MODEL_NAMES,
     SUPERVISED_MODEL_NAME,
     calibration_guard,
+    calibration_iforest_filename,
+    calibration_supervised_filename,
+    component_levels,
     detector_features,
+    detector_for_model_name,
     feature_matrix,
     fit_iforest,
     has_two_component,
+    iforest_filename,
     iforest_raw_scores,
     snapshots_for_run,
+    supervised_filename,
     supervised_raw_scores,
 )
 
-MODEL_NAMES = {
-    "anomaly_iforest": "D1",
-    "scan_heuristic": "D2",
-    "brute_heuristic": "D3",
-    "malware_heuristic": "D4",
-    "beaconing_heuristic_iforest": "D5",
-    "lateral_rule": "D6",
-    "beaconing_heuristic": "D5",
-    "dns_tunnel_lgbm": "D7",
-    "dns_tunnel_heuristic": "D7",
-}
 SUPPORTED = ", ".join(f"{name} ({detector})" for name, detector in MODEL_NAMES.items())
 MANIFEST = "run.json"
 
 
 def _detector(metadata: ModelMetadata) -> str:
-    detector = MODEL_NAMES.get(metadata.model_name)
-    if detector is None:
-        raise ValueError(
-            f"unsupported model {metadata.model_name!r}; expected one of: {SUPPORTED}"
-        )
-    return detector
+    try:
+        return detector_for_model_name(metadata.model_name)
+    except ValueError as exc:
+        raise ValueError(f"{exc}; expected one of: {SUPPORTED}") from exc
 
 
 def _expected_contract(detector: str) -> tuple[str, tuple[str, ...]]:
@@ -755,12 +746,14 @@ def _recalibrate_two_component(
     metadata: ModelMetadata,
     budget: float,
 ) -> tuple[ModelMetadata, int]:
-    """Refit the target Isolation Forest and both conformal calibrators.
+    """Refit each target Isolation Forest and both conformal calibrators.
 
     Spec §5.3 splits the target benign runs: the first third (sorted by
     ``run_id``) refits the Isolation Forest, the remainder calibrates the
     supervised and forest components on disjoint traffic. Fewer than two
-    target runs cannot provide both sides and is refused.
+    target runs cannot provide both sides and is refused. D5 keeps one pair
+    per window level; the target destination-popularity allowlist is rebuilt
+    from the same benign runs before any snapshot is built (R33).
     """
 
     if len(runs) < 2:
@@ -775,73 +768,133 @@ def _recalibrate_two_component(
     iforest_runs = list(runs[:split_at])
     calibration_runs = list(runs[split_at:])
 
-    forest_snapshots: list = []
-    for _, run_dir in iforest_runs:
-        forest_snapshots.extend(
-            snapshots_for_run(detector, out_dir, run_dir, metadata)
-        )
-    if not forest_snapshots:
-        raise InsufficientBenignWindows(
-            detector, zero_window_floor(COMPONENTS), 0
-        )
+    popularity = None
+    if detector == "D5":
+        from ndr.features.baseline import build_raw_profile, save_profile
+        from ndr.zeek import iter_conn_jsonl
 
-    calibration_snapshots: list = []
-    for _, run_dir in calibration_runs:
-        calibration_snapshots.extend(
-            snapshots_for_run(detector, out_dir, run_dir, metadata)
+        popularity = build_raw_profile(
+            record
+            for _, run_dir in runs
+            for record in iter_conn_jsonl(run_dir / "conn.jsonl")
         )
+        save_profile(popularity, out_dir / "popularity.json")
+
     guard = calibration_guard(detector)
-    eligible = (
-        calibration_snapshots
-        if guard is None
-        else [
-            snapshot
-            for snapshot in calibration_snapshots
-            if guard(snapshot.features)
-        ]
-    )
-    if not eligible:
-        raise InsufficientBenignWindows(
-            detector, zero_window_floor(COMPONENTS), len(calibration_snapshots)
+    levels = component_levels(detector)
+    calibration_levels: dict[str, dict] = {}
+    thresholds: dict[str, float] = {}
+    total_windows = 0
+    total_iforest_windows = 0
+
+    for level in levels or (None,):
+        forest_snapshots: list = []
+        for _, run_dir in iforest_runs:
+            forest_snapshots.extend(
+                snapshots_for_run(
+                    detector,
+                    out_dir,
+                    run_dir,
+                    metadata,
+                    level=level,
+                    popularity_baseline=popularity,
+                )
+            )
+        if not forest_snapshots:
+            raise InsufficientBenignWindows(
+                detector, zero_window_floor(COMPONENTS), 0
+            )
+
+        calibration_snapshots: list = []
+        for _, run_dir in calibration_runs:
+            calibration_snapshots.extend(
+                snapshots_for_run(
+                    detector,
+                    out_dir,
+                    run_dir,
+                    metadata,
+                    level=level,
+                    popularity_baseline=popularity,
+                )
+            )
+        eligible = (
+            calibration_snapshots
+            if guard is None
+            else [
+                snapshot
+                for snapshot in calibration_snapshots
+                if guard(snapshot.features)
+            ]
+        )
+        if not eligible:
+            raise InsufficientBenignWindows(
+                detector,
+                zero_window_floor(COMPONENTS),
+                len(calibration_snapshots),
+            )
+
+        iforest = fit_iforest(feature_matrix(forest_snapshots, features))
+        joblib.dump(iforest, out_dir / iforest_filename(level))
+        supervised = joblib.load(out_dir / supervised_filename(level))
+
+        matrix = feature_matrix(eligible, features)
+        run_records = [run for run, _ in calibration_runs]
+        calibrator_supervised, threshold = calibrate_benign(
+            supervised_raw_scores(supervised, matrix),
+            run_records,
+            f"{detector}{_level_label(level)}-{SUPERVISED_MODEL_NAME}",
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_iforest, _ = calibrate_benign(
+            iforest_raw_scores(iforest, matrix),
+            run_records,
+            f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
+            budget,
+            components=COMPONENTS,
+        )
+        calibrator_supervised.save(
+            out_dir / calibration_supervised_filename(level)
+        )
+        calibrator_iforest.save(
+            out_dir / calibration_iforest_filename(level)
         )
 
-    iforest = fit_iforest(feature_matrix(forest_snapshots, features))
-    joblib.dump(iforest, out_dir / IFOREST_FILE)
-    supervised = joblib.load(out_dir / "supervised.joblib")
+        thresholds[str(level)] = float(threshold)
+        level_calibration = {
+            "alpha": float(
+                calibrator_supervised.summary(budget)["alpha"]
+            ),
+            "benign_windows": float(len(calibration_snapshots)),
+        }
+        if guard is not None:
+            level_calibration["guard_eligible_windows"] = float(len(eligible))
+        calibration_levels[str(level)] = level_calibration
+        total_windows += len(eligible)
+        total_iforest_windows += len(forest_snapshots)
 
-    matrix = feature_matrix(eligible, features)
-    run_records = [run for run, _ in calibration_runs]
-    calibrator_supervised, threshold = calibrate_benign(
-        supervised_raw_scores(supervised, matrix),
-        run_records,
-        f"{detector}-{SUPERVISED_MODEL_NAME}",
-        budget,
-        components=COMPONENTS,
-    )
-    calibrator_iforest, _ = calibrate_benign(
-        iforest_raw_scores(iforest, matrix),
-        run_records,
-        f"{detector}-{IFOREST_MODEL_NAME}",
-        budget,
-        components=COMPONENTS,
-    )
-    calibrator_supervised.save(out_dir / CALIBRATION_SUPERVISED_FILE)
-    calibrator_iforest.save(out_dir / CALIBRATION_IFOREST_FILE)
+    if levels:
+        calibration = {"m": float(COMPONENTS), "levels": calibration_levels}
+        threshold = thresholds[levels[-1]]
+    else:
+        calibration = {"m": float(COMPONENTS), **calibration_levels["None"]}
+        threshold = thresholds["None"]
 
-    alpha = calibrator_supervised.summary(budget)["alpha"]
-    calibration = {
-        "m": float(COMPONENTS),
-        "alpha": float(alpha),
-        "benign_windows": float(len(calibration_snapshots)),
-    }
-    if guard is not None:
-        calibration["guard_eligible_windows"] = float(len(eligible))
     training = dict(metadata.training)
     training["iforest_runs"] = [run.run_id for run, _ in iforest_runs]
-    training["iforest_windows"] = len(forest_snapshots)
-    training["calibration_windows"] = len(eligible)
+    training["iforest_windows"] = total_iforest_windows
+    training["calibration_windows"] = total_windows
     if guard is not None:
-        training["calibration_guard_windows"] = len(eligible)
+        training["calibration_guard_windows"] = total_windows
+    if popularity is not None:
+        allowlist = training.get("allowlist")
+        if isinstance(allowlist, dict):
+            allowlist = dict(allowlist)
+            allowlist["popularity_source"] = "target"
+            allowlist["popularity_runs"] = [
+                run.run_id for run, _ in runs
+            ]
+            training["allowlist"] = allowlist
     updated = metadata.model_copy(
         update={
             "threshold": float(threshold),
@@ -849,7 +902,32 @@ def _recalibrate_two_component(
             "training": training,
         }
     )
-    return updated, len(eligible)
+    return updated, total_windows
+
+
+def _level_label(level: str | None) -> str:
+    return "" if level is None else f"-{level}"
+
+
+def _drop_legacy_calibrators(out_dir: Path) -> None:
+    """Remove lab-era single-component calibrators after target recalibration.
+
+    R32: a target-labelled model must not keep a lab threshold that a legacy
+    scorer could still load. Per-level ``*_heuristic``/``*_novelty`` files are
+    legacy D5 artifacts; the two-component ``*_supervised``/``*_iforest`` ones
+    are kept.
+    """
+
+    names = ["calibration.npz", "calibration_heuristic.npz", "calibration_lgbm.npz"]
+    for level in component_levels("D5"):
+        names.extend(
+            [
+                f"calibration_{level}_heuristic.npz",
+                f"calibration_{level}_novelty.npz",
+            ]
+        )
+    for name in names:
+        (out_dir / name).unlink(missing_ok=True)
 
 
 _REFIT = {
@@ -911,7 +989,7 @@ def recalibrate_model(
                 out, runs, metadata, budget
             )
             split_at = max(1, len(runs) // 3)
-            return _write_metadata(
+            written = _write_metadata(
                 out,
                 updated,
                 detector,
@@ -921,6 +999,8 @@ def recalibrate_model(
                 windows,
                 iforest_runs=[run for run, _ in runs[:split_at]],
             )
+            _drop_legacy_calibrators(out)
+            return written
         updated, windows = _REFIT[detector](
             out, runs, metadata, budget
         )

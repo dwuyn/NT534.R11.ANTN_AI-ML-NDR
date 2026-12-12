@@ -1,4 +1,4 @@
-"""Two-component lab detector: supervised LightGBM plus Isolation Forest.
+"""Two-component lab detectors: supervised LightGBM plus Isolation Forest.
 
 Spec §5.2 gives D2, D3, D5, D6 and D7 two components. The supervised model is
 fit on the labelled lab train split; the Isolation Forest is fit on its benign
@@ -7,6 +7,10 @@ detector's full snapshot feature vector, so a model dir is self-describing
 through ``metadata.features``. The components are conformally calibrated on
 held-out benign windows and their p-values combine with Bonferroni's ``m = 2``
 (spec §5.3); a window alerts when ``min(p_supervised, p_iforest) <= alpha / 2``.
+
+D5 keeps its two window levels (spec §5.2): each level has its own component
+pair, its own calibrators and its own ``alpha``. Other detectors use one flat
+pair.
 """
 
 from __future__ import annotations
@@ -48,6 +52,18 @@ CALIBRATION_IFOREST_FILE = "calibration_iforest.npz"
 SUPERVISED_MODEL_NAME = "supervised"
 IFOREST_MODEL_NAME = "iforest"
 
+MODEL_NAMES = {
+    "anomaly_iforest": "D1",
+    "scan_heuristic": "D2",
+    "brute_heuristic": "D3",
+    "malware_heuristic": "D4",
+    "beaconing_heuristic_iforest": "D5",
+    "lateral_rule": "D6",
+    "beaconing_heuristic": "D5",
+    "dns_tunnel_lgbm": "D7",
+    "dns_tunnel_heuristic": "D7",
+}
+
 _MODEL_RULES = {
     "D2": ("NDR-ML-SCAN-001", "ML Port Scan"),
     "D3": ("NDR-ML-BRUTE-001", "ML Brute Force"),
@@ -55,6 +71,46 @@ _MODEL_RULES = {
     "D6": ("NDR-ML-LATERAL-001", "ML Lateral Movement"),
     "D7": ("NDR-ML-DNS-001", "ML DNS Tunneling"),
 }
+
+
+def detector_for_model_name(model_name: str) -> str:
+    detector = MODEL_NAMES.get(model_name)
+    if detector is None:
+        raise ValueError(
+            f"unsupported model {model_name!r}; expected one of: "
+            + ", ".join(sorted(MODEL_NAMES))
+        )
+    return detector
+
+
+def component_levels(detector: str) -> tuple[str, ...]:
+    """Window levels that own a component pair; empty for flat detectors."""
+
+    if detector == "D5":
+        from ndr.features.beacon import BEACON_LEVELS
+
+        return tuple(BEACON_LEVELS)
+    return ()
+
+
+def _suffix(level: str | None) -> str:
+    return "" if level is None else f"_{level}"
+
+
+def supervised_filename(level: str | None = None) -> str:
+    return f"supervised{_suffix(level)}.joblib"
+
+
+def iforest_filename(level: str | None = None) -> str:
+    return f"iforest{_suffix(level)}.joblib"
+
+
+def calibration_supervised_filename(level: str | None = None) -> str:
+    return f"calibration{_suffix(level)}_supervised.npz"
+
+
+def calibration_iforest_filename(level: str | None = None) -> str:
+    return f"calibration{_suffix(level)}_iforest.npz"
 
 
 def detector_features(detector: str) -> tuple[str, ...]:
@@ -132,9 +188,7 @@ def detector_from_metadata(metadata: ModelMetadata) -> str:
     detector = metadata.training.get("detector")
     if isinstance(detector, str):
         return detector
-    from ndr.recalibrate import _detector
-
-    return _detector(metadata)
+    return detector_for_model_name(metadata.model_name)
 
 
 def fit_iforest(matrix: np.ndarray) -> Pipeline:
@@ -203,9 +257,45 @@ def two_component_p_values(
 
 def has_two_component(model_dir: Path) -> bool:
     model_dir = Path(model_dir)
-    return (model_dir / SUPERVISED_FILE).is_file() and (
+    if (model_dir / SUPERVISED_FILE).is_file() and (
         model_dir / IFOREST_FILE
-    ).is_file()
+    ).is_file():
+        return True
+    return any(model_dir.glob("supervised_*.joblib"))
+
+
+def _level_threshold(metadata: ModelMetadata, level: str | None) -> float:
+    if level is None:
+        return float(metadata.threshold)
+    levels = metadata.calibration.get("levels")
+    if not isinstance(levels, dict) or level not in levels:
+        raise ValueError(
+            f"model metadata has no calibration for level {level!r}"
+        )
+    return 1.0 - float(levels[level]["alpha"])
+
+
+def _filter_level(
+    snapshots: Sequence[FeatureSnapshot],
+    metadata: ModelMetadata,
+    level: str,
+) -> list[FeatureSnapshot]:
+    tagged = [
+        snapshot
+        for snapshot in snapshots
+        if snapshot.context.get("level") == level
+    ]
+    if tagged:
+        return tagged
+    level_info = metadata.training.get("levels", {}).get(level)
+    if not isinstance(level_info, dict):
+        return []
+    size_sec = int(level_info["window_seconds"])
+    return [
+        snapshot
+        for snapshot in snapshots
+        if snapshot.window.size_sec == size_sec
+    ]
 
 
 def _top_features(
@@ -226,9 +316,12 @@ def _top_features(
 
 
 def score_two_component(
-    model_dir: Path, snapshots: Sequence[FeatureSnapshot]
+    model_dir: Path,
+    snapshots: Sequence[FeatureSnapshot],
+    *,
+    level: str | None = None,
 ) -> list[DetectionEvent]:
-    """Score snapshots with a persisted two-component model dir."""
+    """Score snapshots with one component pair of a persisted model dir."""
 
     model_dir = Path(model_dir)
     metadata = ModelMetadata.model_validate_json(
@@ -246,16 +339,26 @@ def score_two_component(
             f"{model_dir}: feature list differs from {detector} "
             f"{expected}; refusing to score a mismatched model"
         )
+    levels = component_levels(detector)
+    if levels:
+        if level not in levels:
+            raise ValueError(
+                f"{detector} needs a component level from {list(levels)}; "
+                f"got {level!r}"
+            )
+        snapshots = _filter_level(snapshots, metadata, level)
+    elif level is not None:
+        raise ValueError(f"{detector} has no levels; got level {level!r}")
     if not snapshots:
         return []
 
-    supervised = joblib.load(model_dir / SUPERVISED_FILE)
-    iforest = joblib.load(model_dir / IFOREST_FILE)
+    supervised = joblib.load(model_dir / supervised_filename(level))
+    iforest = joblib.load(model_dir / iforest_filename(level))
     calibrator_supervised = BenignCalibrator.load(
-        model_dir / CALIBRATION_SUPERVISED_FILE
+        model_dir / calibration_supervised_filename(level)
     )
     calibrator_iforest = BenignCalibrator.load(
-        model_dir / CALIBRATION_IFOREST_FILE
+        model_dir / calibration_iforest_filename(level)
     )
 
     matrix = feature_matrix(snapshots, expected)
@@ -267,11 +370,12 @@ def score_two_component(
         iforest_raw_scores(iforest, matrix),
         ids,
     )
+    threshold = _level_threshold(metadata, level)
     guard = event_guard(detector)
     rows = score_rows(
         calibrator_supervised,
         p_combined,
-        metadata.threshold,
+        threshold,
         [guard(snapshot.features) for snapshot in snapshots],
         beyond,
     )
@@ -282,14 +386,16 @@ def score_two_component(
         events.append(
             DetectionEvent(
                 timestamp=snapshot.window.end,
-                rule=RuleInfo(id=rule_id, name=rule_name, version=metadata.version),
+                rule=RuleInfo(
+                    id=rule_id, name=rule_name, version=metadata.version
+                ),
                 model=ModelInfo(
                     name=metadata.model_name,
                     version=metadata.version,
                     type="classification",
                 ),
                 score=row.score,
-                threshold=metadata.threshold,
+                threshold=threshold,
                 is_alert=row.is_alert,
                 top_features=_top_features(supervised, snapshot, expected),
                 entity=snapshot.entity,
@@ -302,11 +408,34 @@ def score_two_component(
     return events
 
 
+def score_two_component_all_levels(
+    model_dir: Path, snapshots: Sequence[FeatureSnapshot]
+) -> list[DetectionEvent]:
+    """Score every level of a two-component dir (both levels for D5)."""
+
+    metadata = ModelMetadata.model_validate_json(
+        (Path(model_dir) / "metadata.json").read_text(encoding="utf-8")
+    )
+    detector = detector_from_metadata(metadata)
+    levels = component_levels(detector)
+    if not levels:
+        return score_two_component(model_dir, snapshots)
+    events: list[DetectionEvent] = []
+    for level in levels:
+        events.extend(
+            score_two_component(model_dir, snapshots, level=level)
+        )
+    return events
+
+
 def snapshots_for_run(
     detector: str,
     model_dir: Path,
     run_dir: Path,
     metadata: ModelMetadata | None = None,
+    *,
+    level: str | None = None,
+    popularity_baseline=None,
 ) -> list[FeatureSnapshot]:
     """Build one run's snapshots with the detector's stored model baseline."""
 
@@ -356,12 +485,25 @@ def snapshots_for_run(
         )
 
     if detector == "D5":
-        from ndr.beacon.train import IFOREST_LEVEL
         from ndr.features.baseline import load_profile
-        from ndr.features.beacon import build_beacon_snapshots
+        from ndr.features.beacon import (
+            BEACON_LEVELS,
+            build_beacon_snapshots,
+        )
         from ndr.zeek import iter_conn_jsonl
 
-        level = str(training.get("iforest_level") or IFOREST_LEVEL)
+        if level is None or level not in BEACON_LEVELS:
+            raise ValueError(
+                f"D5 snapshots need a level from {list(BEACON_LEVELS)}; "
+                f"got {level!r}"
+            )
+        if popularity_baseline is None:
+            popularity_path = model_dir / "popularity.json"
+            popularity_baseline = (
+                load_profile(popularity_path)
+                if popularity_path.is_file()
+                else None
+            )
         level_info = training.get("levels", {}).get(level)
         if not isinstance(level_info, dict):
             raise ValueError(
@@ -374,6 +516,7 @@ def snapshots_for_run(
             window_sec=int(level_info["window_seconds"]),
             hop_sec=int(level_info["hop_seconds"]),
             level=level,
+            popularity_baseline=popularity_baseline,
             layer0=layer0,
         )
 

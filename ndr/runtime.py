@@ -8,12 +8,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ndr.anomaly.score import score
+from ndr.anomaly.train import discover_runs
 from ndr.beacon.score import score_beacon
 from ndr.brute.score import score_brute
-from ndr.contracts import DetectionEvent, GroundTruthRun
+from ndr.contracts import DetectionEvent, GroundTruthRun, ModelMetadata
 from ndr.dns.score import score_dns
 from ndr.elk import ElkConfig, export_alerts
-from ndr.lab import prepare_lab_runs
+from ndr.lab import LAB_RUN_FILENAMES, prepare_lab_runs
 from ndr.lateral.score import score_lateral
 from ndr.malware.score import score_malware
 from ndr.risk.engine import (
@@ -76,6 +77,84 @@ def model_dirs_from_root(root: Path) -> dict[str, Path]:
     if not dirs:
         raise FileNotFoundError(f"{root}: no detector model directories")
     return dirs
+
+
+def score_snapshots(
+    detector: str,
+    input_dir: Path,
+    model_dir: Path,
+    out_path: Path,
+) -> list[DetectionEvent]:
+    """Score one detector's runs, dispatching on the model layout (R32).
+
+    Two-component dirs are scored through :mod:`ndr.two_component` (both D5
+    levels); legacy dirs through the detector's ``score_*`` function. A dir
+    whose metadata claims the two-component scorer without the component
+    artifacts is refused instead of falling back to a stale lab threshold.
+    """
+
+    from ndr.two_component import (
+        TWO_COMPONENT_SCORER,
+        detector_from_metadata,
+        has_two_component,
+        score_two_component,
+        snapshots_for_run,
+    )
+
+    input_dir = Path(input_dir)
+    model_dir = Path(model_dir)
+    metadata = ModelMetadata.model_validate_json(
+        (model_dir / "metadata.json").read_text(encoding="utf-8")
+    )
+    if not has_two_component(model_dir):
+        if metadata.scorer == TWO_COMPONENT_SCORER:
+            raise ValueError(
+                f"{model_dir}: scorer {TWO_COMPONENT_SCORER!r} but no "
+                "component artifacts; refusing to score a partial model"
+            )
+        return DETECTOR_SCORERS[detector](
+            input_dir=input_dir,
+            model_dir=model_dir,
+            out_path=out_path,
+        )
+    if metadata.scorer != TWO_COMPONENT_SCORER:
+        raise ValueError(
+            f"{model_dir}: two-component artifacts with scorer "
+            f"{metadata.scorer!r}"
+        )
+    if detector_from_metadata(metadata) != detector:
+        raise ValueError(
+            f"{model_dir}: model {metadata.model_name!r} is not {detector}"
+        )
+    runs = discover_runs(input_dir, LAB_RUN_FILENAMES[detector])
+    events: list[DetectionEvent] = []
+    if detector == "D5":
+        levels = metadata.calibration.get("levels", {})
+        if not isinstance(levels, dict) or not levels:
+            raise ValueError(f"{model_dir}: D5 metadata has no level calibrators")
+        for level in levels:
+            snapshots = []
+            for _, path in runs:
+                snapshots.extend(
+                    snapshots_for_run(
+                        detector, model_dir, path.parent, metadata, level=level
+                    )
+                )
+            events.extend(
+                score_two_component(model_dir, snapshots, level=level)
+            )
+    else:
+        snapshots = []
+        for _, path in runs:
+            snapshots.extend(
+                snapshots_for_run(detector, model_dir, path.parent, metadata)
+            )
+        events = score_two_component(model_dir, snapshots)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(event.model_dump_json() + "\n")
+    return events
 
 
 def _write_detections(path: Path, events: Sequence[DetectionEvent]) -> None:
@@ -186,10 +265,11 @@ def run_infer(
         if model_key not in model_dirs:
             continue
         out_path = detections_dir / DETECTOR_FILES[detector]
-        events[detector] = DETECTOR_SCORERS[detector](
-            input_dir=runs_dir,
-            model_dir=Path(model_dirs[model_key]),
-            out_path=out_path,
+        events[detector] = score_snapshots(
+            detector,
+            runs_dir,
+            Path(model_dirs[model_key]),
+            out_path,
         )
         if emit_start is not None:
             kept = [
