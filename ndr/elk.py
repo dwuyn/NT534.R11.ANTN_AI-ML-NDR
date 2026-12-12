@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import ssl
@@ -10,6 +11,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from ndr.contracts import AlertEvent
@@ -69,6 +71,15 @@ def _authorization(config: ElkConfig) -> str:
     return f"Basic {token}"
 
 
+@lru_cache(maxsize=16)
+def _ssl_context(ca_cert: Path | None) -> ssl.SSLContext:
+    """Cached TLS context; rebuilding it and re-reading the CA is waste."""
+
+    if ca_cert is None:
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=str(ca_cert))
+
+
 def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
     """POST a JSON body to ``config.url/path`` and return the response body.
 
@@ -77,11 +88,7 @@ def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
     :class:`RuntimeError`; callers decide whether to retry or spool.
     """
 
-    context = (
-        ssl.create_default_context(cafile=str(config.ca_cert))
-        if config.ca_cert is not None
-        else ssl.create_default_context()
-    )
+    context = _ssl_context(config.ca_cert)
     headers = {
         "Content-Type": "application/json",
         "Authorization": _authorization(config),
@@ -104,6 +111,10 @@ def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
         ) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"ELK export failed: {exc.reason}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        # urlopen leaks response-phase failures: timeouts, RemoteDisconnected,
+        # IncompleteRead.  They are transport failures like any other.
+        raise RuntimeError(f"ELK export failed: {exc}") from exc
 
 
 def export_alerts(alerts: Sequence[AlertEvent], config: ElkConfig) -> int:

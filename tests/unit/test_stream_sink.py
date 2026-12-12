@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import socket
 import urllib.error
@@ -89,7 +90,8 @@ class FakeES:
         self.available = True
         self.docs: dict[str, dict[str, dict]] = {}
         self.bulk_calls: list[list[tuple[str, str, dict]]] = []
-        self.reject_ids: set[str] = set()
+        self.reject_status: dict[str, int] = {}
+        self.raises: BaseException | None = None
 
     def config(self, **overrides: object) -> ElkConfig:
         values: dict[str, object] = {"url": "https://elk:9200", "api_key": "secret"}
@@ -107,6 +109,8 @@ class FakeES:
         return self.docs.get(index, {})
 
     def urlopen(self, request, context=None, timeout=None):
+        if self.raises is not None:
+            raise self.raises
         if not self.available:
             raise urllib.error.URLError(ConnectionRefusedError(111, "refused"))
         path = request.full_url.split("elk:9200", 1)[1]
@@ -127,14 +131,15 @@ class FakeES:
         items = []
         errors = False
         for index, doc_id, doc in entries:
-            if doc_id in self.reject_ids:
+            status = self.reject_status.get(doc_id)
+            if status is not None:
                 errors = True
                 items.append(
                     {
                         "index": {
                             "_index": index,
                             "_id": doc_id,
-                            "status": 400,
+                            "status": status,
                             "error": {"type": "mapper_parsing_exception"},
                         }
                     }
@@ -195,6 +200,7 @@ def test_index_detections_uses_bulk_ids(
     assert doc_id == detection_doc_id(stream_event)
     assert doc["@timestamp"] == doc["timestamp"]
     assert doc["snapshot_id"] == "fs-0"
+    assert "ndr.level" not in doc
     assert list(fake_es.documents(DETECTIONS_INDEX)) == [doc_id]
 
 
@@ -205,8 +211,9 @@ def test_level_is_part_of_the_detection_doc_id(
 
     assert sink.index_detections([stream_event], level="confirmed") == 1
 
-    (_, doc_id, _) = fake_es.bulk_calls[0][0]
+    (_, doc_id, doc) = fake_es.bulk_calls[0][0]
     assert doc_id == detection_doc_id(stream_event, level="confirmed")
+    assert doc["ndr.level"] == "confirmed"
 
 
 def test_resending_a_detection_overwrites_same_document(
@@ -285,7 +292,7 @@ def test_partial_bulk_failure_returns_accepted_and_respools(
     tmp_path: Path, fake_es: FakeES
 ) -> None:
     accepted_event, rejected_event = _detection(0), _detection(60)
-    fake_es.reject_ids = {detection_doc_id(rejected_event)}
+    fake_es.reject_status = {detection_doc_id(rejected_event): 503}
     spool_dir = tmp_path / "spool"
     sink = ElasticSink(fake_es.config(), spool_dir)
 
@@ -303,7 +310,7 @@ def test_partial_bulk_failure_returns_accepted_and_respools(
 
 def test_flush_retries_rejected_documents(tmp_path: Path, fake_es: FakeES) -> None:
     event = _detection()
-    fake_es.reject_ids = {detection_doc_id(event)}
+    fake_es.reject_status = {detection_doc_id(event): 503}
     spool_dir = tmp_path / "spool"
     sink = ElasticSink(fake_es.config(), spool_dir)
     assert sink.index_detections([event]) == 0
@@ -312,10 +319,137 @@ def test_flush_retries_rejected_documents(tmp_path: Path, fake_es: FakeES) -> No
     assert sink.flush_spool() == 0
     assert spooled.exists()
 
-    fake_es.reject_ids.clear()
+    fake_es.reject_status.clear()
     assert sink.flush_spool() == 1
     assert not spooled.exists()
     assert fake_es.documents(DETECTIONS_INDEX)
+
+
+def test_permanently_rejected_document_is_dead_lettered(
+    tmp_path: Path, fake_es: FakeES, stream_event: DetectionEvent
+) -> None:
+    spool = tmp_path / "spool"
+    sink = ElasticSink(fake_es.config(), spool)
+    fake_es.reject_status = {detection_doc_id(stream_event): 400}
+
+    assert sink.index_detections([stream_event]) == 0
+
+    assert sink.spool_pending == 0
+    assert sink.dead_letters == 1
+    [dead] = list((spool / "dead").glob("*.jsonl"))
+    record = json.loads(dead.read_text())
+    assert record["index"]["_id"] == detection_doc_id(stream_event)
+
+
+def test_permanent_rejection_does_not_block_later_spool_files(
+    tmp_path: Path, fake_es: FakeES
+) -> None:
+    bad, good = _detection(0), _detection(60)
+    spool = tmp_path / "spool"
+    sink = ElasticSink(fake_es.down_config(), spool)
+    assert sink.index_detections([bad]) == 0
+    assert sink.index_detections([good]) == 0
+
+    fake_es.up()
+    fake_es.reject_status = {detection_doc_id(bad): 400}
+    assert sink.flush_spool() == 1
+
+    assert list(spool.glob("*.jsonl")) == []
+    assert list(fake_es.documents(DETECTIONS_INDEX)) == [detection_doc_id(good)]
+    [dead] = list((spool / "dead").glob("*.jsonl"))
+    assert json.loads(dead.read_text())["index"]["_id"] == detection_doc_id(bad)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("timed out"),
+        http.client.RemoteDisconnected("remote closed"),
+    ],
+    ids=["timeout", "remote-disconnected"],
+)
+def test_transport_errors_spool_and_flush(
+    tmp_path: Path,
+    fake_es: FakeES,
+    stream_event: DetectionEvent,
+    error: BaseException,
+) -> None:
+    spool = tmp_path / "spool"
+    sink = ElasticSink(fake_es.config(), spool)
+    fake_es.raises = error
+
+    assert sink.index_detections([stream_event]) == 0
+    assert len(list(spool.glob("*.jsonl"))) == 1
+
+    fake_es.raises = None
+    assert sink.flush_spool() == 1
+    assert fake_es.documents(DETECTIONS_INDEX)
+
+
+def test_partial_flush_keeps_only_retryable_entries(
+    tmp_path: Path, fake_es: FakeES
+) -> None:
+    accepted, retry = _detection(0), _detection(60)
+    spool = tmp_path / "spool"
+    sink = ElasticSink(fake_es.down_config(), spool)
+    assert sink.index_detections([accepted, retry]) == 0
+    [spooled] = list(spool.glob("*.jsonl"))
+
+    fake_es.up()
+    fake_es.reject_status = {detection_doc_id(retry): 503}
+    assert sink.flush_spool() == 1
+
+    assert spooled.exists()
+    records = [json.loads(line) for line in spooled.read_text().splitlines()]
+    assert [record["index"]["_id"] for record in records] == [
+        detection_doc_id(retry)
+    ]
+    assert list(fake_es.documents(DETECTIONS_INDEX)) == [
+        detection_doc_id(accepted)
+    ]
+
+
+def test_unreadable_spool_file_moves_to_dead_without_raising(
+    tmp_path: Path, fake_es: FakeES
+) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "20260101T000000000000Z-1.jsonl").write_text('{"index": ')
+    good_path = spool / "20260101T000000010000Z-1.jsonl"
+    good_path.write_text(
+        json.dumps(
+            {
+                "index": {"_index": DETECTIONS_INDEX, "_id": "good-1"},
+                "doc": {"snapshot_id": "good-1"},
+            }
+        )
+        + "\n"
+    )
+    sink = ElasticSink(fake_es.config(), spool)
+
+    assert sink.flush_spool() == 1
+
+    assert list(spool.glob("*.jsonl")) == []
+    [dead] = list((spool / "dead").glob("*.jsonl"))
+    assert dead.read_text().startswith('{"index": ')
+    assert list(fake_es.documents(DETECTIONS_INDEX)) == ["good-1"]
+
+
+def test_spool_and_dead_letter_counts(
+    tmp_path: Path, fake_es: FakeES, stream_event: DetectionEvent
+) -> None:
+    spool = tmp_path / "spool"
+    sink = ElasticSink(fake_es.down_config(), spool)
+
+    assert sink.index_detections([stream_event]) == 0
+    assert sink.spool_pending == 1
+    assert sink.dead_letters == 0
+
+    fake_es.up()
+    fake_es.reject_status = {detection_doc_id(stream_event): 400}
+    assert sink.flush_spool() == 0
+    assert sink.spool_pending == 0
+    assert sink.dead_letters == 1
 
 
 def test_index_alerts_uses_alert_id_and_alerts_index(
@@ -375,6 +509,8 @@ def test_empty_input_never_touches_the_network(
     assert sink.index_detections([]) == 0
     assert sink.index_alerts([]) == 0
     assert sink.flush_spool() == 0
+    assert sink.spool_pending == 0
+    assert sink.dead_letters == 0
 
 
 def test_spool_file_name_is_utc_timestamp_and_pid(

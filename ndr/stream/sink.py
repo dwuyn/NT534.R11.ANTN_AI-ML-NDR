@@ -2,8 +2,9 @@
 
 Writes use ``_bulk`` with deterministic document ids so a replay can never
 duplicate a detection, an alert or a heartbeat.  Elasticsearch being down or
-rejecting documents never raises out of the streaming loop: the unsent
-documents go to a JSONL spool that :meth:`ElasticSink.flush_spool` replays.
+rejecting documents never raises out of the streaming loop: retryable failures
+go to a JSONL spool that :meth:`ElasticSink.flush_spool` replays, permanent
+rejections and unreadable spool files are quarantined under ``dead/``.
 """
 
 from __future__ import annotations
@@ -48,6 +49,32 @@ def _document(model: DetectionEvent | AlertEvent) -> dict[str, Any]:
     return document
 
 
+def _retryable(outcome: Mapping[str, Any]) -> bool:
+    """429 and 5xx are transient; any other 4xx is a permanent rejection."""
+
+    status = outcome.get("status")
+    return not isinstance(status, int) or status == 429 or status >= 500
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _count_documents(directory: Path) -> int:
+    if not directory.is_dir():
+        return 0
+    return sum(
+        1
+        for path in directory.glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    )
+
+
 class ElasticSink:
     """Bulk-index detections and alerts, spooling anything Elasticsearch rejects."""
 
@@ -66,18 +93,34 @@ class ElasticSink:
         self.alerts_index = alerts_index
         self.health_index = health_index
 
+    @property
+    def spool_pending(self) -> int:
+        """Documents waiting in the live spool for the next flush."""
+
+        return _count_documents(self.spool_dir)
+
+    @property
+    def dead_letters(self) -> int:
+        """Documents quarantined after a permanent rejection."""
+
+        return _count_documents(self.spool_dir / "dead")
+
     def index_detections(
         self, events: Sequence[DetectionEvent], *, level: str | None = None
     ) -> int:
-        entries: list[Entry] = [
-            (
-                self._action(
-                    self.detections_index, detection_doc_id(event, level)
-                ),
-                _document(event),
+        entries: list[Entry] = []
+        for event in events:
+            document = _document(event)
+            if level is not None:
+                document["ndr.level"] = level
+            entries.append(
+                (
+                    self._action(
+                        self.detections_index, detection_doc_id(event, level)
+                    ),
+                    document,
+                )
             )
-            for event in events
-        ]
         return self._index(entries)
 
     def index_alerts(self, alerts: Sequence[AlertEvent]) -> int:
@@ -94,30 +137,37 @@ class ElasticSink:
         if isinstance(ts, bool) or not isinstance(ts, (int, float)):
             ts = time.time()
         doc_id = f"{socket.gethostname()}|{int(ts // 60)}"
-        _, failed = self._post_bulk(
-            [(self._action(self.health_index, doc_id), dict(payload))]
-        )
-        if failed:
-            self._spool(failed)
+        self._index([(self._action(self.health_index, doc_id), dict(payload))])
 
     def flush_spool(self) -> int:
-        """Replay spooled documents oldest-first; stop at the first failure."""
+        """Replay spooled documents oldest-first.
+
+        Permanently rejected documents and unreadable files are moved to
+        ``dead/`` and replay continues; the first retryable failure keeps the
+        remaining files in place for the next attempt.
+        """
 
         if not self.spool_dir.is_dir():
             return 0
         accepted_total = 0
         for path in sorted(self.spool_dir.glob("*.jsonl")):
-            entries = self._read_spool(path)
+            try:
+                entries = self._read_spool(path)
+            except (ValueError, KeyError, TypeError):
+                self._move_to_dead(path)
+                continue
             if not entries:
                 path.unlink(missing_ok=True)
                 continue
-            accepted, failed = self._post_bulk(entries)
+            accepted, retryable, permanent = self._post_bulk(entries)
             accepted_total += accepted
-            if failed:
-                # Keep whatever the server did not take, in order, for the
-                # next flush; deleting now would lose the rejected documents.
-                if len(failed) != len(entries):
-                    self._write_spool(path, failed)
+            if permanent:
+                self._dead_letter(permanent, path.name)
+            if retryable:
+                # Keep retryable entries, in order, for the next flush;
+                # deleting now would lose them.
+                if len(retryable) != len(entries):
+                    self._write_spool(path, retryable)
                 break
             path.unlink(missing_ok=True)
         return accepted_total
@@ -125,51 +175,91 @@ class ElasticSink:
     def _index(self, entries: Sequence[Entry]) -> int:
         if not entries:
             return 0
-        accepted, failed = self._post_bulk(entries)
-        if failed:
-            self._spool(failed)
+        accepted, retryable, permanent = self._post_bulk(entries)
+        if permanent:
+            self._dead_letter(permanent, self._new_name())
+        if retryable:
+            self._spool(retryable)
         return accepted
 
-    def _post_bulk(self, entries: Sequence[Entry]) -> tuple[int, list[Entry]]:
-        """Send one bulk request and return accepted count plus retry entries."""
+    def _post_bulk(
+        self, entries: Sequence[Entry]
+    ) -> tuple[int, list[Entry], list[Entry]]:
+        """Send one bulk request.
+
+        Returns the accepted count plus entries to retry later and entries
+        rejected permanently (quarantine material).
+        """
 
         try:
             body = post_json(self.config, _BULK_PATH, _encode_bulk(entries))
             response = json.loads(body)
         except (RuntimeError, ValueError):
-            return 0, list(entries)
+            return 0, list(entries), []
 
+        if not isinstance(response, dict):
+            return 0, list(entries), []
         items = response.get("items")
         if not isinstance(items, list):
             if response.get("errors"):
-                return 0, list(entries)
-            return len(entries), []
+                return 0, list(entries), []
+            return len(entries), [], []
 
         accepted = 0
-        failed: list[Entry] = []
+        retryable: list[Entry] = []
+        permanent: list[Entry] = []
         for entry, item in zip(entries, items):
             outcome = next(iter(item.values()), {}) if isinstance(item, dict) else {}
-            if outcome.get("error") is not None:
-                failed.append(entry)
-            else:
+            if not isinstance(outcome, dict):
+                retryable.append(entry)
+            elif outcome.get("error") is None:
                 accepted += 1
-        failed.extend(entries[len(items) :])
-        return accepted, failed
+            elif _retryable(outcome):
+                retryable.append(entry)
+            else:
+                permanent.append(entry)
+        retryable.extend(entries[len(items) :])
+        return accepted, retryable, permanent
 
     @staticmethod
     def _action(index: str, doc_id: str) -> dict[str, dict[str, str]]:
         return {"index": {"_index": index, "_id": doc_id}}
 
+    @staticmethod
+    def _new_name() -> str:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        return f"{stamp}-{os.getpid()}.jsonl"
+
+    @staticmethod
+    def _unique_path(directory: Path, name: str) -> Path:
+        path = directory / name
+        counter = 1
+        while path.exists():
+            path = directory / f"{Path(name).stem}-{counter}{Path(name).suffix}"
+            counter += 1
+        return path
+
     def _spool(self, entries: Sequence[Entry]) -> Path:
         self.spool_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        path = self.spool_dir / f"{stamp}-{os.getpid()}.jsonl"
-        suffix = 1
-        while path.exists():
-            path = self.spool_dir / f"{stamp}-{os.getpid()}-{suffix}.jsonl"
-            suffix += 1
+        path = self._unique_path(self.spool_dir, self._new_name())
         self._write_spool(path, entries)
         return path
+
+    def _dead_letter(self, entries: Sequence[Entry], name: str) -> Path:
+        dead_dir = self.spool_dir / "dead"
+        dead_dir.mkdir(parents=True, exist_ok=True)
+        path = self._unique_path(dead_dir, name)
+        self._write_spool(path, entries)
+        return path
+
+    def _move_to_dead(self, path: Path) -> Path:
+        dead_dir = self.spool_dir / "dead"
+        dead_dir.mkdir(parents=True, exist_ok=True)
+        target = self._unique_path(dead_dir, path.name)
+        path.replace(target)
+        _fsync_directory(dead_dir)
+        _fsync_directory(path.parent)
+        return target
 
     def _write_spool(self, path: Path, entries: Sequence[Entry]) -> None:
         temporary = path.with_name(f".{path.name}.tmp")
@@ -177,7 +267,10 @@ class ElasticSink:
             for action, document in entries:
                 record = {"index": action["index"], "doc": document}
                 handle.write(json.dumps(record) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         temporary.replace(path)
+        _fsync_directory(path.parent)
 
     @staticmethod
     def _read_spool(path: Path) -> list[Entry]:
