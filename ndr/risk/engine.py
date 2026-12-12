@@ -783,6 +783,27 @@ def build_alerts(
             ),
             "models": sorted(agree_models),
             "rules": sorted({event.rule.id for event in group.all_events}),
+            "rule_dst_ips": sorted(
+                {
+                    event.entity.dst_ip
+                    for event in group.rule_events
+                    if event.entity.dst_ip
+                }
+            ),
+            "rule_dst_ports": sorted(
+                {
+                    str(event.entity.dst_port)
+                    for event in group.rule_events
+                    if event.entity.dst_port is not None
+                }
+            ),
+            "rule_domains": sorted(
+                {
+                    event.entity.domain
+                    for event in group.rule_events
+                    if event.entity.domain
+                }
+            ),
             "anomaly_detections": sorted(
                 {event.snapshot_id for event in anomalies}
             ),

@@ -457,6 +457,76 @@ def test_alert_doc_carries_response_fields() -> None:
     assert doc["@timestamp"] == "1970-01-01T00:16:40Z"
 
 
+def test_alert_doc_restores_port_scan_destination() -> None:
+    alert = build_alerts(
+        [],
+        rule_alerts=[
+            rule_seed(
+                1000.0,
+                "10.77.0.11",
+                "10.77.0.10",
+                name="NDR::Port_Scan",
+            )
+        ],
+    )[0]
+
+    assert alert.entities == {"src_ip": "10.77.0.11"}
+    assert alert.evidence["rule_dst_ips"] == ["10.77.0.10"]
+    assert alert_doc(alert)["destination"]["ip"] == "10.77.0.10"
+
+
+def test_trojan_rule_only_doc_keeps_server_destination() -> None:
+    alert = build_alerts(
+        [],
+        rule_alerts=[
+            rule_seed(
+                1000.0,
+                "10.77.0.11",
+                "10.77.0.10",
+                name="A Network Trojan was detected",
+                signature_id=2001219,
+            )
+        ],
+    )[0]
+
+    assert alert.entities == {"src_ip": "10.77.0.11"}
+    assert alert_doc(alert)["destination"]["ip"] == "10.77.0.10"
+
+
+def test_fused_alert_keeps_rule_destination_when_ml_entity_is_src_only() -> None:
+    trojan = rule_seed(
+        1000.0,
+        "10.77.0.11",
+        "10.77.0.10",
+        name="A Network Trojan was detected",
+        signature_id=2001219,
+    )
+    (alert,) = build_alerts(
+        [_malware_detection(1060.0)], rule_alerts=[trojan]
+    )
+
+    assert "dst_ip" not in alert.entities
+    assert alert.evidence["rule_dst_ips"] == ["10.77.0.10"]
+    assert alert_doc(alert)["destination"]["ip"] == "10.77.0.10"
+
+
+def test_rule_group_reports_all_destinations_and_doc_uses_first() -> None:
+    seeds = [
+        rule_seed(
+            1000.0,
+            "10.77.0.11",
+            destination,
+            name="A Network Trojan was detected",
+            signature_id=2001219,
+        )
+        for destination in ("10.77.0.10", "10.77.0.20")
+    ]
+    (alert,) = build_alerts([], rule_alerts=seeds)
+
+    assert alert.evidence["rule_dst_ips"] == ["10.77.0.10", "10.77.0.20"]
+    assert alert_doc(alert)["destination"]["ip"] == "10.77.0.10"
+
+
 def test_alert_doc_maps_known_network_fields() -> None:
     alert = build_alerts([], rule_alerts=[_rule()])[0]
     alert = alert.model_copy(

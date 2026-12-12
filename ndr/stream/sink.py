@@ -52,15 +52,18 @@ def _json_timestamp(value: datetime) -> str:
 def alert_doc(alert: AlertEvent) -> dict[str, Any]:
     """Map a fused alert to the ECS-ish document ``ndr-response`` consumes.
 
-    ``source.ip``/``destination.ip`` come from ``AlertEvent.entities``, while
-    the risk, scenario and response recommendation stay under ``ndr.*`` and
-    top-level ``response`` so the response playbooks can match them.
+    ``source.ip`` and ``destination.ip`` prefer ``AlertEvent.entities``.  A
+    rule-only alert shapes its entity like the scenario's ML detector, so a
+    scan/malware alert can lack a destination there; the rule seeds' original
+    destinations are preserved under ``evidence.rule_dst_ips`` /
+    ``rule_dst_ports`` and fill the ECS fields deterministically.
     """
 
     entities = alert.entities
+    evidence = alert.evidence
     first_seen = alert.first_seen or alert.timestamp
     last_seen = alert.last_seen or alert.timestamp
-    rules = alert.evidence.get("rules") or []
+    rules = evidence.get("rules") or []
     document: dict[str, Any] = {
         "@timestamp": _json_timestamp(alert.timestamp),
         "event": {
@@ -80,7 +83,7 @@ def alert_doc(alert: AlertEvent) -> dict[str, Any]:
         "ndr.risk": alert.risk,
         "ndr.level": alert.level,
         "ndr.alert_id": alert.alert_id,
-        "ndr.evidence": dict(alert.evidence),
+        "ndr.evidence": dict(evidence),
         "mitre": {
             "tactic": list(alert.mitre.tactic),
             "technique": list(alert.mitre.technique),
@@ -97,10 +100,16 @@ def alert_doc(alert: AlertEvent) -> dict[str, Any]:
     source_ip = entities.get("src_ip")
     if source_ip:
         document["source"] = {"ip": source_ip}
-    destination_ip = entities.get("dst_ip")
+    rule_dst_ips = evidence.get("rule_dst_ips") or []
+    destination_ip = entities.get("dst_ip") or (
+        rule_dst_ips[0] if rule_dst_ips else None
+    )
     if destination_ip:
         document["destination"] = {"ip": destination_ip}
     port = entities.get("dst_port")
+    if port is None:
+        rule_dst_ports = evidence.get("rule_dst_ports") or []
+        port = rule_dst_ports[0] if rule_dst_ports else None
     if port is not None:
         try:
             document.setdefault("destination", {})["port"] = int(port)
