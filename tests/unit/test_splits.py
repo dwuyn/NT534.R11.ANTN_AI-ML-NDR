@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from ndr.contracts import GroundTruthRun
-from ndr.splits import load_runs, load_splits, observed_days, ordered_split
+from ndr.splits import (
+    build_lab_v3_split,
+    load_runs,
+    load_splits,
+    observed_days,
+    ordered_split,
+    parse_day_ranges,
+    write_lab_v3_split,
+)
 
 
 def run(
@@ -16,6 +24,7 @@ def run(
     start: str = "2026-12-01T00:00:00Z",
     end: str = "2026-12-01T01:00:00Z",
     variant: str = "base",
+    expected_detection: tuple[str, ...] = (),
 ) -> GroundTruthRun:
     return GroundTruthRun(
         run_id=run_id,
@@ -25,6 +34,7 @@ def run(
         start_ts=datetime.fromisoformat(start.replace("Z", "+00:00")),
         end_ts=datetime.fromisoformat(end.replace("Z", "+00:00")),
         tool="pytest",
+        expected_detection=list(expected_detection),
     )
 
 
@@ -243,3 +253,223 @@ def test_load_splits_rejects_empty_calibration(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="calibration"):
         load_splits(path, root)
+
+
+LAB_V3_DATES = {
+    1: "2026-12-01",
+    2: "2026-12-02",
+    3: "2026-12-03",
+    4: "2026-12-04",
+    5: "2026-12-05",
+    6: "2026-12-06",
+    7: "2026-12-07",
+}
+
+
+def _lab_v3_corpus(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "corpus"
+    for index, day in LAB_V3_DATES.items():
+        _write_run(
+            root,
+            run(
+                run_id=f"benign-{index:02d}",
+                variant="daily",
+                start=f"{day}T00:00:00Z",
+                end=f"{day}T01:00:00Z",
+            ),
+        )
+    _write_run(
+        root,
+        run(
+            run_id="attack-nmap",
+            kind="attack",
+            variant="nmap_fast",
+            start="2026-12-01T10:00:00Z",
+            end="2026-12-01T10:10:00Z",
+            expected_detection=("D2",),
+        ),
+    )
+    _write_run(
+        root,
+        run(
+            run_id="attack-beacon",
+            kind="attack",
+            variant="beacon_https",
+            start="2026-12-06T10:00:00Z",
+            end="2026-12-06T11:00:00Z",
+            expected_detection=("D5",),
+        ),
+    )
+    variants = tmp_path / "variants.json"
+    variants.write_text(
+        json.dumps(
+            {
+                "variants": {
+                    "nmap_fast": "train",
+                    "beacon_https": "report",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root, variants
+
+
+def _names(paths) -> list[str]:
+    return [path.name for path in paths]
+
+
+def test_build_lab_v3_split_routes_benign_and_attacks_by_day(
+    tmp_path: Path,
+) -> None:
+    root, variants = _lab_v3_corpus(tmp_path)
+    split = build_lab_v3_split(root, variants)
+    assert set(split) == {"D1", "D2", "D5"}
+    assert _names(split["D1"].train) == [
+        "benign-01",
+        "attack-nmap",
+        "benign-02",
+    ]
+    assert _names(split["D1"].calibration) == [
+        "benign-03",
+        "benign-04",
+        "benign-05",
+    ]
+    assert _names(split["D1"].report) == [
+        "benign-06",
+        "attack-beacon",
+        "benign-07",
+    ]
+    assert _names(split["D2"].train) == [
+        "benign-01",
+        "attack-nmap",
+        "benign-02",
+    ]
+    assert _names(split["D2"].report) == ["benign-06", "benign-07"]
+    assert _names(split["D5"].train) == ["benign-01", "benign-02"]
+    assert _names(split["D5"].report) == [
+        "benign-06",
+        "attack-beacon",
+        "benign-07",
+    ]
+    attack_names = [
+        name
+        for section in ("train", "calibration", "report")
+        for name in _names(getattr(split["D1"], section))
+        if name.startswith("attack-")
+    ]
+    assert sorted(attack_names) == ["attack-beacon", "attack-nmap"]
+    assert not [
+        name
+        for name in _names(split["D1"].calibration)
+        if name.startswith("attack-")
+    ]
+
+
+def test_build_lab_v3_split_round_trips_through_load_splits(
+    tmp_path: Path,
+) -> None:
+    root, variants = _lab_v3_corpus(tmp_path)
+    out = tmp_path / "splits.json"
+    write_lab_v3_split(build_lab_v3_split(root, variants), out)
+    loaded = load_splits(out, root)
+    assert set(loaded) == {"D1", "D2", "D5"}
+    assert _names(loaded["D1"].report) == [
+        "benign-06",
+        "attack-beacon",
+        "benign-07",
+    ]
+    assert _names(loaded["D5"].calibration)[0] == "benign-03"
+
+
+def test_build_lab_v3_split_rejects_attack_on_calibration_day(
+    tmp_path: Path,
+) -> None:
+    root, variants = _lab_v3_corpus(tmp_path)
+    record = run(
+        run_id="attack-nmap",
+        kind="attack",
+        variant="nmap_fast",
+        start="2026-12-03T10:00:00Z",
+        end="2026-12-03T10:10:00Z",
+        expected_detection=("D2",),
+    )
+    (root / "attack-nmap" / "run.json").write_text(
+        record.model_dump_json(), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="calibration day"):
+        build_lab_v3_split(root, variants)
+
+
+def test_build_lab_v3_split_rejects_unmapped_report_variant(
+    tmp_path: Path,
+) -> None:
+    root, variants = _lab_v3_corpus(tmp_path)
+    variants.write_text(
+        json.dumps({"variants": {"nmap_fast": "train"}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="not classified"):
+        build_lab_v3_split(root, variants)
+
+
+def test_build_lab_v3_split_rejects_variant_on_the_wrong_day(
+    tmp_path: Path,
+) -> None:
+    root, variants = _lab_v3_corpus(tmp_path)
+    variants.write_text(
+        json.dumps(
+            {"variants": {"nmap_fast": "train", "beacon_https": "train"}}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="mapped to train"):
+        build_lab_v3_split(root, variants)
+
+
+def test_build_lab_v3_split_rejects_runs_outside_the_day_ranges(
+    tmp_path: Path,
+) -> None:
+    root, variants = _lab_v3_corpus(tmp_path)
+    _write_run(
+        root,
+        run(
+            run_id="benign-08",
+            variant="daily",
+            start="2026-12-08T00:00:00Z",
+            end="2026-12-08T01:00:00Z",
+        ),
+    )
+    with pytest.raises(ValueError, match="outside"):
+        build_lab_v3_split(root, variants)
+
+
+def test_parse_day_ranges() -> None:
+    assert parse_day_ranges("1-2") == frozenset({1, 2})
+    assert parse_day_ranges("3,6-7") == frozenset({3, 6, 7})
+    with pytest.raises(ValueError):
+        parse_day_ranges("0-1")
+    with pytest.raises(ValueError):
+        parse_day_ranges("5-4")
+
+
+def test_split_v3_cli_writes_manifest(tmp_path: Path, capsys) -> None:
+    from ndr import cli
+
+    root, variants = _lab_v3_corpus(tmp_path)
+    out = tmp_path / "splits.json"
+    code = cli.main(
+        [
+            "split-v3",
+            "--runs",
+            str(root),
+            "--variants",
+            str(variants),
+            "--out",
+            str(out),
+        ]
+    )
+    assert code == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert set(payload) == {"D1", "D2", "D5"}
+    assert payload["D2"]["train"] == ["benign-01", "attack-nmap", "benign-02"]
+    assert "wrote 3 detector splits" in capsys.readouterr().out
