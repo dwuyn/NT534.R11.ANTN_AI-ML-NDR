@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -412,6 +413,33 @@ def test_build_lab_v3_split_round_trips_through_load_splits(
         "attack-beacon-2",
     ]
     assert _names(loaded["D5"].calibration)[0] == "benign-03"
+
+
+def test_build_lab_v3_split_reads_nested_day_folders(tmp_path: Path) -> None:
+    # ``daily.sh`` writes ``runs/<day>/<run-id>``; copying per-day folders
+    # into a corpus root must still find every manifest.
+    root, variants = _lab_v3_corpus(tmp_path)
+    expected = build_lab_v3_split(root, variants)
+
+    nested = tmp_path / "nested"
+    for index, run_dir in enumerate(sorted(root.iterdir())):
+        target = nested / f"day-{index:02d}" / run_dir.name
+        target.parent.mkdir(parents=True)
+        shutil.move(str(run_dir), target)
+    # A second copy of one run under another day folder shares its run_id and
+    # must be deduplicated rather than counted twice.
+    source = next(nested.glob("*/benign-01"))
+    duplicate = nested / "day-99" / "benign-01"
+    duplicate.parent.mkdir()
+    shutil.copytree(source, duplicate)
+
+    split = build_lab_v3_split(nested, variants)
+    for detector in ("D1", "D2", "D5"):
+        for section in ("train", "calibration", "report"):
+            assert _names(getattr(split[detector], section)) == _names(
+                getattr(expected[detector], section)
+            )
+    assert _names(split["D1"].train).count("benign-01") == 1
 
 
 def test_build_lab_v3_split_rejects_attack_on_calibration_day(
