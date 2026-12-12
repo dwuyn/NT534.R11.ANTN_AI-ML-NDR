@@ -6,8 +6,8 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,13 +17,18 @@ from ndr.contracts import (
     DetectionEvent,
     Entity,
     Mitre,
+    ModelInfo,
     ResponseRecommendation,
+    RuleInfo,
+    Window,
 )
 
 RISK_WINDOW_SECONDS = 1800
 INTEL_BONUS = 10
 ASSET_BONUS = 10
 AGREEMENT_BONUS = 10
+RULE_AGREEMENT_BONUS = 10
+RULE_BASE_RISK = 50.0
 ANOMALY_BONUS = 10
 KILL_CHAIN_BONUS = 5
 ALLOWLIST_PENALTY = 10
@@ -132,6 +137,66 @@ def demo_enrichment() -> dict[str, EntityEnrichment]:
     }
 
 
+def rule_seed(
+    ts: float,
+    src_ip: str,
+    dst_ip: str,
+    *,
+    name: str,
+    scenario: str,
+    score: float = 1.0,
+    signature_id: int | None = None,
+) -> DetectionEvent:
+    """Build a detections-shaped seed for a Zeek notice or Suricata alert.
+
+    The shared detection contract has no scenario field, so the alert scenario
+    travels on the returned model as an in-process attribute (``model_copy``);
+    :func:`build_alerts` reads it while the worker fuses the batch.  Rule
+    seeds are never serialised: only the fused :class:`AlertEvent` is written.
+
+    A Zeek notice name carries a ``::`` namespace (``NDR::Port_Scan``); a
+    Suricata event passes its numeric ``signature_id`` and keeps the category
+    as ``name``.
+    """
+
+    moment = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    if signature_id is not None:
+        source = "suricata"
+        rule_id = f"suricata:{signature_id}"
+    elif "::" in name:
+        source = "zeek"
+        rule_id = f"zeek:{name}"
+    else:
+        source = "suricata"
+        rule_id = f"suricata:{name}"
+    event = DetectionEvent(
+        timestamp=moment,
+        rule=RuleInfo(id=rule_id, name=name, version="1"),
+        model=ModelInfo(
+            name="zeek_notice" if source == "zeek" else "suricata",
+            version="1",
+            type="scorecard",
+        ),
+        score=score,
+        threshold=0.0,
+        is_alert=True,
+        top_features=[],
+        entity=Entity(
+            type="host_pair" if dst_ip else "host",
+            src_ip=src_ip,
+            dst_ip=dst_ip or None,
+        ),
+        window=Window(
+            start=moment - timedelta(seconds=1),
+            end=moment,
+            size_sec=1,
+        ),
+        uids=[],
+        snapshot_id=f"rule-{rule_id}-{int(ts)}",
+    )
+    return event.model_copy(update={"scenario": scenario})
+
+
 def load_detections(input_dir: Path) -> list[DetectionEvent]:
     paths = sorted(input_dir.glob("*.jsonl"))
     if not paths:
@@ -199,6 +264,16 @@ class _Group:
     seed_events: list[DetectionEvent]
     first_seen: datetime
     last_seen: datetime
+    rule_events: list[DetectionEvent] = field(default_factory=list)
+
+    @property
+    def source_ip(self) -> str:
+        events = self.seed_events or self.rule_events
+        return events[0].entity.src_ip
+
+    @property
+    def all_events(self) -> list[DetectionEvent]:
+        return [*self.seed_events, *self.rule_events]
 
 
 def _interval_overlaps(
@@ -285,6 +360,96 @@ def _build_groups(seeds: Sequence[DetectionEvent]) -> list[_Group]:
     return groups
 
 
+def _event_scenario(event: DetectionEvent) -> str:
+    """Scenario carried by :func:`rule_seed`, ``rule`` when unknown."""
+
+    scenario = getattr(event, "scenario", None)
+    return scenario if isinstance(scenario, str) and scenario else "rule"
+
+
+def _rule_meta(event: DetectionEvent) -> DetectorMeta:
+    scenario = _event_scenario(event)
+    for meta in ALERT_RULES.values():
+        if meta.scenario == scenario:
+            return meta
+    source = event.rule.id.split(":", 1)[0]
+    return DetectorMeta(
+        scenario=scenario,
+        tactic=(),
+        technique=(),
+        stage=0,
+        reason=f"{source}_rule",
+    )
+
+
+def _match_group(
+    groups: Sequence[_Group], event: DetectionEvent
+) -> _Group | None:
+    """Find the ML group a rule seed corroborates.
+
+    A rule seed names only its source host and time (the shared schema has no
+    scenario), so match on source host plus the risk window.  Prefer a group
+    with the same scenario; otherwise the first overlapping group (seeds are
+    sorted by entity, so the choice is deterministic).
+    """
+
+    candidates = [
+        group
+        for group in groups
+        if group.seed_events
+        and group.source_ip == event.entity.src_ip
+        and _interval_overlaps(
+            group.first_seen, group.last_seen, event.timestamp, event.timestamp
+        )
+    ]
+    if not candidates:
+        return None
+    scenario = _event_scenario(event)
+    same = [group for group in candidates if group.meta.scenario == scenario]
+    return (same or candidates)[0]
+
+
+def _merge_rule_alerts(
+    groups: list[_Group], rule_alerts: Sequence[DetectionEvent]
+) -> None:
+    seen: set[tuple[str, str]] = set()
+    seeds: list[DetectionEvent] = []
+    for event in rule_alerts:
+        if not event.is_alert:
+            continue
+        key = (event.rule.id, event.snapshot_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        seeds.append(event)
+    seeds.sort(
+        key=lambda event: (
+            _entity_key(event.entity),
+            event.timestamp,
+            event.snapshot_id,
+        )
+    )
+
+    for event in seeds:
+        group = _match_group(groups, event)
+        if group is None:
+            groups.append(
+                _Group(
+                    rule_id=event.rule.id,
+                    meta=_rule_meta(event),
+                    entity_key=_entity_key(event.entity),
+                    seed_events=[],
+                    first_seen=event.timestamp,
+                    last_seen=event.timestamp,
+                    rule_events=[event],
+                )
+            )
+            continue
+        group.rule_events.append(event)
+        group.first_seen = min(group.first_seen, event.timestamp)
+        group.last_seen = max(group.last_seen, event.timestamp)
+
+
 def _matching_anomalies(
     group: _Group, valid: Sequence[DetectionEvent]
 ) -> list[DetectionEvent]:
@@ -294,7 +459,7 @@ def _matching_anomalies(
     for event in valid:
         if event.rule.id != ANOMALY_RULE_ID:
             continue
-        if event.entity.src_ip != group.seed_events[0].entity.src_ip:
+        if event.entity.src_ip != group.source_ip:
             continue
         if not (
             event.window.start <= group.last_seen + slack
@@ -311,10 +476,13 @@ def _matching_anomalies(
 def _agreement_models(
     group: _Group, valid: Sequence[DetectionEvent]
 ) -> set[str]:
+    if not group.seed_events:
+        # Rule-only groups never count as ML agreement.
+        return set()
     slack = timedelta(seconds=RISK_WINDOW_SECONDS)
     start = group.first_seen - slack
     end = group.last_seen + slack
-    source_ip = group.seed_events[0].entity.src_ip
+    source_ip = group.source_ip
     return {
         event.model.name
         for event in valid
@@ -325,11 +493,14 @@ def _agreement_models(
 
 
 def _kill_chain_advances(group: _Group, groups: Sequence[_Group]) -> bool:
-    source_ip = group.seed_events[0].entity.src_ip
+    if not group.seed_events:
+        # Rule-only groups carry no ML stage; they never advance the chain.
+        return False
+    source_ip = group.source_ip
     for other in groups:
-        if other is group:
+        if other is group or not other.seed_events:
             continue
-        if other.seed_events[0].entity.src_ip != source_ip:
+        if other.source_ip != source_ip:
             continue
         if other.meta.scenario == group.meta.scenario:
             continue
@@ -346,6 +517,8 @@ def _kill_chain_advances(group: _Group, groups: Sequence[_Group]) -> bool:
 
 
 def _group_base(group: _Group) -> float:
+    if not group.seed_events:
+        return RULE_BASE_RISK
     lowest = math.inf
     for event in group.seed_events:
         if event.rarity is None:
@@ -361,6 +534,7 @@ def _risk_for_group(
     anomalies: Sequence[DetectionEvent],
     enrich: EntityEnrichment,
     detectors_agree: bool,
+    rule_agreement: bool,
     kill_chain_advance: bool,
 ) -> int:
     risk = _group_base(group)
@@ -372,6 +546,8 @@ def _risk_for_group(
         risk += ASSET_BONUS
     if detectors_agree:
         risk += AGREEMENT_BONUS
+    if rule_agreement:
+        risk += RULE_AGREEMENT_BONUS
     if kill_chain_advance:
         risk += KILL_CHAIN_BONUS
     if enrich.allowlisted:
@@ -385,6 +561,7 @@ def _reasons_for(
     group: _Group,
     anomalies: Sequence[DetectionEvent],
     detectors_agree: bool,
+    rule_agreement: bool,
     kill_chain_advance: bool,
     enrich: EntityEnrichment,
 ) -> list[str]:
@@ -393,6 +570,8 @@ def _reasons_for(
         reasons.append("anomaly_corroboration")
     if detectors_agree:
         reasons.append("detectors_agree")
+    if rule_agreement:
+        reasons.append("rule_agreement")
     if enrich.intel_match:
         reasons.append("intel_match")
     if enrich.asset_critical:
@@ -430,6 +609,8 @@ def _alert_id(group: _Group, rule_id: str, first_seen: datetime) -> str:
 def build_alerts(
     detections: Sequence[DetectionEvent],
     enrichment: Mapping[str, EntityEnrichment] | None = None,
+    *,
+    rule_alerts: Sequence[DetectionEvent] | None = None,
 ) -> list[AlertEvent]:
     enrichment = enrichment or {}
     valid = [event for event in detections if event.is_alert]
@@ -454,12 +635,14 @@ def build_alerts(
     )
 
     groups = _build_groups(seeds)
+    _merge_rule_alerts(groups, rule_alerts or [])
     alerts: list[AlertEvent] = []
     for group in groups:
-        source_ip = group.seed_events[0].entity.src_ip
+        source_ip = group.source_ip
         anomalies = _matching_anomalies(group, valid)
         agree_models = _agreement_models(group, valid)
         detectors_agree = len(agree_models) >= 2
+        rule_agreement = bool(group.seed_events and group.rule_events)
         kill_chain_advance = _kill_chain_advances(group, groups)
         enrich = enrichment.get(source_ip, EntityEnrichment())
         risk = _risk_for_group(
@@ -467,28 +650,33 @@ def build_alerts(
             anomalies,
             enrich,
             detectors_agree,
+            rule_agreement,
             kill_chain_advance,
         )
         confidence = max(
-            event.score for event in [*group.seed_events, *anomalies]
+            event.score for event in [*group.all_events, *anomalies]
         )
         reasons = _reasons_for(
             group,
             anomalies,
             detectors_agree,
+            rule_agreement,
             kill_chain_advance,
             enrich,
         )
-        entity = group.seed_events[0].entity
+        entity = group.all_events[0].entity
         evidence = {
             "detections": sorted(
                 {event.snapshot_id for event in group.seed_events}
             ),
+            "rule_alerts": sorted(
+                {event.snapshot_id for event in group.rule_events}
+            ),
             "uids": sorted(
-                {uid for event in group.seed_events for uid in event.uids}
+                {uid for event in group.all_events for uid in event.uids}
             ),
             "models": sorted(agree_models),
-            "rules": sorted({event.rule.id for event in group.seed_events}),
+            "rules": sorted({event.rule.id for event in group.all_events}),
             "anomaly_detections": sorted(
                 {event.snapshot_id for event in anomalies}
             ),
@@ -502,7 +690,7 @@ def build_alerts(
                 status="open",
                 risk=risk,
                 level=risk_level(risk),
-                count=len(group.seed_events),
+                count=len(group.all_events),
                 confidence=confidence,
                 reasons=reasons,
                 scenario=group.meta.scenario,

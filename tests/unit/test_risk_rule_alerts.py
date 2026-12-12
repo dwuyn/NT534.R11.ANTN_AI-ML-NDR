@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from ndr.contracts import (
+    DetectionEvent,
+    Entity,
+    ModelInfo,
+    Rarity,
+    RuleInfo,
+    Window,
+)
+from ndr.risk.engine import build_alerts, rule_seed
+from ndr.stream.sink import alert_doc
+from ndr.stream.worker import _rule_seed_from_event, normalize_event
+
+
+def _utc(timestamp: float) -> datetime:
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+
+
+@pytest.fixture()
+def ml_detection() -> DetectionEvent:
+    moment = _utc(1000.0)
+    return DetectionEvent(
+        timestamp=moment,
+        rule=RuleInfo(id="NDR-ML-SCAN-001", name="ML Port Scan", version="0.1.0"),
+        model=ModelInfo(name="scan_heuristic", version="0.1.0", type="scorecard"),
+        score=0.9,
+        threshold=0.5,
+        is_alert=True,
+        top_features=[],
+        entity=Entity(src_ip="10.77.0.11"),
+        window=Window(start=_utc(940.0), end=moment, size_sec=60),
+        uids=["C1"],
+        snapshot_id="fs-scan-1",
+        rarity=Rarity(
+            p_value=0.5, expected_fp_per_day=1.0, beyond_benign_range=True
+        ),
+    )
+
+
+def _rule(scenario: str = "scan", name: str = "NDR::Port_Scan") -> DetectionEvent:
+    return rule_seed(
+        1000.0,
+        "10.77.0.11",
+        "10.77.0.10",
+        name=name,
+        scenario=scenario,
+    )
+
+
+def test_rule_seed_matches_the_decided_contract() -> None:
+    seed = _rule()
+
+    assert seed.rule.id == "zeek:NDR::Port_Scan"
+    assert seed.rule.name == "NDR::Port_Scan"
+    assert seed.rule.version == "1"
+    assert seed.model == ModelInfo(
+        name="zeek_notice", version="1", type="scorecard"
+    )
+    assert seed.score == 1.0
+    assert seed.threshold == 0.0
+    assert seed.is_alert is True
+    assert seed.uids == []
+    assert seed.top_features == []
+    assert seed.snapshot_id == "rule-zeek:NDR::Port_Scan-1000"
+    assert seed.entity.src_ip == "10.77.0.11"
+    assert seed.entity.dst_ip == "10.77.0.10"
+
+
+def test_rule_only_group_still_alerts() -> None:
+    seed = rule_seed(
+        1000.0, "10.77.0.11", "10.77.0.10", name="NDR::Port_Scan", scenario="scan"
+    )
+    alerts = build_alerts([], rule_alerts=[seed])
+
+    assert len(alerts) == 1
+    assert alerts[0].response.recommended
+    assert alerts[0].risk >= 40
+    assert alerts[0].scenario == "scan"
+    assert alerts[0].count == 1
+    assert alerts[0].evidence["rule_alerts"] == [seed.snapshot_id]
+    assert alerts[0].evidence["rules"] == ["zeek:NDR::Port_Scan"]
+
+
+def test_rule_plus_ml_raises_risk_above_ml_alone(
+    ml_detection: DetectionEvent,
+) -> None:
+    alone = build_alerts([ml_detection])[0]
+    fused = build_alerts(
+        [ml_detection],
+        rule_alerts=[
+            rule_seed(
+                1000.0,
+                "10.77.0.11",
+                "10.77.0.10",
+                name="NDR::Port_Scan",
+                scenario="scan",
+            )
+        ],
+    )[0]
+
+    assert fused.risk > alone.risk
+    assert "rule_agreement" in fused.reasons
+    assert fused.count == 2
+    assert fused.evidence["detections"] == ["fs-scan-1"]
+    assert fused.evidence["rule_alerts"] == [
+        "rule-zeek:NDR::Port_Scan-1000"
+    ]
+    # Rule seeds never masquerade as a second ML detector.
+    assert fused.evidence["models"] == ["scan_heuristic"]
+    assert "detectors_agree" not in fused.reasons
+
+
+def test_suricata_seed_uses_signature_id() -> None:
+    seed = rule_seed(
+        1000.0,
+        "10.77.0.11",
+        "10.77.0.10",
+        name="A Network Trojan was detected",
+        scenario="malware_download",
+        signature_id=2001219,
+    )
+
+    assert seed.rule.id == "suricata:2001219"
+    assert seed.rule.name == "A Network Trojan was detected"
+    assert seed.model.name == "suricata"
+
+
+def test_alert_doc_carries_response_fields() -> None:
+    alert = build_alerts(
+        [],
+        rule_alerts=[
+            rule_seed(
+                1000.0,
+                "10.77.0.11",
+                "10.77.0.10",
+                name="NDR::Port_Scan",
+                scenario="scan",
+            )
+        ],
+    )[0]
+    doc = alert_doc(alert)
+
+    assert doc["source"]["ip"] == "10.77.0.11"
+    assert doc["destination"]["ip"] == "10.77.0.10"
+    assert doc["response"]["recommended"] == alert.response.recommended
+    assert doc["response"]["auto_action"] == alert.response.auto_action
+    assert doc["event"]["kind"] == "alert"
+    assert doc["event"]["dataset"] == "ndr.alerts"
+    assert doc["ndr.risk"] == alert.risk
+    assert doc["ndr.level"] == alert.level
+    assert doc["ndr.scenario"] == "scan"
+    assert doc["ndr.alert_id"] == alert.alert_id
+    assert doc["ndr.evidence"] == alert.evidence
+    assert doc["mitre"] == {
+        "tactic": list(alert.mitre.tactic),
+        "technique": list(alert.mitre.technique),
+    }
+    assert doc["alert"]["id"] == alert.alert_id
+    assert doc["rule"]["id"] == "zeek:NDR::Port_Scan"
+    assert doc["@timestamp"] == "1970-01-01T00:16:40Z"
+
+
+def test_alert_doc_maps_known_network_fields() -> None:
+    alert = build_alerts([], rule_alerts=[_rule()])[0]
+    alert = alert.model_copy(
+        update={
+            "entities": {
+                **alert.entities,
+                "dst_port": "22",
+                "proto": "tcp",
+            }
+        }
+    )
+
+    doc = alert_doc(alert)
+
+    assert doc["destination"]["port"] == 22
+    assert doc["network"]["transport"] == "tcp"
+
+
+def test_worker_builds_a_zeek_seed_from_a_notice() -> None:
+    event = normalize_event(
+        {
+            "ts": 1000.0,
+            "src": "10.77.0.11",
+            "dst": "10.77.0.10",
+            "note": "NDR::Port_Scan",
+        }
+    )
+    seed = _rule_seed_from_event(event)
+    assert seed is not None
+
+    alert = build_alerts([], rule_alerts=[seed])[0]
+    assert seed.rule.id == "zeek:NDR::Port_Scan"
+    assert alert.scenario == "port_scan"
+
+
+def test_worker_builds_a_suricata_seed_from_an_eve_alert() -> None:
+    event = normalize_event(
+        {
+            "ts": 1000.0,
+            "event_type": "alert",
+            "src_ip": "10.77.0.11",
+            "dest_ip": "10.77.0.10",
+            "alert": {
+                "signature_id": 2001219,
+                "category": "A Network Trojan was detected",
+                "severity": 1,
+            },
+        }
+    )
+    seed = _rule_seed_from_event(event)
+    assert seed is not None
+
+    alert = build_alerts([], rule_alerts=[seed])[0]
+    assert seed.rule.id == "suricata:2001219"
+    assert seed.rule.name == "A Network Trojan was detected"
+    assert alert.scenario == "malware_download"
+
+
+def test_non_alert_events_make_no_rule_seed() -> None:
+    assert _rule_seed_from_event(normalize_event({"ts": 1.0, "uid": "C1"})) is None
+    assert (
+        _rule_seed_from_event(
+            normalize_event({"ts": 1.0, "event_type": "flow", "src_ip": "10.0.0.1"})
+        )
+        is None
+    )

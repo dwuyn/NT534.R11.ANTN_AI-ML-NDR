@@ -462,8 +462,10 @@ def test_index_alerts_uses_alert_id_and_alerts_index(
     (index, doc_id, doc) = fake_es.bulk_calls[0][0]
     assert index == ALERTS_INDEX
     assert doc_id == "alrt-test"
-    assert doc["@timestamp"] == doc["timestamp"]
-    assert doc["alert_id"] == "alrt-test"
+    assert doc["@timestamp"] == "2026-12-12T10:00:00Z"
+    assert doc["ndr.alert_id"] == "alrt-test"
+    assert doc["event"]["kind"] == "alert"
+    assert doc["source"]["ip"] == "10.0.0.1"
 
 
 def test_alert_failure_spools_and_replays(tmp_path: Path, fake_es: FakeES) -> None:

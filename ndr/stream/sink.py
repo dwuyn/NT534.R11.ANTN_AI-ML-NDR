@@ -43,7 +43,76 @@ def detection_doc_id(event: DetectionEvent, level: str | None = None) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
 
 
-def _document(model: DetectionEvent | AlertEvent) -> dict[str, Any]:
+def _json_timestamp(value: datetime) -> str:
+    """UTC ISO timestamp in the same form Pydantic's JSON mode emits."""
+
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def alert_doc(alert: AlertEvent) -> dict[str, Any]:
+    """Map a fused alert to the ECS-ish document ``ndr-response`` consumes.
+
+    ``source.ip``/``destination.ip`` come from ``AlertEvent.entities``, while
+    the risk, scenario and response recommendation stay under ``ndr.*`` and
+    top-level ``response`` so the response playbooks can match them.
+    """
+
+    entities = alert.entities
+    first_seen = alert.first_seen or alert.timestamp
+    last_seen = alert.last_seen or alert.timestamp
+    rules = alert.evidence.get("rules") or []
+    document: dict[str, Any] = {
+        "@timestamp": _json_timestamp(alert.timestamp),
+        "event": {
+            "kind": "alert",
+            "dataset": "ndr.alerts",
+            "module": "ndr-risk",
+            "category": ["network", "intrusion_detection"],
+        },
+        "alert": {
+            "id": alert.alert_id,
+            "status": alert.status,
+            "first_seen": _json_timestamp(first_seen),
+            "last_seen": _json_timestamp(last_seen),
+            "count": alert.count,
+        },
+        "rule": {"id": rules[0] if rules else ""},
+        "ndr.risk": alert.risk,
+        "ndr.level": alert.level,
+        "ndr.alert_id": alert.alert_id,
+        "ndr.evidence": dict(alert.evidence),
+        "mitre": {
+            "tactic": list(alert.mitre.tactic),
+            "technique": list(alert.mitre.technique),
+        },
+        "response": {
+            "recommended": alert.response.recommended,
+            "auto_action": alert.response.auto_action,
+            "approval_required": alert.response.approval_required,
+        },
+    }
+    if alert.scenario is not None:
+        document["ndr.scenario"] = alert.scenario
+
+    source_ip = entities.get("src_ip")
+    if source_ip:
+        document["source"] = {"ip": source_ip}
+    destination_ip = entities.get("dst_ip")
+    if destination_ip:
+        document["destination"] = {"ip": destination_ip}
+    port = entities.get("dst_port")
+    if port is not None:
+        try:
+            document.setdefault("destination", {})["port"] = int(port)
+        except (TypeError, ValueError):
+            pass
+    proto = entities.get("proto")
+    if proto:
+        document["network"] = {"transport": proto}
+    return document
+
+
+def _document(model: DetectionEvent) -> dict[str, Any]:
     document = model.model_dump(mode="json")
     document["@timestamp"] = document["timestamp"]
     return document
@@ -125,7 +194,7 @@ class ElasticSink:
 
     def index_alerts(self, alerts: Sequence[AlertEvent]) -> int:
         entries: list[Entry] = [
-            (self._action(self.alerts_index, alert.alert_id), _document(alert))
+            (self._action(self.alerts_index, alert.alert_id), alert_doc(alert))
             for alert in alerts
         ]
         return self._index(entries)

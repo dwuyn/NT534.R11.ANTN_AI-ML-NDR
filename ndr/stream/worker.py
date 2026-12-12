@@ -52,13 +52,19 @@ from ndr.features.lateral import (
     LATERAL_FEATURE_SET_VERSION,
     LATERAL_HOP_SECONDS,
 )
+from ndr.features.layer0 import (
+    _parse_alert,
+    _parse_notice,
+    notice_slug,
+    suricata_category_slug,
+)
 from ndr.features.malware import MALWARE_FEATURE_SET_VERSION
 from ndr.features.scan import (
     SCAN_FEATURE_SET_VERSION,
     SCAN_WINDOW_HOP_SECONDS,
 )
 from ndr.features.windows import DNS_WINDOW_HOP_SECONDS, WINDOW_HOP_SECONDS
-from ndr.risk.engine import RISK_WINDOW_SECONDS, build_alerts
+from ndr.risk.engine import RISK_WINDOW_SECONDS, build_alerts, rule_seed
 from ndr.runtime import (
     DETECTOR_FILES,
     DETECTOR_KEYS,
@@ -471,6 +477,67 @@ def normalize_event(
         if not isinstance(tag, str) or tag not in _LOG_NAME_ALIASES:
             event[LOG_TYPE_KEY] = log_type_of(event)
     return event
+
+
+#: Zeek notice slug -> D8 alert scenario.
+_NOTICE_SCENARIOS: dict[str, str] = {
+    "port_scan": "port_scan",
+    "ssh_bruteforce": "brute_force",
+    "ftp_bruteforce": "brute_force",
+    "c2_beacon": "c2_beaconing",
+    "dns_tunneling": "dns_tunneling",
+    "intel": "intel",
+    "other": "zeek_notice",
+}
+
+#: Suricata category slug -> D8 alert scenario.
+_SURICATA_SCENARIOS: dict[str, str] = {
+    "attempted_admin": "brute_force",
+    "policy_violation": "policy_violation",
+    "trojan": "malware_download",
+    "malware": "malware_download",
+    "other": "suricata_alert",
+}
+
+
+def _rule_seed_from_event(
+    event: Mapping[str, Any],
+) -> DetectionEvent | None:
+    """Build the D8 rule seed for one normalised notice/eve record.
+
+    Reuses the layer-0 parsers so a live notice/alert and the offline
+    ``Layer0Index`` agree on timestamps and source hosts.  Records that are
+    not alerts (or lack a source) yield ``None``.
+    """
+
+    family = log_type_of(event)
+    if family == "notice":
+        notice = _parse_notice(event)  # type: ignore[arg-type]
+        if notice is None:
+            return None
+        slug = notice_slug(notice.note)
+        destination = event.get("dst") or event.get("id.resp_h")
+        return rule_seed(
+            notice.ts,
+            notice.src,
+            str(destination) if destination else "",
+            name=notice.note,
+            scenario=_NOTICE_SCENARIOS.get(slug, slug),
+        )
+    if family == "eve":
+        alert = _parse_alert(event)  # type: ignore[arg-type]
+        if alert is None:
+            return None
+        slug = suricata_category_slug(alert.category)
+        return rule_seed(
+            alert.ts,
+            alert.src,
+            alert.dst,
+            name=alert.category or str(alert.signature_id),
+            scenario=_SURICATA_SCENARIOS.get(slug, slug),
+            signature_id=alert.signature_id or None,
+        )
+    return None
 
 
 def _conn_duration(event: Mapping[str, Any]) -> float | None:
@@ -1275,7 +1342,7 @@ def _heartbeat(
 def _trim_alerts(
     recent: deque[DetectionEvent], *, latest: float | None
 ) -> None:
-    """Drop detections too old to join a future alert group.
+    """Drop detections and rule seeds too old to join a future group.
 
     Detections arrive grouped by detector, not by time, so the deque is not
     ordered; filter it rather than inspecting only the left edge.
@@ -1374,8 +1441,19 @@ def run_worker(
 
     last_heartbeat = 0.0
     recent: deque[DetectionEvent] = deque()
+    rule_seeds: deque[DetectionEvent] = deque()
     identity = _AlertIdentity()
     acks: list[tuple[float, str | bytes]] = []
+
+    def remember_rule(event: Mapping[str, Any]) -> None:
+        seed = _rule_seed_from_event(event)
+        if seed is not None:
+            rule_seeds.append(seed)
+
+    # Recovered notices/alerts are history like any other record: a window
+    # that closes after the restart may still be corroborated by one.
+    for event in rebuilt:
+        remember_rule(event)
 
     def heartbeat(now: float, *, force: bool = False) -> None:
         nonlocal last_heartbeat
@@ -1429,8 +1507,10 @@ def run_worker(
             sink.index_detections(events, level=level)
         recent.extend(detections)
         _trim_alerts(recent, latest=processor.max_ts_seen)
+        _trim_alerts(rule_seeds, latest=processor.max_ts_seen)
         alerts = identity.stabilize(
-            build_alerts(list(recent)), now=processor.max_ts_seen
+            build_alerts(list(recent), rule_alerts=list(rule_seeds)),
+            now=processor.max_ts_seen,
         )
         if alerts:
             sink.index_alerts(alerts)
@@ -1463,6 +1543,8 @@ def run_worker(
             discard(value)
             return
         status = processor.ingest(event)
+        if status != _INGEST_LATE and status != _INGEST_SKIPPED:
+            remember_rule(event)
         if status == _INGEST_BATCH:
             acks.append((bucket_end(event["ts"]), value))
             if not pump():
