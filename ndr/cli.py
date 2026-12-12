@@ -536,6 +536,17 @@ def _site_commit(site_dir: Path) -> str:
 EXIT_ONE_VARIANTS = frozenset(
     {"hydra_ssh", "hydra_ftp", "spray", "success_after_fail"}
 )
+# These variants loop until the runner's timeout (their command has no natural
+# end before the planned window), so exit 124 is expected for them only.
+TIMEOUT_VARIANTS = frozenset(
+    {"hydra_slow", "nmap_slow", "smb_slow", "dns_slow"}
+)
+
+
+def _attack_run_id(run: object) -> str:
+    return (
+        f"lab-{run.detector.lower()}-{run.variant_id}-{int(run.start_ts)}"  # type: ignore[attr-defined]
+    )
 
 
 def _label_exit_code(label: GroundTruthRun) -> int | None:
@@ -571,13 +582,16 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
         split=args.split, day_start=day_start, seed=args.seed
     )
     print(
-        "exit policy: 0/124 for every variant; 1 only for "
-        + ", ".join(sorted(EXIT_ONE_VARIANTS)),
+        "exit policy: 0 for every variant; 1 only for "
+        + ", ".join(sorted(EXIT_ONE_VARIANTS))
+        + "; 124 only for "
+        + ", ".join(sorted(TIMEOUT_VARIANTS)),
         flush=True,
     )
     aborted = 0
     failed = 0
-    skipped = 0
+    skipped_labelled = 0
+    skipped_missing = 0
     for run in planned:
         if not args.dry_run:
             delay = run.start_ts - time.time()
@@ -590,12 +604,32 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
                 )
                 time.sleep(delay)
             elif -delay > 15 * 60:
-                skipped += 1
-                print(
-                    f"skipped {run.detector}/{run.variant_id}: planned start "
-                    f"is {-delay:.0f}s in the past",
-                    file=sys.stderr,
-                )
+                run_id = _attack_run_id(run)
+                if run_id in merged:
+                    skipped_labelled += 1
+                    print(
+                        json.dumps(
+                            {
+                                "skipped_past": run_id,
+                                "already_labelled": True,
+                            },
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
+                else:
+                    skipped_missing += 1
+                    print(
+                        json.dumps(
+                            {
+                                "skipped_past": run_id,
+                                "already_labelled": False,
+                            },
+                            sort_keys=True,
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 continue
         try:
             label = attacks.run_attack(run, dry_run=args.dry_run)
@@ -604,12 +638,15 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
             print(f"aborted {run.detector}/{run.variant_id}: {exc}", file=sys.stderr)
             continue
         exit_code = _label_exit_code(label)
-        # 124 is the planned timeout. 1 means "completed without a password"
-        # only for the hydra-based variants; every other non-zero exit is a
-        # failure: keep the run log (with a failed_exit note) but do not label
-        # its window.
-        allowed = exit_code is None or exit_code in (0, 124) or (
-            exit_code == 1 and run.variant_id in EXIT_ONE_VARIANTS
+        # 0 always; 1 means "completed without a password" only for the
+        # hydra-based variants; 124 means the planned timeout only for the
+        # looping variants. Every other non-zero exit is a failure: keep the
+        # run log (with a failed_exit note) but do not label its window.
+        allowed = (
+            exit_code is None
+            or exit_code == 0
+            or (exit_code == 1 and run.variant_id in EXIT_ONE_VARIANTS)
+            or (exit_code == 124 and run.variant_id in TIMEOUT_VARIANTS)
         )
         if not allowed:
             failed += 1
@@ -635,14 +672,18 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
         _write_labels(labels_path, merged)
         print(
             f"{'planned' if args.dry_run else 'ran'} "
-            f"{label.run_id} ({label.variant})"
+            f"{label.run_id} ({label.variant})",
+            flush=True,
         )
     _write_labels(labels_path, merged)
     print(
         f"{len(planned)} runs, {aborted} aborted, {failed} failed, "
-        f"{skipped} skipped, {len(merged)} labels in {labels_path}"
+        f"{skipped_labelled} skipped-past (labelled), "
+        f"{skipped_missing} skipped-past (missing), "
+        f"{len(merged)} labels in {labels_path}",
+        flush=True,
     )
-    return 1 if (aborted or failed or skipped) else 0
+    return 1 if (aborted or failed or skipped_missing) else 0
 
 
 def _cmd_labgen_day_manifest(args: argparse.Namespace) -> int:

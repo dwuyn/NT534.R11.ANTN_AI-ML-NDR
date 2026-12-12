@@ -9,12 +9,18 @@ from ndr.contracts import GroundTruthRun
 from ndr.labgen.attacks import AttackRun, LabRunAborted
 
 
-def _attack_run(tag: str = "one", *, start: float | None = None) -> AttackRun:
+def _attack_run(
+    tag: str = "one",
+    *,
+    start: float | None = None,
+    detector: str = "D2",
+    variant: str = "nmap_fast",
+) -> AttackRun:
     if start is None:
         start = clock.time()
     return AttackRun(
-        detector="D2",
-        variant_id="nmap_fast",
+        detector=detector,
+        variant_id=variant,
         evasive=False,
         attacker_ip="10.77.0.11",
         victim_ip="10.77.0.10",
@@ -187,10 +193,11 @@ def test_attack_sleeps_for_planned_start_and_skips_past(monkeypatch, tmp_path, c
         ]
     )
 
-    assert code == 1  # the past run was skipped
+    assert code == 1  # an unlabelled past run is a missed run
     assert calls == [runs[0].start_ts]
     assert sleeps and 25 <= sleeps[0] <= 31
-    assert "skipped D2/nmap_fast" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "skipped_past" in err and '"already_labelled": false' in err
     labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
     assert [item["run_id"] for item in labels] == ["lab-d2-nmap_fast-future"]
 
@@ -236,15 +243,42 @@ def test_attack_excludes_unexpected_exit(monkeypatch, tmp_path, capsys):
     assert labels == []
 
 
-def test_attack_accepts_zero_and_timeout_for_any_variant(monkeypatch, tmp_path):
-    codes = iter((0, 124))
-
+def test_attack_accepts_zero_for_any_variant(monkeypatch, tmp_path):
     def fake_run(run, *, dry_run=False):
-        code = next(codes)
-        return _label(f"lab-d2-nmap_fast-{code}", notes=f"evasive=false; exit_code={code}")
+        return _label("lab-d2-nmap_fast-0", notes="evasive=false; exit_code=0")
+
+    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run()])
+    monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
+    monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
+
+    assert (
+        cli.main(
+            [
+                "labgen",
+                "attack",
+                "--split",
+                "train",
+                "--day",
+                "2026-12-12",
+                "--seed",
+                "7",
+                "--out",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
+    assert [item["run_id"] for item in labels] == ["lab-d2-nmap_fast-0"]
+
+
+def test_attack_accepts_timeout_for_loop_variants(monkeypatch, tmp_path):
+    def fake_run(run, *, dry_run=False):
+        return _label("lab-d3-hydra_slow-124", notes="evasive=true; exit_code=124")
 
     monkeypatch.setattr(
-        "ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run(), _attack_run()]
+        "ndr.labgen.attacks.plan_attacks",
+        lambda **kw: [_attack_run(detector="D3", variant="hydra_slow")],
     )
     monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
     monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
@@ -267,10 +301,77 @@ def test_attack_accepts_zero_and_timeout_for_any_variant(monkeypatch, tmp_path):
         == 0
     )
     labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
-    assert sorted(item["run_id"] for item in labels) == [
-        "lab-d2-nmap_fast-0",
-        "lab-d2-nmap_fast-124",
-    ]
+    assert [item["run_id"] for item in labels] == ["lab-d3-hydra_slow-124"]
+
+
+def test_attack_rejects_timeout_for_other_variants(monkeypatch, tmp_path):
+    def fake_run(run, *, dry_run=False):
+        return _label("lab-d2-nmap_fast-124", notes="evasive=false; exit_code=124")
+
+    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run()])
+    monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
+    monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
+
+    assert (
+        cli.main(
+            [
+                "labgen",
+                "attack",
+                "--split",
+                "train",
+                "--day",
+                "2026-12-12",
+                "--seed",
+                "7",
+                "--out",
+                str(tmp_path),
+            ]
+        )
+        == 1
+    )
+    labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
+    assert labels == []
+
+
+def test_attack_skip_past_is_not_fatal_when_already_labelled(
+    monkeypatch, tmp_path, capsys
+):
+    now = clock.time()
+    past = _attack_run("past", start=now - 1200)
+    run_id = f"lab-d2-nmap_fast-{int(past.start_ts)}"
+    (tmp_path / "labels-2026-12-12.json").write_text(
+        json.dumps([_label(run_id, start=now - 1200).model_dump(mode="json")]),
+        encoding="utf-8",
+    )
+    calls: list[float] = []
+
+    def fake_run(run, *, dry_run=False):
+        calls.append(run.start_ts)
+        return _label("unexpected")
+
+    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [past])
+    monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
+
+    assert (
+        cli.main(
+            [
+                "labgen",
+                "attack",
+                "--split",
+                "train",
+                "--day",
+                "2026-12-12",
+                "--seed",
+                "7",
+                "--out",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    assert calls == []
+    out = capsys.readouterr().out
+    assert "skipped_past" in out and '"already_labelled": true' in out
 
 
 def test_attack_accepts_hydra_exit_one(monkeypatch, tmp_path):

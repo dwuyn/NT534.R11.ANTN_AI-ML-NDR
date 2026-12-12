@@ -44,7 +44,6 @@ PREV_DAY=$(date -d "$DAY -1 day" +%F)
 PREV_COMPACT=${PREV_DAY//-/}
 LOGS="$LAB_ROOT/logs"
 mkdir -p "$LOGS" "$LAB_ROOT/tmp"
-export TMPDIR="$LAB_ROOT/tmp"
 # Tee everything; the cron/timer journal keeps the exit status.
 exec > >(tee -a "$LOGS/daily-$DAY.log") 2>&1
 
@@ -68,10 +67,14 @@ chmod 0644 "$LAB_ROOT/empty-labels.json"
 
 compress_file() {
     local file=$1
+    # zstd/gzip keep the original mtime; touch the compressed copy so the
+    # 48 h deletion window is measured from compression time, not capture time.
     if command -v zstd >/dev/null 2>&1; then
         zstd -3 -q --rm "$file"
+        touch "$file.zst"
     else
         gzip -6 "$file"
+        touch "$file.gz"
     fi
 }
 
@@ -262,7 +265,8 @@ for key in "${prefixes[@]}"; do
     merged="$MERGE/$hour.pcap"
     rm -f "$merged"
     echo "==> merge hour $hour"
-    /usr/local/sbin/ndr-merge-capture.sh \
+    NDR_MERGE_TMPDIR="$LAB_ROOT/tmp" \
+        /usr/local/sbin/ndr-merge-capture.sh \
         "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
         "$merged" "${merge_prefixes[@]}" || {
         echo "merge failed for hour $hour" >&2
