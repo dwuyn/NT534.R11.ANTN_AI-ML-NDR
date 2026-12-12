@@ -94,7 +94,7 @@ Nguồn dữ liệu chính của giai đoạn lab-v3 là corpus tự thu trên P
 ```bash
 # Kiểm tra topology và chạy một ngày thu (trên PVE)
 uv run ndr labgen inventory --json
-lab/pve/daily.sh --day 2026-12-12 --dry-run   # xem trước
+lab/pve/daily.sh --day 2026-12-12 --dry-run   # chỉ liệt kê retention, không merge
 lab/pve/daily.sh --day 2026-12-12
 
 # Chạy attack/benign thủ công khi cần
@@ -103,11 +103,14 @@ uv run ndr labgen benign --profile client --day 2026-12-13
 uv run ndr labgen day-manifest --day 2026-12-13 --out /mnt/hdd-other/ndr-lab/manifests/2026-12-13.json
 
 # Train/eval corpus đã chép về repo
-uv run ndr lab-train --runs data/lab-v3 --splits configs/lab-v3-splits.json --out models-lab
-uv run ndr lab-eval --runs data/lab-v3 --compare --out data/lab-v3/eval/eval.json
+uv run ndr lab-train --runs data/lab-v3 --splits configs/lab-v3-splits.json --out models-lab-v3
+uv run ndr lab-eval --runs data/lab-v3 --models models-lab-v3 --compare \
+  --out data/lab-v3/eval/eval.json
+uv run ndr lab-eval --runs data/lab-v3 --models models-lab-v3 --compare \
+  --match-budget --out data/lab-v3/eval/eval-matched.json
 ```
 
-- `data/lab-v3/` gitignore (pcap/log lớn); artifact báo cáo là `data/lab-v3/eval/eval.json`, `models-lab/*/metadata.json` và `docs/ai-ml-ndr/audits/lab-v3.md`.
+- `data/lab-v3/` gitignore (pcap/log lớn); artifact báo cáo là `data/lab-v3/eval/eval.json`, `data/lab-v3/eval/eval-matched.json`, `models-lab-v3/*/metadata.json` và `docs/ai-ml-ndr/audits/lab-v3.md`.
 - Chi tiết topology, biến thể né ngưỡng, hai thành phần model và stream worker: [`11-lab-ml.md`](./11-lab-ml.md).
 
 ## Artifact của đồ án
@@ -117,7 +120,7 @@ uv run ndr lab-eval --runs data/lab-v3 --compare --out data/lab-v3/eval/eval.jso
   detector được build riêng (`--detectors Dx`) rồi ghép cây cuối, sinh lại
   `MANIFEST.json`/`public-eval.json`/`SHA256SUMS`. `public-eval.json` là số report
   authoritative; audit doc tương ứng đã cập nhật theo.
-- Không commit model: `models/`, `models-lab/`, `models-public/`, `artifacts/smoke/` đều gitignore.
+- Không commit model: `models/`, `models-lab/`, `models-public/`, `artifacts/smoke/` đều gitignore; `models-lab-v3/` (output của `lab-train` lab-v3) cũng là artifact, không commit.
 - `configs/lab-splits.json` v0 chỉ để smoke pipeline (benign laptop vs attack PVE, D3 lấy từ CIC), chưa dùng để báo cáo.
 - Model lab sinh bằng `uv run ndr lab-train --runs data/lab --splits configs/lab-splits.json --out models-lab`; đánh giá bằng `lab-eval` trên đúng tập Report.
 

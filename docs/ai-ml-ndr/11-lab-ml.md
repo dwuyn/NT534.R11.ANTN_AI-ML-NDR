@@ -1,7 +1,7 @@
 # ML trên lab thật (lab-v3) và stream worker
 
 > Ngày: 2026-12-12. Thiết kế: [`../superpowers/specs/2026-12-12-ml-lab-streaming-design.md`](../superpowers/specs/2026-12-12-ml-lab-streaming-design.md).
-> Thay lớp ML public ([`10-public-models.md`](./10-public-models.md)) trong giai đoạn này. Số liệu report điền từ `data/lab-v3/eval/eval.json` (Task 9) và `models-lab/*/metadata.json`; chỗ chưa có số ghi `TBD(...)`.
+> Thay lớp ML public ([`10-public-models.md`](./10-public-models.md)) trong giai đoạn này. Số liệu report điền từ `data/lab-v3/eval/eval.json` (Task 9) và `models-lab-v3/*/metadata.json`; chỗ chưa có số ghi `TBD(...)`.
 
 ## 1. Mục tiêu và phạm vi
 
@@ -31,7 +31,7 @@
 ### 2.2 Capture và replay
 
 - **Capture tách hai luồng** trên host: `internal` (`tcpdump -Q in`, chỉ LAN↔LAN) và `external` (không phải LAN↔LAN, cả hai chiều); pcap xoay vòng theo giờ trên `hdd-other`.
-- Mỗi giờ đóng, `lab/pve/merge-capture.sh` merge hai luồng rồi replay một lần qua Docker: Zeek 9.0.1 + Suricata 8.0.x + ET Open snapshot ghim ngày, sha256 rule ghi trong manifest; site script copy từ repo teammate kèm commit, `redef` subnet sang `10.77.0.0/24` (không đổi ngưỡng).
+- `daily.sh` (01:10) merge hai luồng của từng giờ đã đóng rồi replay mỗi giờ một lần qua Docker: Zeek 9.0.1 + Suricata 8.0.x + ET Open snapshot ghim ngày, sha256 rule ghi trong manifest; site script copy từ repo teammate kèm commit, `redef` subnet sang `10.77.0.0/24` (không đổi ngưỡng).
 - Output `raw/<ngày>/<giờ>/raw/` gồm `conn,dns,http,ssl,ssh,ftp,files,smb_mapping,smb_files,dce_rpc,notice` + `eve.json`; marker `.complete` chỉ ghi khi replay đã phủ cửa sổ capture.
 - Replay thủ công một pcap:
 
@@ -43,7 +43,7 @@ uv run ndr labgen replay --pcap <pcap> --labels <labels.json> \
 ### 2.3 Timer, chuẩn bị ngày và retention
 
 - `ndr-capture.service` chạy liên tục; `ndr-benign@<profile>.timer` kích hoạt 00:00 mỗi ngày (oneshot, có `RuntimeMaxSec`, bỏ action đã trễ); `ndr-daily.timer` chạy 01:10.
-- `lab/pve/daily.sh` (chạy lại bằng `--day YYYY-MM-DD`, xem trước bằng `--dry-run`): merge + replay mọi giờ đã đóng, dựng day manifest (mỗi máy LAN một run benign mỗi giờ, trừ giờ trùng attack của máy đó, cộng nhãn attack), `prepare_lab_v3`, **cắt benign theo host nguồn** (`id.orig_h`) để mỗi flow chỉ nằm trong một run benign và traffic attack chỉ nằm trong run của attacker, rồi `ndr dataset-qc`.
+- `lab/pve/daily.sh` (chạy lại bằng `--day YYYY-MM-DD`; `--dry-run` chỉ liệt kê pcap sẽ nén ở bước retention rồi thoát, không merge/replay): merge + replay mọi giờ đã đóng, dựng day manifest (mỗi máy LAN một run benign mỗi giờ, trừ giờ trùng attack của máy đó, cộng nhãn attack), `prepare_lab_v3`, **cắt benign theo host nguồn** (`id.orig_h`) để mỗi flow chỉ nằm trong một run benign và traffic attack chỉ nằm trong run của attacker, rồi `ndr dataset-qc`.
 - Run chuẩn bị nằm ở `/mnt/hdd-other/ndr-lab/runs/<ngày>/`; bản dùng để train/eval chép về `data/lab-v3/` (gitignore).
 - Retention: chỉ nén (zstd) pcap của **ngày trước đã replay đủ giờ + prepare + đã ghi QC**; giữ bản nén 48 h rồi xóa; không bao giờ nén ngày đang xử lý và không xóa khi replay lỗi. Dưới 25 GB trống thì bỏ qua merge ngày mới, capture vẫn chạy.
 
@@ -71,7 +71,7 @@ Ngưỡng dưới đây là hằng số trong script teammate (`lab/pve/zeek-sit
 | Detector | Biến thể thường | Biến thể né ngưỡng | Ngưỡng teammate bị né |
 |---|---|---|---|
 | D2 | `nmap_fast`, `masscan` | `nmap_slow` (`-T1`), `nmap_horizontal` (`-T2`, 1 port nhiều host) | 20 port / 60 s |
-| D3 | `hydra_ssh`, `hydra_ftp`, `spray` (60 lần/phút) | `hydra_slow` (1 lần/10–30 s), `success_after_fail` | 10 fail / 60 s mỗi dịch vụ |
+| D3 | `hydra_ssh`, `hydra_ftp`, `spray` (60 lần/phút) | `hydra_slow` (1 lần/20 s), `success_after_fail` | 10 fail / 60 s mỗi dịch vụ |
 | D5 | `beacon_fast` (10 s) | `beacon_jitter` (600 s ± 50 %), `beacon_https` (900 s) | 8 conn / 5 phút, CV ≤ 0.2, chu kỳ 2–300 s |
 | D6 | `psexec`, `smbexec`, `wmiexec`, `atexec` | `smb_slow` (giãn cách 120 s), `smb_valid_account` | không có `detect-*` cho D6; nhắm rule Suricata và heuristic |
 | D7 | `dns_fast` (0.2 s), `iodine`, `dnscat2` | `dns_slow` (1 query/30 s, label 24 ký tự) | 30 tên unique / 60 s, label ≥ 40, entropy ≥ 3.5, 5 query dài |
@@ -106,7 +106,7 @@ Ngưỡng dưới đây là hằng số trong script teammate (`lab/pve/zeek-sit
 
 ### 4.3 Phiên bản
 
-- Mỗi detector có `feature_set_version` trong code (`ndr/features/*.py`); model ghi lại trong `metadata.feature_set_version`. Nạp lệch phiên bản → từ chối (batch và stream dùng chung kiểm tra).
+- Mỗi detector có `feature_set_version` trong code (`ndr/features/*.py`); model ghi lại trong `metadata.feature_set_version`. Worker stream so `feature_set_version` với hằng số code; đường batch hai thành phần so **danh sách feature** của model với danh sách của detector — lệch thì từ chối chấm.
 - Long-window và layer-0 có phiên bản riêng (`LONG_WINDOW_VERSION`, `LAYER0_VERSION`) để đổi feature phải đổi version.
 
 ## 5. Model
@@ -128,7 +128,7 @@ Ngưỡng dưới đây là hằng số trong script teammate (`lab/pve/zeek-sit
 - `α = min(F / W_day, 0.01)`; ngân sách lab `F = 1` alert/ngày cho mọi detector, mỗi mức D5 một ngân sách riêng.
 - Sàn mẫu: `|B| ≥ ceil(max(2, m)/α)` (≥ 2 ngày calibration với `F = 1`). Không đủ → detector bị skip, không tạo model giả.
 - D5 hai mức calibrate riêng (`metadata.calibration.levels.<level>.{alpha, benign_windows}`); metadata ghi `calibration_source` (`lab`/`target`).
-- Khi so khớp ngân sách với script Zeek trong đánh giá, FP/ngày quan sát của mỗi detector được **chia đều cho các mức được chấm** (D5 hai mức), ghi ở `budget_applied_per_level` (lỗi `budget_applied` ghi F yêu cầu, không phải alpha sau cap).
+- Khi so khớp ngân sách với script Zeek trong đánh giá, FP/ngày quan sát của mỗi detector được **chia đều cho các mức được chấm** (D5 hai mức). `budget_applied_per_level` ghi **F yêu cầu** cho từng mức, không phải ngân sách hiệu lực sau cap `alpha`. Lượt so khớp ghi ra `data/lab-v3/eval/eval-matched.json`.
 
 ### 5.3 Guard và cửa sổ alert-eligible
 
@@ -145,7 +145,7 @@ Chỉ giữ thành phần có giám sát khi đạt **cả ba** (đánh giá sau
 2. Trên biến thể giữ riêng (ngày 6–7), ở **cùng FP/ngày**: recall cao hơn script Zeek và heuristic, không chỉ cao hơn nhờ volume.
 3. Ablation bỏ feature lưu lượng không làm mất lợi thế.
 
-Không đạt → detector chạy Isolation Forest + lớp 0, ghi rõ trong model card và báo cáo. Số probe/ablation: `TBD(eval.json#...)` hoặc `TBD(audits/lab-v3.md#...)`.
+Không đạt → detector chạy Isolation Forest + lớp 0, ghi rõ trong model card và báo cáo. Số probe ROC-AUC và ablation: xem `docs/ai-ml-ndr/audits/lab-v3.md` (Task 16b điền).
 
 ## 6. `ndr stream`
 
@@ -169,7 +169,7 @@ Zeek/Suricata (sensor) → Filebeat#2 (disk queue, raw fields)
 | Trạng thái | Buffer 6 h trong RAM (`RollingState`); cửa sổ đang giữ phát khi event mới đóng bucket; rebuild sắp xếp một lần |
 | Khởi động lại | Dựng lại 6 h từ ES qua PIT, sort `_shard_doc`; seed `scored_through`/`last_emitted_end` tại biên căn lề ≤ `max_ts`; truncate scratch để không đếm đôi |
 | Backlog sau rebuild | Entry ≤ `rebuilt_max_ts` bị bỏ và đếm `skipped_rebuilt`, trừ conn `uid` chưa có trong rebuild (conn dài mở trước restart) thì replay; `rebuilt_uids` chỉ lấy từ conn |
-| Late | Event mới có `ts ≤ last_emitted_end` hoặc `< max_ts − 120` bị bỏ, đếm `dropped_late`; conn dùng lateness + duration vì Zeek ghi conn lúc đóng |
+| Late | Event mới có `ts < last_emitted_end` hoặc `< max_ts − 120` bị bỏ, đếm `dropped_late`; event đúng biên `last_emitted_end` được giữ và mở cửa sổ kế; conn dùng lateness + duration vì Zeek ghi conn lúc đóng |
 | Idempotent | `_id` = hash(rule/detector, entity type + src/dst/port, `window.start`, level); ghi lại chỉ đè |
 | Alert | `alert_id` ổn định theo nhóm đang mở (`entity_key + scenario`, TTL 1800 s); rule-only lấy entity theo shape của detector kịch bản |
 | ACK | `LREM` chỉ sau khi batch chứa entry đã ghi ES xong; crash để entry lại `ndr:processing` và replay |
@@ -177,11 +177,11 @@ Zeek/Suricata (sensor) → Filebeat#2 (disk queue, raw fields)
 | Redis lỗi | Filebeat giữ disk queue; rule/response cũ không ảnh hưởng |
 | Scoring lỗi | Bỏ entry lỗi parse; lỗi scoring backoff **không** `LREM` |
 | Heartbeat | Mỗi 60 s vào `ndr-ml-health`: `events`, `records_per_sec`, `lag_sec`, `dropped_late`, `skipped_rebuilt`, `scoring_errors`, `evicted`, `batches`, `detections`, `spool_pending`, `dead_letters`, `model_versions`, `rebuilt_events`, `rebuild_ok` |
-| Chi phí | ~1.3 s / 6 000 record cho batch 1 h horizon (số đo test, không phải lab) |
+| Chi phí | ~1.3 s / 6 000 record cho batch 1 h horizon (`tests/integration/test_stream_parity.py::test_score_cost_at_a_one_hour_horizon`; số đo test, không phải lab) |
 
 ### 6.3 Kiểm tra khi nạp model
 
-Worker chỉ chạy khi: mọi file model có trong `SHA256SUMS` và hash khớp; `metadata.feature_set_version` bằng hằng số code của detector; `calibration_source == "target"`. Sai → dừng, không chấm điểm. Model lab (`lab`) phải qua `ndr recalibrate` trên benign VMware trước khi copy sang ML VM.
+Worker chỉ chạy khi: mọi file model có trong `SHA256SUMS` và hash khớp; `metadata.feature_set_version` bằng hằng số code của detector; `calibration_source == "target"`. Sai → dừng, không chấm điểm. Model lab (`lab`) được copy sang ML VM, sau đó `ndr recalibrate` **trên ML VM** bằng benign VMware đã thu, rồi mới start worker.
 
 ## 7. D8 — gộp tín hiệu
 
@@ -189,14 +189,21 @@ Worker chỉ chạy khi: mọi file model có trong `SHA256SUMS` và hash khớp
 - Identity nhóm = toàn bộ entity; rule-only nhận shape entity của detector kịch bản (scan/brute/lateral/malware `{src_ip}`; beacon cặp; DNS host+domain). `alert_id` ổn định theo nhóm đang mở.
 - Destination của rule seed giữ trong `evidence.rule_dst_ips`/`rule_dst_ports`; `alert_doc` điền `destination.ip/port` từ đó khi entity không có đích (ví dụ port scan).
 - Document `ndr-ml-alerts` (ECS-ish) chứa các trường `ndr-response` dùng: `source.ip`, `destination.ip`, `destination.port`, `network.transport`, `ndr.risk`, `ndr.level`, `ndr.scenario`, `ndr.evidence`, `mitre.tactic/technique`, `response.recommended/auto_action/approval_required`, `alert.{id,status,first_seen,last_seen,count}`, `rule.id`.
-- Kibana rule Detection Engine lọc `ndr.risk >= 60`; playbook theo kịch bản khớp `rule_id` (`ndr-ml-lan-scan`, `ndr-ml-bruteforce`, `ndr-ml-c2-beaconing`, `ndr-ml-lateral`, `ndr-ml-dns-tunnel`).
-- An toàn response: playbook `dns-tunnel` là **alert-only** (`direction = "none"`), không block nguồn lẫn đích vì alert DNS đã gộp có thể mang resolver `10.77.0.30` làm `destination.ip`. Playbook `c2` chỉ block đích khi `destination.ip != 10.77.0.30`.
+- Kibana Detection Engine lọc `ndr.risk >= 60`: rule tổng `ndr-ml-high-risk` cộng **bốn** rule theo kịch bản (`ndr-ml-lan-scan`, `ndr-ml-bruteforce`, `ndr-ml-c2-beaconing`, `ndr-ml-lateral`). Mặc định rule mang tag `ndr-alert-only` và **không có playbook active**, nên `ndr-response` kết thúc `alert_only` (Kibana + Cases), không block/isolate. Không có playbook DNS tunnel; alert DNS luôn `alert_only`.
+- Blocking là **opt-in**: dùng `deploy/vmware/response-policy-optin.toml` (ví dụ active), điền `source_ip` + `asset` theo inventory và gắn tag `ndr-auto-block` (chặn nguồn) hoặc `ndr-auto-block-dst` (block đích C2). Với C2 phải thêm resolver `10.77.0.30` vào `WHITELIST_IPS` của `response.py` trước khi bật; không giữ đồng thời entry alert-only và blocking của cùng `rule`; giữ `max_age = 180` với bản `cases_worker` feb2ed5.
 
 ## 8. Đánh giá
 
 ### 8.1 Năm nhánh so sánh (+ ablation)
 
-Chạy `uv run ndr lab-eval --runs data/lab-v3 --compare --out data/lab-v3/eval/eval.json` trên các run report (replay pcap ngày 6–7):
+```bash
+# Ngân sách mặc định F = 1
+uv run ndr lab-eval --runs data/lab-v3 --models models-lab-v3 --compare \
+  --out data/lab-v3/eval/eval.json
+# Lượt cùng FP/ngày với script Zeek
+uv run ndr lab-eval --runs data/lab-v3 --models models-lab-v3 --compare \
+  --match-budget --out data/lab-v3/eval/eval-matched.json
+```
 
 | Nhánh (`arms`) | Nguồn alert |
 |---|---|
@@ -208,9 +215,9 @@ Chạy `uv run ndr lab-eval --runs data/lab-v3 --compare --out data/lab-v3/eval/
 | `full_no_layer0` | như `full` nhưng train/score không có cột `l0_*` (ablation) |
 
 - Mỗi detector tách `plain` (evasive=false) và `evasive` (evasive=true); alert không khớp run nào không tính recall/FP mà báo riêng `attack_unmatched`.
-- FP/ngày chỉ tính alert benign; resolver-sourced D7 bị loại và đếm `excluded_resolver`.
-- Lượt "cùng ngân sách": `--match-budget` đặt F của nhánh model bằng FP/ngày quan sát của nhánh Zeek trên cùng benign; Zeek 0 FP thì dùng F = 1 và ghi `match_budget_zero_fp`.
-- Mọi số trong mục này lấy từ `eval.json` và `metadata.json`, không lấy từ `models-public/`.
+- FP/ngày chỉ tính alert benign. Với nhánh model, chỉ D7 loại entity/notice nguồn resolver; nhánh `zeek_script`/`suricata` loại mọi alert có nguồn `10.77.0.30`. Số bị loại ghi ở `excluded_resolver`.
+- Lượt "cùng ngân sách" (`--match-budget`) đặt F của nhánh model bằng FP/ngày quan sát của nhánh Zeek trên cùng benign; Zeek 0 FP thì dùng F = 1 và ghi `match_budget_zero_fp`; kết quả ở `eval-matched.json`.
+- Mọi số trong mục này lấy từ `eval.json`/`eval-matched.json` và `metadata.json`, không lấy từ `models-public/`.
 
 ### 8.2 Kết quả report
 
@@ -225,15 +232,15 @@ Bảng tổng hợp theo nhánh, điền từ `eval.json` (Task 16b); recall the
 | `full` | TBD(eval.json#arms.full.plain.recall) | TBD(eval.json#arms.full.evasive.recall) | TBD(eval.json#arms.full.fp_per_day) | TBD(eval.json#arms.full.mttd_sec) |
 | `full_no_layer0` | TBD(eval.json#arms.full_no_layer0.plain.recall) | TBD(eval.json#arms.full_no_layer0.evasive.recall) | TBD(eval.json#arms.full_no_layer0.fp_per_day) | TBD(eval.json#arms.full_no_layer0.mttd_sec) |
 
-Recall biến thể né ngưỡng ở cùng ngân sách (mỗi ô là `{detected,total}` của biến thể đại diện):
+Recall biến thể né ngưỡng ở cùng ngân sách, từ `eval-matched.json` (mỗi ô là `{detected,total}` của biến thể đại diện):
 
 | Biến thể | Zeek | Suricata | Heuristic | IForest | Full |
 |---|---|---|---|---|---|
-| D2 `nmap_horizontal` | TBD(eval.json#arms.zeek_script.recall_by_variant.nmap_horizontal) | TBD(eval.json#arms.suricata.recall_by_variant.nmap_horizontal) | TBD(eval.json#arms.heuristic.recall_by_variant.nmap_horizontal) | TBD(eval.json#arms.iforest_only.recall_by_variant.nmap_horizontal) | TBD(eval.json#arms.full.recall_by_variant.nmap_horizontal) |
-| D3 `success_after_fail` | TBD(eval.json#arms.zeek_script.recall_by_variant.success_after_fail) | TBD(eval.json#arms.suricata.recall_by_variant.success_after_fail) | TBD(eval.json#arms.heuristic.recall_by_variant.success_after_fail) | TBD(eval.json#arms.iforest_only.recall_by_variant.success_after_fail) | TBD(eval.json#arms.full.recall_by_variant.success_after_fail) |
-| D5 `beacon_https` | TBD(eval.json#arms.zeek_script.recall_by_variant.beacon_https) | TBD(eval.json#arms.suricata.recall_by_variant.beacon_https) | TBD(eval.json#arms.heuristic.recall_by_variant.beacon_https) | TBD(eval.json#arms.iforest_only.recall_by_variant.beacon_https) | TBD(eval.json#arms.full.recall_by_variant.beacon_https) |
-| D6 `smb_valid_account` | TBD(eval.json#arms.zeek_script.recall_by_variant.smb_valid_account) | TBD(eval.json#arms.suricata.recall_by_variant.smb_valid_account) | TBD(eval.json#arms.heuristic.recall_by_variant.smb_valid_account) | TBD(eval.json#arms.iforest_only.recall_by_variant.smb_valid_account) | TBD(eval.json#arms.full.recall_by_variant.smb_valid_account) |
-| D7 `dns_slow` | TBD(eval.json#arms.zeek_script.recall_by_variant.dns_slow) | TBD(eval.json#arms.suricata.recall_by_variant.dns_slow) | TBD(eval.json#arms.heuristic.recall_by_variant.dns_slow) | TBD(eval.json#arms.iforest_only.recall_by_variant.dns_slow) | TBD(eval.json#arms.full.recall_by_variant.dns_slow) |
+| D2 `nmap_horizontal` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.nmap_horizontal) | TBD(eval-matched.json#arms.suricata.recall_by_variant.nmap_horizontal) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.nmap_horizontal) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.nmap_horizontal) | TBD(eval-matched.json#arms.full.recall_by_variant.nmap_horizontal) |
+| D3 `success_after_fail` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.success_after_fail) | TBD(eval-matched.json#arms.suricata.recall_by_variant.success_after_fail) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.success_after_fail) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.success_after_fail) | TBD(eval-matched.json#arms.full.recall_by_variant.success_after_fail) |
+| D5 `beacon_https` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.beacon_https) | TBD(eval-matched.json#arms.suricata.recall_by_variant.beacon_https) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.beacon_https) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.beacon_https) | TBD(eval-matched.json#arms.full.recall_by_variant.beacon_https) |
+| D6 `smb_valid_account` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.smb_valid_account) | TBD(eval-matched.json#arms.suricata.recall_by_variant.smb_valid_account) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.smb_valid_account) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.smb_valid_account) | TBD(eval-matched.json#arms.full.recall_by_variant.smb_valid_account) |
+| D7 `dns_slow` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.dns_slow) | TBD(eval-matched.json#arms.suricata.recall_by_variant.dns_slow) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.dns_slow) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.dns_slow) | TBD(eval-matched.json#arms.full.recall_by_variant.dns_slow) |
 
 Bối cảnh corpus, ngân sách và ablation: `TBD(eval.json#days.benign_days)`, `TBD(eval.json#days.attack_runs)`, `TBD(eval.json#budget_applied_per_level)`, `TBD(eval.json#excluded_resolver)`, `TBD(eval.json#arms.full_no_layer0.recall_by_variant.nmap_horizontal)`. FP/ngày theo từng rule detector: `TBD(eval.json#arms.full.detector_fp_per_day)`.
 
@@ -257,14 +264,15 @@ Bộ `deploy/vmware/` (không sửa repo teammate):
 | `filebeat-ndr-ml.yml` | Filebeat#2: raw Zeek + `eve.json`, registry/queue riêng |
 | `docker-compose.yml` | Redis (`appendonly`, loopback) + worker image |
 | `stream.example.toml` | cấu hình worker (Redis, ES, model root, batch/lateness/horizon); biến `NDR_*` đặt trong `/etc/ndr/stream.env` |
-| `kibana-rule-ndr-ml.json` | payload rule `ndr-ml-high-risk` (`ndr.risk >= 60`); runbook tạo thêm 5 rule theo kịch bản |
-| `response-policy-snippet.toml` | playbook `ndr-response` cho từng kịch bản, DNS alert-only |
+| `kibana-rule-ndr-ml.json` | payload rule `ndr-ml-high-risk` (`ndr.risk >= 60`, tag `ndr-alert-only`); runbook tạo thêm bốn rule theo kịch bản |
+| `response-policy-snippet.toml` | tham khảo alert-only, toàn bộ comment; **không append mặc định** |
+| `response-policy-optin.toml` | ví dụ blocking active (opt-in): điền `source_ip`/`asset`, tag `ndr-auto-block`/`ndr-auto-block-dst`, C2 thêm `10.77.0.30` vào `WHITELIST_IPS` |
 | `runbook.md` | thứ tự cài, smoke check, rollback |
 
-Thứ tự: tạo ML VM `.133` → Docker + repo → `/etc/ndr` (stream.toml/env, CA) → build image → **benign ≥ 3 ngày + `ndr recalibrate`** → Redis + worker → Filebeat#2 → import Kibana rule → thêm playbook response → smoke (`ndr-ml-*` indices, heartbeat < 60 s, `rebuild_ok=true`) → đo FP/ngày trên benign không dùng recalibrate + ngày tấn công bằng runner Kali.
+Thứ tự: tạo ML VM `.133` → Docker + repo → `/etc/ndr` (stream.toml/env, CA) → build image → **benign ≥ 3 ngày + `ndr recalibrate` trên ML VM** → Redis + worker → Filebeat#2 → import Kibana rule (mặc định alert-only) → smoke (`ndr-ml-*` indices, heartbeat < 60 s, `rebuild_ok=true`) → đo FP/ngày trên benign không dùng recalibrate + ngày tấn công bằng runner Kali. Chỉ bật blocking sau khi chọn entry từ `response-policy-optin.toml`, điền placeholder và gắn tag.
 
-- `ndr recalibrate --model <model_dir> --runs <benign dirs> --out <model_dir> --fp-budget 1`: ngày benign đầu fit Isolation Forest, các ngày sau calibration (tách rời); model ghi `calibration_source=target`. Cần ≥ 3 ngày benign.
-- Rollback: dừng Filebeat#2 → dừng Redis/worker (giữ volume nếu cần điều tra) → xóa index `ndr-ml-*` → xóa rule Kibana ML → khôi phục `response-policy.toml` và restart response worker. Không ảnh hưởng Filebeat → ES, rule NDR cũ hay response cũ.
+- `ndr recalibrate --model <model_dir> --runs <benign dirs> --out <model_dir> --fp-budget 1`: một phần ba số run benign đích đầu (sort theo `run_id`, cần **≥ 2 run**) refit Isolation Forest, phần còn lại calibration; model ghi `calibration_source=target`. Toàn bộ corpus cần ≥ 3 ngày benign.
+- Rollback: dừng Filebeat#2 → dừng Redis/worker (giữ volume nếu cần điều tra) → xóa index `ndr-ml-*` → xóa rule Kibana ML → nếu đã bật opt-in thì khôi phục `response-policy.toml` và restart response worker. Không ảnh hưởng Filebeat → ES, rule NDR cũ hay response cũ.
 
 ## 10. Giới hạn
 
@@ -273,5 +281,5 @@ Thứ tự: tạo ML VM `.133` → Docker + repo → `/etc/ndr` (stream.toml/env
 - D6 chỉ thấy chuỗi execution primitive/SMB, chưa chứng minh lateral thành công; teammate không có script Zeek cho D6 nên baseline D6 là heuristic/rule, không phải `detect-*`.
 - Baseline so sánh phụ thuộc ngưỡng script teammate tại commit ghi trong manifest; teammate đổi ngưỡng thì phải replay/đánh giá lại.
 - D8 chưa có feedback analyst (chưa học trọng số); nhãn hiện chỉ từ run.json.
-- Alert DNS đã gộp có thể mang resolver làm `destination.ip`; playbook DNS vì vậy không block đích.
-- `budget_applied` trong `eval.json` ghi F yêu cầu, không phải alpha sau cap; dùng `budget_applied_per_level` khi cần ngân sách thực.
+- Alert DNS luôn `alert_only`; nếu bật C2 opt-in phải thêm resolver `10.77.0.30` vào `WHITELIST_IPS` trước, nếu không có thể chặn nhầm resolver.
+- `budget_applied` và `budget_applied_per_level` trong `eval.json` ghi **F yêu cầu**, không phải ngân sách hiệu lực sau cap `alpha`; không dùng để suy FP/ngày thực tế.
