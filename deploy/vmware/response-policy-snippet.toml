@@ -1,0 +1,67 @@
+# Playbook cho alert ML (ndr-ml-alerts) - them vao /etc/ndr/response-policy.toml
+# cua response worker tren ELK VM, KHONG thay the cac playbook hien co.
+#
+# `rule` la `kibana.alert.rule.rule_id` cua rule Kibana tuong ung; ML alert
+# duoc rule "ndr-ml-high-risk" bao, con cac rule theo kich ban (ndr-ml-*) la
+# ten ban giao de teammate tao them neu muon tach rieng tung kich ban.
+#
+# Luu y cho `cases_worker` cua teammate (response/cases_worker.py):
+#   - `ttl` phai trong 30..600, `max_age` trong 1..180 o ban snapshot feb2ed5;
+#     ban moi cho phep 300. Neu worker con gioi han 180, doi max_age = 180.
+#   - Voi `action = "BlockPeerIP"`, worker con doi `source_ip` (IPv4 co dinh)
+#     va `asset` co trong [assets.*]; bo sung theo inventory truoc khi bat.
+#   - `Isolate` khong doi `source_ip`; worker chon asset theo IP nguon.
+#   - Playbook dns-tunnel la alert-only (R53): direction = "none", khong block.
+#     Tuyet doi khong doi thanh destination: alert DNS gop co the mang resolver
+#     noi bo 10.77.0.30 lam destination.ip, block se gay su co DNS toan lab.
+#   - Voi c2, chi block dich khi destination.ip != "10.77.0.30"; response.py
+#     khong co allowlist theo IP dich nen nguoi van hanh phai kiem tra truoc
+#     hoac khong bat auto-block khi alert tro ve resolver.
+
+[playbooks.lan-scan]
+rule = "ndr-ml-lan-scan"
+status = "blocked"
+severity = "medium"
+direction = "source"
+action = "BlockPeerIP"
+ttl = 600
+max_age = 300
+
+[playbooks.bruteforce]
+rule = "ndr-ml-bruteforce"
+status = "blocked"
+severity = "high"
+direction = "source"
+action = "BlockPeerIP"
+ttl = 600
+max_age = 300
+
+[playbooks.c2]
+# destination = C2 server; KHONG block neu destination.ip = 10.77.0.30 (resolver).
+rule = "ndr-ml-c2-beaconing"
+status = "blocked"
+severity = "high"
+direction = "destination"
+action = "Isolate"
+ttl = 600
+max_age = 300
+
+[playbooks.lateral]
+rule = "ndr-ml-lateral"
+status = "blocked"
+severity = "high"
+direction = "source"
+action = "BlockPeerIP"
+ttl = 600
+max_age = 300
+
+[playbooks.dns-tunnel]
+# R53: alert/notify only. Khong block nguon va khong block dich (resolver
+# 10.77.0.30 co the la destination.ip cua alert DNS da gop).
+rule = "ndr-ml-dns-tunnel"
+status = "alert_only"
+severity = "high"
+direction = "none"
+action = "None"
+ttl = 600
+max_age = 300
