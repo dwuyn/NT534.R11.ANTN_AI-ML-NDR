@@ -653,6 +653,7 @@ class _StreamProcessor:
         self.detections = 0
         self.scoring_errors = 0
         self.skipped_rebuilt = 0
+        self.skipped_unconsumed = 0
         self._batch_dropped_late = 0
         self._pending_ends: deque[float] = deque()
         self._detector_scored: dict[str, float | None] = {
@@ -1252,17 +1253,40 @@ _REBUILD_VALIDATORS: dict[str, Callable[[dict[str, Any]], object | None]] = {
     "eve": parse_alert,
 }
 
+#: Families a detector can consume; ``other`` is the parking file and the
+#: ``eve`` family only contributes its alerts.
+_CONSUMED_FAMILIES: frozenset[str] = frozenset(LOG_FILES) - {"other"}
 
-def _raw_shape_ok(event: dict[str, Any]) -> bool:
-    """True when the document's family parser accepts this raw record."""
+_SHAPE_VALID = "valid"
+_SHAPE_UNCONSUMED = "unconsumed"
+_SHAPE_MALFORMED = "malformed"
 
-    validator = _REBUILD_VALIDATORS.get(log_type_of(event))
+
+def _classify_shape(event: dict[str, Any]) -> str:
+    """Classify a raw record for state ingestion.
+
+    ``valid`` records belong to a consumed family and pass its live parser.
+    ``unconsumed`` records are raw logs no detector reads — ``other`` Zeek
+    families and non-alert eve flows — so they are skipped silently and never
+    count against the rebuild page rule.  ``malformed`` records belong to a
+    consumed family but its parser rejects them; only those are shape
+    failures, and they are the ones that would poison scoring.
+    """
+
+    family = log_type_of(event)
+    if family not in _CONSUMED_FAMILIES:
+        return _SHAPE_UNCONSUMED
+    validator = _REBUILD_VALIDATORS.get(family)
     if validator is None:
-        return False
+        return _SHAPE_UNCONSUMED
     try:
-        return validator(event) is not None
+        record = validator(event)
     except (TypeError, ValueError):
-        return False
+        return _SHAPE_MALFORMED
+    if record is None:
+        # parse_notice/parse_alert return None for records no detector reads.
+        return _SHAPE_UNCONSUMED
+    return _SHAPE_VALID
 
 
 def _rebuild_events(
@@ -1273,10 +1297,12 @@ def _rebuild_events(
     Elasticsearch 9 disables fielddata on ``_id``, so pagination sorts on
     ``@timestamp`` with ``_shard_doc`` as the tiebreaker inside a
     point-in-time search.  Records are returned by timestamp; each document
-    must pass the parser of the log family it claims, and documents that fail
-    are skipped and counted.  A failed page keeps the pages already read
-    (``rebuild_ok`` is then ``False``), and so does a page that is mostly
-    unparsable — the symptom of querying ECS-shaped indices.
+    of a consumed log family must pass that family's live parser, and
+    documents that fail are skipped and counted.  Records no detector reads
+    (``other`` families, non-alert eve flows) are skipped without counting.  A
+    failed page keeps the pages already read (``rebuild_ok`` is then
+    ``False``), and so does a page mostly made of malformed consumed-family
+    documents — the symptom of querying ECS-shaped indices.
     """
 
     moment = time.time() if now is None else now
@@ -1370,9 +1396,14 @@ def _rebuild_events(
                     page_failed += 1
                     skipped_shape += 1
                     continue
-                if not _raw_shape_ok(event):
+                shape = _classify_shape(event)
+                if shape == _SHAPE_MALFORMED:
                     page_failed += 1
                     skipped_shape += 1
+                    continue
+                if shape != _SHAPE_VALID:
+                    # Raw logs no detector reads cost nothing; only malformed
+                    # records of a consumed family are counted.
                     continue
                 events.append(event)
             if page_failed * 2 > len(hits):
@@ -1438,6 +1469,7 @@ def _heartbeat(
         "lag_sec": None if max_ts is None else max(0.0, now - max_ts),
         "dropped_late": processor.dropped_late,
         "skipped_rebuilt": processor.skipped_rebuilt,
+        "skipped_unconsumed": processor.skipped_unconsumed,
         "scoring_errors": processor.scoring_errors,
         "evicted": processor.state.evicted,
         "batches": processor.batches,
@@ -1664,14 +1696,20 @@ def run_worker(
             logger.warning("dropping invalid queue entry: %s", exc)
             discard(value)
             return
-        if not _raw_shape_ok(event):
-            # A record no detector parser accepts would sit in the scratch
-            # run and make every later scoring pass raise, blocking the
-            # queue forever; drop it before it can poison state.
-            logger.warning(
-                "dropping queue entry no detector parser accepts: %r",
-                value[:120],
-            )
+        shape = _classify_shape(event)
+        if shape != _SHAPE_VALID:
+            # Unconsumed logs (other Zeek families, non-alert eve flows) are
+            # ordinary traffic: drop them quietly, counting them for health.
+            # A malformed record of a consumed family would sit in the
+            # scratch run and make every later scoring pass raise, blocking
+            # the queue forever, so it is dropped with a warning.
+            if shape == _SHAPE_MALFORMED:
+                logger.warning(
+                    "dropping queue entry its detector parser rejects: %r",
+                    value[:120],
+                )
+            else:
+                processor.skipped_unconsumed += 1
             discard(value)
             return
         status = processor.ingest(event)

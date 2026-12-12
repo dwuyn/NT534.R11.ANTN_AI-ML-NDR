@@ -583,6 +583,32 @@ def _raw_conn(index: int) -> dict:
     }
 
 
+def _eve_flow(index: int) -> dict:
+    """A raw Suricata flow record: eve family, but no detector reads it."""
+
+    return {
+        "_source": {
+            "@timestamp": f"2026-12-12T10:00:{index:02d}Z",
+            "event_type": "flow",
+            "src_ip": "10.0.0.1",
+            "dest_ip": "10.0.0.2",
+            "flow": {"bytes_toserver": 100, "bytes_toclient": 200},
+        }
+    }
+
+
+def _other_log(index: int) -> dict:
+    """A raw Zeek log family no detector consumes (e.g. weird/x509)."""
+
+    return {
+        "_source": {
+            "@timestamp": f"2026-12-12T10:00:{index:02d}Z",
+            "weird": f"unexpected_{index}",
+            "src": "10.0.0.1",
+        }
+    }
+
+
 def _stub_rebuild_search(
     monkeypatch: pytest.MonkeyPatch, hits: list[dict]
 ) -> None:
@@ -651,6 +677,39 @@ def test_rebuild_keeps_raw_documents_from_a_mixed_page(
     assert [event["uid"] for event in events] == ["RAW-1", "RAW-3"]
 
 
+def test_rebuild_ignores_unconsumed_families_in_the_page_ratio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flow/non-alert eve/other logs are normal traffic, not shape failures."""
+
+    from ndr.stream.worker import _rebuild_events
+
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    page = (
+        [_eve_flow(index) for index in range(1, 7)]
+        + [_other_log(index) for index in range(7, 10)]
+        + [_raw_conn(1)]
+    )
+    _stub_rebuild_search(monkeypatch, page)
+
+    with caplog.at_level(logging.WARNING, logger="ndr.stream.worker"):
+        events, ok, skipped = _rebuild_events(
+            _rebuild_config(tmp_path, root),
+            now=datetime(2026, 12, 12, 10, 5, tzinfo=UTC).timestamp(),
+        )
+
+    assert ok is True
+    assert skipped == 0
+    assert [event["uid"] for event in events] == ["RAW-1"]
+    assert not any(
+        "rebuild_ok=false" in record.message for record in caplog.records
+    )
+
+
 def test_worker_scores_the_first_batch_after_an_ecs_shaped_rebuild(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -691,6 +750,111 @@ def test_worker_scores_the_first_batch_after_an_ecs_shaped_rebuild(
         "C1",
         "REPLAY",
     ]
+    assert [event.snapshot_id for event in sink.detections] == ["fs-1020"]
+
+    # The old deadlock showed up as ECS documents in the scratch run, where
+    # the next scoring pass could not parse them; prove the files parse.
+    from ndr.zeek import iter_conn_jsonl, iter_ssh_jsonl
+
+    run_dir = tmp_path / "work" / "scoring" / "runs" / "stream"
+    assert {record.uid for record in iter_conn_jsonl(run_dir / "conn.jsonl")} == {
+        "C1",
+        "REPLAY",
+    }
+    assert list(iter_ssh_jsonl(run_dir / "ssh.jsonl")) == []
+
+
+def test_live_guard_drops_a_malformed_conn_and_scores_the_next_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    monkeypatch.setattr(
+        "ndr.stream.worker.score_snapshots",
+        lambda detector, input_dir, model_dir, out_path: (
+            [_detection(MOMENT)] if detector == "D2" else []
+        ),
+    )
+    bad = json.dumps(_ecs_conn(1)["_source"])
+    entries = [
+        bad,
+        json.dumps(_conn(1000.0, "C1")),
+        json.dumps(_conn(1085.0, "C2")),
+    ]
+    stop = threading.Event()
+    client = FakeRedis(entries, stop)
+    sink = FakeSink()
+
+    with caplog.at_level(logging.WARNING, logger="ndr.stream.worker"):
+        run_worker(
+            _config(tmp_path, root),
+            stop=stop,
+            client=client,
+            sink=sink,
+            rebuild=lambda config: ([], True, 0),
+            max_batches=1,
+        )
+
+    assert bad in client.removed
+    assert [json.loads(value)["uid"] for value in client.removed[1:]] == [
+        "C1",
+        "C2",
+    ]
+    assert [event.snapshot_id for event in sink.detections] == ["fs-1020"]
+    assert sink.heartbeats[-1]["scoring_errors"] == 0
+    assert any(
+        "detector parser rejects" in record.message
+        for record in caplog.records
+    )
+    scratch = (
+        tmp_path / "work" / "scoring" / "runs" / "stream" / "conn.jsonl"
+    ).read_text(encoding="utf-8")
+    assert "ECS-1" in bad
+    assert "ECS-1" not in scratch
+
+
+def test_live_guard_drops_unconsumed_records_without_a_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    monkeypatch.setattr(
+        "ndr.stream.worker.score_snapshots",
+        lambda detector, input_dir, model_dir, out_path: (
+            [_detection(MOMENT)] if detector == "D2" else []
+        ),
+    )
+    entries = [
+        json.dumps(_eve_flow(1)["_source"]),
+        json.dumps(_other_log(2)["_source"]),
+        json.dumps(_conn(1000.0, "C1")),
+        json.dumps(_conn(1085.0, "C2")),
+    ]
+    stop = threading.Event()
+    client = FakeRedis(entries, stop)
+    sink = FakeSink()
+
+    with caplog.at_level(logging.WARNING, logger="ndr.stream.worker"):
+        run_worker(
+            _config(tmp_path, root),
+            stop=stop,
+            client=client,
+            sink=sink,
+            rebuild=lambda config: ([], True, 0),
+            max_batches=1,
+        )
+
+    assert sink.heartbeats[-1]["skipped_unconsumed"] == 2
+    assert not any(
+        "detector parser rejects" in record.message
+        for record in caplog.records
+    )
     assert [event.snapshot_id for event in sink.detections] == ["fs-1020"]
 
 
