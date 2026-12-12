@@ -34,6 +34,7 @@ LGBM_PARAMS: dict[str, Any] = {
     "min_child_samples": 5,
     "learning_rate": 0.05,
     "subsample": 0.8,
+    "subsample_freq": 1,
     "colsample_bytree": 0.8,
     "random_state": 13,
     "verbose": -1,
@@ -56,6 +57,12 @@ class LabDataset:
 def _merged_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     merged = dict(LGBM_PARAMS)
     if params is not None:
+        unknown = sorted(set(params) - set(LGBM_PARAMS))
+        if unknown:
+            raise ValueError(
+                "unsupported LightGBM parameter(s): "
+                f"{', '.join(unknown)}; only LGBM_PARAMS keys are accepted"
+            )
         merged.update(params)
     if merged["n_estimators"] > 100:
         raise ValueError(f"n_estimators must be <= 100, got {merged['n_estimators']}")
@@ -68,18 +75,34 @@ def _merged_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     return merged
 
 
-def fold_assignments(groups: Sequence[str], n_splits: int) -> list[int]:
+def fold_assignments(
+    groups: Sequence[str], n_splits: int, attack_groups: Sequence[str]
+) -> list[int]:
     """Assign every row to exactly one fold, keeping benign rows in every fold.
 
     Benign rows (group == ``benign``) are split into ``n_splits`` contiguous
-    chunks in the order they appear and dealt round-robin to the folds. Attack
-    variants are assigned whole by first appearance, cycling over the folds, so
-    no variant is ever split between two folds.
+    chunks in the order they appear and dealt round-robin to the folds.
+    ``attack_groups`` names the variants that contain at least one attack row;
+    only those are cycled over the folds, each assigned whole by first
+    appearance, so no variant is ever split between two folds. A non-benign
+    group missing from ``attack_groups`` is a mislabelled dataset and raises.
     """
 
     if n_splits < _MIN_SPLITS:
         raise ValueError(f"need at least {_MIN_SPLITS} folds, got {n_splits}")
     group_list = list(groups)
+    attack_set = set(attack_groups)
+    unlabelled = sorted(
+        {
+            group
+            for group in group_list
+            if group != BENIGN_GROUP and group not in attack_set
+        }
+    )
+    if unlabelled:
+        raise ValueError(
+            "non-benign groups without any attack row: " + ", ".join(unlabelled)
+        )
     benign_positions = [
         index for index, group in enumerate(group_list) if group == BENIGN_GROUP
     ]
@@ -141,7 +164,9 @@ def cross_validate_by_group(dataset: LabDataset) -> dict[str, float]:
             f"got {len(attack_variants)}: fewer than 2 usable folds"
         )
 
-    assignments = np.asarray(fold_assignments(dataset.groups, n_splits))
+    assignments = np.asarray(
+        fold_assignments(dataset.groups, n_splits, attack_variants)
+    )
     params = _merged_params(None)
     pr_aucs: list[float] = []
     recalls: list[float] = []
