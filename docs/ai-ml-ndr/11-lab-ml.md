@@ -1,7 +1,7 @@
 # ML trên lab thật (lab-v3) và stream worker
 
 > Ngày: 2026-12-12. Thiết kế: [`../superpowers/specs/2026-12-12-ml-lab-streaming-design.md`](../superpowers/specs/2026-12-12-ml-lab-streaming-design.md).
-> Thay lớp ML public ([`10-public-models.md`](./10-public-models.md)) trong giai đoạn này. Số liệu report điền từ `data/lab-v3/eval/eval.json` (Task 9) và `models-lab-v3/*/metadata.json`; chỗ chưa có số ghi `TBD(...)`.
+> Thay lớp ML public ([`10-public-models.md`](./10-public-models.md)) trong giai đoạn này. Số liệu report điền từ `data/lab-v3/eval/eval.json` và `models-lab-v3/*/metadata.json`; chỗ chưa có số ghi `TBD(...)`.
 
 ## 1. Mục tiêu và phạm vi
 
@@ -45,7 +45,7 @@ uv run ndr labgen replay --pcap <pcap> --labels <labels.json> \
 - `ndr-capture.service` chạy liên tục; `ndr-benign@<profile>.timer` kích hoạt 00:00 mỗi ngày (oneshot, có `RuntimeMaxSec`, bỏ action đã trễ); `ndr-daily.timer` chạy 01:10.
 - `lab/pve/daily.sh` (chạy lại bằng `--day YYYY-MM-DD`; `--dry-run` chỉ liệt kê pcap sẽ nén ở bước retention rồi thoát, không merge/replay): merge + replay mọi giờ đã đóng, dựng day manifest (mỗi máy LAN một run benign mỗi giờ, trừ giờ trùng attack của máy đó, cộng nhãn attack), `prepare_lab_v3`, **cắt benign theo host nguồn** (`id.orig_h`) để mỗi flow chỉ nằm trong một run benign và traffic attack chỉ nằm trong run của attacker, rồi `ndr dataset-qc`.
 - Run chuẩn bị nằm ở `/mnt/hdd-other/ndr-lab/runs/<ngày>/`; bản dùng để train/eval chép về `data/lab-v3/` (gitignore).
-- Retention: chỉ nén (zstd) pcap của **ngày trước đã replay đủ giờ + prepare + đã ghi QC**; giữ bản nén 48 h rồi xóa; không bao giờ nén ngày đang xử lý và không xóa khi replay lỗi. Dưới 25 GB trống thì bỏ qua merge ngày mới, capture vẫn chạy.
+- Retention (R62): chỉ nén (zstd/gzip, không đổi mtime) pcap của **ngày trước đã replay đủ giờ + prepare + QC sạch**. QC sạch nghĩa là chỉ có cờ cấu trúc của lab (`window_coverage`, `internal_gap`, `distinct_ts:eve`, `exact_duplicates:eve`, `duplicate_capture` — do cửa sổ benign một giờ cắt theo host, ngày thu lẻ và dòng flow Suricata dùng chung timestamp); cờ khác (vd `distinct_ts:conn`, `dns_split`, `attack_peer_contact`) giữ pcap nguyên để replay lại. Bản nén **giữ vô hạn, không xóa**. Không bao giờ nén ngày đang xử lý. Dưới 25 GB trống thì bỏ qua merge ngày mới, capture vẫn chạy.
 
 ## 3. Dữ liệu
 
@@ -82,7 +82,7 @@ Ngưỡng dưới đây là hằng số trong script teammate (`lab/pve/zeek-sit
 ### 3.3 Nhãn và split
 
 - Nhãn cửa sổ theo cặp tấn công + chồng lấn thời gian. Giờ benign của chính máy attacker/victim trùng attack bị bỏ (margin 5 phút); máy khác vẫn giữ giờ đó. Cửa sổ của cùng attacker nhưng khác đích trong lúc run chạy bị loại khỏi metric.
-- Ngày lab tính theo **UTC** (khớp lịch labgen), không theo timezone host.
+- **Ranh giới ngày**: thu (timer, `--day`, tên pcap, manifest) theo ngày **local +07**; `lab-train`/`lab-eval` gán ngày của run bằng **date UTC của `start_ts`** (`eval_lab._run_day`), và run benign bắt đầu tại local midnight nên rơi vào date UTC hôm trước (local D → UTC D-1). Vì vậy split/report tính theo UTC và **phải thu hết ngày 2026-12-19 local**: lượt 01:10 ngày 19 mới xử lý ngày local 18 (ngày thu cuối).
 - Lịch 7 ngày: ngày 1–2 train (benign + attack train), ngày 3–5 calibration (chỉ benign), ngày 6–7 report (benign + biến thể giữ riêng).
 - `configs/lab-v3-splits.json` là nguồn duy nhất gán biến thể → `train|report`, chốt trước khi chạy. Report không dùng cho bất kỳ lựa chọn feature/model/ngưỡng nào.
 - D5 report chỉ có biến thể né ngưỡng `beacon_https`; recall biến thể thường của D5 không đo trên ngày report (giới hạn, §10).
@@ -145,7 +145,7 @@ Chỉ giữ thành phần có giám sát khi đạt **cả ba** (đánh giá sau
 2. Trên biến thể giữ riêng (ngày 6–7), ở **cùng FP/ngày**: recall cao hơn script Zeek và heuristic, không chỉ cao hơn nhờ volume.
 3. Ablation bỏ feature lưu lượng không làm mất lợi thế.
 
-Không đạt → detector chạy Isolation Forest + lớp 0, ghi rõ trong model card và báo cáo. Số probe ROC-AUC và ablation: xem `docs/ai-ml-ndr/audits/lab-v3.md` (Task 16b điền).
+Không đạt → detector chạy Isolation Forest + lớp 0, ghi rõ trong model card và báo cáo. Số probe ROC-AUC và ablation: xem `docs/ai-ml-ndr/audits/lab-v3.md`.
 
 ## 6. `ndr stream`
 
@@ -181,16 +181,16 @@ Zeek/Suricata (sensor) → Filebeat#2 (disk queue, raw fields)
 
 ### 6.3 Kiểm tra khi nạp model
 
-Worker chỉ chạy khi: mọi file model có trong `SHA256SUMS` và hash khớp; `metadata.feature_set_version` bằng hằng số code của detector; `calibration_source == "target"`. Sai → dừng, không chấm điểm. Model lab (`lab`) được copy sang ML VM, sau đó `ndr recalibrate` **trên ML VM** bằng benign VMware đã thu, rồi mới start worker.
+Worker chỉ chạy khi: mọi file model có trong `SHA256SUMS` và hash khớp; `metadata.feature_set_version` bằng hằng số code của detector; `calibration_source == "target"`. Sai → dừng, không chấm điểm. Bundle `models-lab-v3/` (kèm `SHA256SUMS`) được copy sang ML VM và verify sums, sau đó `ndr recalibrate` **trên ML VM** bằng benign VMware đã thu, rồi mới start worker. Đây là đường duy nhất; `models-public/` đã bị bump feature-set version nên `recalibrate` từ chối.
 
 ## 7. D8 — gộp tín hiệu
 
 - Gộp detection ML + notice Zeek + alert Suricata trong cửa sổ 30 phút theo entity; risk 0–100 bằng trọng số cố định (`ndr/risk/engine.py`); rule-only và ML cùng nhóm thì gộp, rule-only không có ML thì nhóm theo kịch bản suy từ `rule.id/name`.
 - Identity nhóm = toàn bộ entity; rule-only nhận shape entity của detector kịch bản (scan/brute/lateral/malware `{src_ip}`; beacon cặp; DNS host+domain). `alert_id` ổn định theo nhóm đang mở.
-- Destination của rule seed giữ trong `evidence.rule_dst_ips`/`rule_dst_ports`; `alert_doc` điền `destination.ip/port` từ đó khi entity không có đích (ví dụ port scan).
-- Document `ndr-ml-alerts` (ECS-ish) chứa các trường `ndr-response` dùng: `source.ip`, `destination.ip`, `destination.port`, `network.transport`, `ndr.risk`, `ndr.level`, `ndr.scenario`, `ndr.evidence`, `mitre.tactic/technique`, `response.recommended/auto_action/approval_required`, `alert.{id,status,first_seen,last_seen,count}`, `rule.id`.
-- Kibana Detection Engine lọc `ndr.risk >= 60`: rule tổng `ndr-ml-high-risk` cộng **bốn** rule theo kịch bản (`ndr-ml-lan-scan`, `ndr-ml-bruteforce`, `ndr-ml-c2-beaconing`, `ndr-ml-lateral`). Mặc định rule mang tag `ndr-alert-only` và **không có playbook active**, nên `ndr-response` kết thúc `alert_only` (Kibana + Cases), không block/isolate. Không có playbook DNS tunnel; alert DNS luôn `alert_only`.
-- Blocking là **opt-in**: dùng `deploy/vmware/response-policy-optin.toml` (ví dụ active), điền `source_ip` + `asset` theo inventory và gắn tag `ndr-auto-block` (chặn nguồn) hoặc `ndr-auto-block-dst` (block đích C2). Với C2 phải thêm resolver `10.77.0.30` vào `WHITELIST_IPS` của `response.py` trước khi bật; không giữ đồng thời entry alert-only và blocking của cùng `rule`; giữ `max_age = 180` với bản `cases_worker` feb2ed5.
+- Destination của rule seed giữ trong `evidence.rule_dst_ips`/`rule_dst_ports`; `rule_seed` chỉ đặt `dst_ip` (không có `dst_port`), nên `alert_doc` điền `destination.ip` từ đó khi entity không có đích (ví dụ port scan), còn `destination.port` chỉ có khi ML entity mang `dst_port`.
+- Document `ndr-ml-alerts` (ECS-ish) chứa các trường `ndr-response` dùng: `source.ip`, `destination.ip`, `destination.port` (chỉ khi entity có), `network.transport`, `ndr.risk`, `ndr.level`, `ndr.scenario`, `ndr.evidence`, `mitre.tactic/technique`, `response.recommended/auto_action/approval_required`, `alert.{id,status,first_seen,last_seen,count}`, `rule.id`, `event.ingested` (mốc `timestamp_override` của rule Kibana).
+- Kibana Detection Engine lọc `ndr.risk >= 60` với **một** chế độ: rule tổng `ndr-ml-high-risk`, **hoặc** bốn rule theo kịch bản (`ndr-ml-lan-scan`, `ndr-ml-bruteforce`, `ndr-ml-c2-beaconing`, `ndr-ml-lateral`) khi cần playbook opt-in khớp `rule_id` — không tạo đồng thời cả hai (alert nhân đôi). Rule đặt `timestamp_override = event.ingested`. Mặc định rule mang tag `ndr-alert-only` và **không có playbook active**, nên `ndr-response` kết thúc `alert_only` (Kibana + Cases), không block/isolate. Không có playbook DNS tunnel; alert DNS luôn `alert_only`. Heartbeat là rule Kibana Alerting `.index-threshold` `count < 1` / 5 phút trên `ndr-ml-health` (`deploy/vmware/kibana-rule-ndr-ml-health.json`).
+- Blocking là **opt-in**: dùng `deploy/vmware/response-policy-optin.toml` (ví dụ active), điền theo inventory và gắn tag đúng: WAN chặn nguồn (`ndr-auto-block`, `direction = source`); LAN endpoint `alert_only` + `asset` inventory, **không `direction`** (`ndr-alert-only`); C2 `Isolate` `direction = destination`, **không `source_ip`** (`ndr-auto-block-dst`). Resolver VMware `192.168.85.2` đã nằm trong `WHITELIST_IPS`; chỉ lab PVE mới thêm `10.77.0.30` trước khi bật C2. Không giữ đồng thời entry alert-only và blocking của cùng `rule`; giữ `max_age = 180` với bản `cases_worker` feb2ed5.
 
 ## 8. Đánh giá
 
@@ -221,7 +221,7 @@ uv run ndr lab-eval --runs data/lab-v3 --models models-lab-v3 --compare \
 
 ### 8.2 Kết quả report
 
-Bảng tổng hợp theo nhánh, điền từ `eval.json` (Task 16b); recall theo run (Wilson CI), FP/ngày alert-level (Poisson CI), MTTD là trung vị giây trên run phát hiện.
+Bảng tổng hợp theo nhánh, điền từ `eval.json`; recall theo run (Wilson CI), FP/ngày alert-level (Poisson CI), MTTD là trung vị giây trên run phát hiện.
 
 | Nhánh | Recall plain | Recall evasive | FP/ngày | MTTD |
 |---|---|---|---|---|
@@ -264,9 +264,10 @@ Bộ `deploy/vmware/` (không sửa repo teammate):
 | `filebeat-ndr-ml.yml` | Filebeat#2: raw Zeek + `eve.json`, registry/queue riêng |
 | `docker-compose.yml` | Redis (`appendonly`, loopback) + worker image |
 | `stream.example.toml` | cấu hình worker (Redis, ES, model root, batch/lateness/horizon); biến `NDR_*` đặt trong `/etc/ndr/stream.env` |
-| `kibana-rule-ndr-ml.json` | payload rule `ndr-ml-high-risk` (`ndr.risk >= 60`, tag `ndr-alert-only`); runbook tạo thêm bốn rule theo kịch bản |
+| `kibana-rule-ndr-ml.json` | payload rule `ndr-ml-high-risk` (`ndr.risk >= 60`, `timestamp_override: event.ingested`, tag `ndr-alert-only`); runbook dùng rule tổng **hoặc** bốn rule theo kịch bản, không cả hai |
+| `kibana-rule-ndr-ml-health.json` | rule Kibana Alerting `.index-threshold`: `ndr-ml-health` mất heartbeat > 5 phút |
 | `response-policy-snippet.toml` | tham khảo alert-only, toàn bộ comment; **không append mặc định** |
-| `response-policy-optin.toml` | ví dụ blocking active (opt-in): điền `source_ip`/`asset`, tag `ndr-auto-block`/`ndr-auto-block-dst`, C2 thêm `10.77.0.30` vào `WHITELIST_IPS` |
+| `response-policy-optin.toml` | ví dụ blocking active (opt-in): WAN `ndr-auto-block`, LAN endpoint `alert_only` không `direction`, C2 `Isolate` không `source_ip` |
 | `runbook.md` | thứ tự cài, smoke check, rollback |
 
 Thứ tự: tạo ML VM `.133` → Docker + repo → `/etc/ndr` (stream.toml/env, CA) → build image → **benign ≥ 3 ngày + `ndr recalibrate` trên ML VM** → Redis + worker → Filebeat#2 → import Kibana rule (mặc định alert-only) → smoke (`ndr-ml-*` indices, heartbeat < 60 s, `rebuild_ok=true`) → đo FP/ngày trên benign không dùng recalibrate + ngày tấn công bằng runner Kali. Chỉ bật blocking sau khi chọn entry từ `response-policy-optin.toml`, điền placeholder và gắn tag.
@@ -281,5 +282,5 @@ Thứ tự: tạo ML VM `.133` → Docker + repo → `/etc/ndr` (stream.toml/env
 - D6 chỉ thấy chuỗi execution primitive/SMB, chưa chứng minh lateral thành công; teammate không có script Zeek cho D6 nên baseline D6 là heuristic/rule, không phải `detect-*`.
 - Baseline so sánh phụ thuộc ngưỡng script teammate tại commit ghi trong manifest; teammate đổi ngưỡng thì phải replay/đánh giá lại.
 - D8 chưa có feedback analyst (chưa học trọng số); nhãn hiện chỉ từ run.json.
-- Alert DNS luôn `alert_only`; nếu bật C2 opt-in phải thêm resolver `10.77.0.30` vào `WHITELIST_IPS` trước, nếu không có thể chặn nhầm resolver.
+- Alert DNS luôn `alert_only`; resolver VMware `192.168.85.2` đã nằm trong `WHITELIST_IPS`, chỉ lab PVE mới phải thêm `10.77.0.30` trước khi bật C2, nếu không có thể chặn nhầm resolver.
 - `budget_applied` và `budget_applied_per_level` trong `eval.json` ghi **F yêu cầu**, không phải ngân sách hiệu lực sau cap `alpha`; không dùng để suy FP/ngày thực tế.

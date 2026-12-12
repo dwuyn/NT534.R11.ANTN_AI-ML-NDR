@@ -11,6 +11,7 @@
   "interval": "1m",
   "from": "now-5m",
   "throttle": "1m",
+  "timestamp_override": "event.ingested",
   "enabled": true,
   "max_signals": 100,
   "author": ["NDR lab"],

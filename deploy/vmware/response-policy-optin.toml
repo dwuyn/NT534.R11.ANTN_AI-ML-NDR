@@ -22,10 +22,11 @@
 #   2. Dien `source_ip` co dinh theo inventory va `asset` co trong
 #      [assets.*] (asset phai cho phep action).
 #   3. Gan tag dung nhu tren vao rule Kibana tuong ung.
-#   4. Voi c2: them `10.77.0.30` vao WHITELIST_IPS cua response.py truoc khi
-#      bat. `decide_dst` co ton trong WHITELIST_IPS/NETS
-#      (response.py:57-76,138); thieu muc nay thi resolver noi bo co the bi
-#      chan khi alert DNS/C2 gop mang no lam destination.ip.
+#   4. Voi c2: resolver VMware 192.168.85.2 da nam trong WHITELIST_IPS cua
+#      response.py, khong phai them. Chi lab PVE moi them resolver lab
+#      `10.77.0.30` vao WHITELIST_IPS truoc khi bat. `decide_dst` co ton trong
+#      WHITELIST_IPS/NETS (response.py:57-76,138); thieu muc nay thi resolver
+#      noi bo co the bi chan khi alert DNS/C2 gop mang no lam destination.ip.
 #   5. Giu `max_age = 180` (cases_worker ban feb2ed5 chi chap nhan 1..180) va
 #      restart ndr-response + ndr-cases sau khi sua policy.
 #
@@ -63,8 +64,9 @@ ttl = 600
 max_age = 180
 
 [playbooks.c2-block]
-# Block dich (C2/exfil server). Bat buoc them 10.77.0.30 vao WHITELIST_IPS
-# truoc khi bat; tag ndr-auto-block-dst phai co tren rule Kibana.
+# Block dich (C2/exfil server). Resolver VMware 192.168.85.2 da co trong
+# WHITELIST_IPS; chi lab PVE moi them 10.77.0.30 truoc khi bat. Tag
+# ndr-auto-block-dst phai co tren rule Kibana.
 rule = "ndr-ml-c2-beaconing"
 status = "blocked"
 severity = "high"

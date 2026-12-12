@@ -1,0 +1,22 @@
+{
+  "name": "NDR - ML heartbeat missing",
+  "description": "Bao khi ndr-ml-health khong co document nao trong 5 phut (worker mat heartbeat, spec §6). Rule Kibana Alerting .index-threshold, khong phai Detection Engine.",
+  "rule_type_id": ".index-threshold",
+  "consumer": "alerts",
+  "schedule": {
+    "interval": "1m"
+  },
+  "params": {
+    "index": ["ndr-ml-health"],
+    "timeField": "@timestamp",
+    "aggType": "count",
+    "groupBy": "all",
+    "timeWindowSize": 5,
+    "timeWindowUnit": "m",
+    "thresholdComparator": "<",
+    "threshold": [1]
+  },
+  "actions": [],
+  "tags": ["ndr-ml", "health"],
+  "enabled": true
+}
