@@ -295,7 +295,7 @@ def test_lab_train_skips_empty_calibration_windows(tmp_path: Path) -> None:
         "anomaly": 200,
         "scan": 200,
         "brute": 200,
-        "beacon": 300,
+        "beacon": 200,
         "dns": 200,
     }
     for name, entry in summary["models"].items():

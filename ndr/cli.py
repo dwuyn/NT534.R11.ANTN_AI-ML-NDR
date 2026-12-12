@@ -24,6 +24,7 @@ from ndr.dns.score import score_dns
 from ndr.dns.train import train_dns
 from ndr.elk import ElkConfig, export_alerts
 from ndr.lab import (
+    LAB_RESOLVERS,
     load_lab_manifest,
     prepare_lab_runs,
     run_lab_eval,
@@ -583,6 +584,7 @@ def _cmd_lab_train(args: argparse.Namespace) -> int:
         splits_path=Path(args.splits),
         out_dir=Path(args.out),
         seed=args.seed,
+        resolvers=tuple(args.resolvers),
     )
     print(json.dumps(manifest, indent=2, sort_keys=True))
     return 0
@@ -947,8 +949,9 @@ def _cmd_recalibrate(args: argparse.Namespace) -> int:
                 "model": metadata.model_name,
                 "threshold": metadata.threshold,
                 "calibration": metadata.calibration,
-                "calibration_source": metadata.training.get(
-                    "calibration_source"
+                "calibration_source": (
+                    metadata.calibration_source
+                    or metadata.training.get("calibration_source")
                 ),
                 "calibration_runs": metadata.training.get(
                     "calibration_runs", []
@@ -1277,6 +1280,15 @@ def _build_parser() -> argparse.ArgumentParser:
     lab_train.add_argument("--splits", default="configs/lab-splits.json")
     lab_train.add_argument("--out", default="models-lab")
     lab_train.add_argument("--seed", type=int, default=42)
+    lab_train.add_argument(
+        "--resolvers",
+        nargs="*",
+        default=sorted(LAB_RESOLVERS),
+        help=(
+            "DNS resolver/forwarder sources excluded from D7 entities "
+            f"(default: {' '.join(sorted(LAB_RESOLVERS))})"
+        ),
+    )
     lab_train.set_defaults(func=_cmd_lab_train)
 
     lab_eval = subparsers.add_parser(

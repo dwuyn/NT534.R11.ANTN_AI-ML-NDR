@@ -62,6 +62,13 @@ def test_load_valid_manifest_sorted(tmp_path: Path) -> None:
             _item("brute", "brute_force", expected=["D3"]),
             _item("beacon", "c2_beaconing", expected=["D5"]),
             _item("dns", "dns_tunneling", expected=["D7"]),
+            _item(
+                "lateral",
+                "lateral_movement",
+                start=12.0,
+                end=22.0,
+                expected=["D6"],
+            ),
         ],
     )
 
@@ -72,6 +79,7 @@ def test_load_valid_manifest_sorted(tmp_path: Path) -> None:
         "beacon",
         "brute",
         "dns",
+        "lateral",
         "scan-late",
     ]
     assert runs[0].kind == "benign"
@@ -92,10 +100,6 @@ def test_load_valid_manifest_sorted(tmp_path: Path) -> None:
         ),
         (
             _item("malware", "malware_download", expected=["D1"]),
-            "unsupported lab attack scenario",
-        ),
-        (
-            _item("lateral", "lateral_movement", expected=["D1"]),
             "unsupported lab attack scenario",
         ),
         (

@@ -31,11 +31,28 @@ from ndr.dataqc import qc_run
 from ndr.features.calibration import (
     BenignCalibrator,
     InsufficientBenignWindows,
+    calibrate_benign,
     zero_window_floor,
 )
 from ndr.features.layer0 import Layer0Index
 from ndr.features.windows import MIN_EVENTS, WINDOW_HOP_SECONDS, WINDOW_SECONDS
 from ndr.splits import observed_days
+from ndr.two_component import (
+    CALIBRATION_IFOREST_FILE,
+    CALIBRATION_SUPERVISED_FILE,
+    COMPONENTS,
+    IFOREST_FILE,
+    IFOREST_MODEL_NAME,
+    SUPERVISED_MODEL_NAME,
+    calibration_guard,
+    detector_features,
+    feature_matrix,
+    fit_iforest,
+    has_two_component,
+    iforest_raw_scores,
+    snapshots_for_run,
+    supervised_raw_scores,
+)
 
 MODEL_NAMES = {
     "anomaly_iforest": "D1",
@@ -111,6 +128,22 @@ def _check_contract(metadata: ModelMetadata, detector: str) -> None:
         raise ValueError(
             f"model {detector} feature list differs from {detector} features; "
             "refusing to recalibrate a mismatched scorer"
+        )
+
+
+def _check_two_component_contract(metadata: ModelMetadata, detector: str) -> None:
+    version, _ = _expected_contract(detector)
+    if metadata.feature_set_version != version:
+        raise ValueError(
+            f"model {detector} feature_set_version "
+            f"{metadata.feature_set_version!r} != current {version!r}; "
+            "refusing to recalibrate a mismatched scorer"
+        )
+    expected = list(detector_features(detector))
+    if list(metadata.features) != expected:
+        raise ValueError(
+            f"model {detector} feature list differs from its full lab "
+            "feature vector; refusing to recalibrate a mismatched scorer"
         )
 
 
@@ -195,6 +228,8 @@ def _write_metadata(
     old_model: Path,
     budget: float,
     windows: int,
+    *,
+    iforest_runs: Sequence[GroundTruthRun] | None = None,
 ) -> ModelMetadata:
     training = dict(metadata.training)
     training["previous_calibration_source"] = training.get(
@@ -205,6 +240,8 @@ def _write_metadata(
     )
     training["calibration_source"] = "target"
     training["calibration_runs"] = [run.run_id for run in runs]
+    if iforest_runs is not None:
+        training["iforest_runs"] = [run.run_id for run in iforest_runs]
     training["calibration_windows"] = windows
     training["fp_budget_per_day"] = float(budget)
     training["recalibrated_from"] = str(old_model)
@@ -217,7 +254,11 @@ def _write_metadata(
         training["allowlist"] = allowlist
     updated = ModelMetadata.model_validate(
         metadata.model_copy(
-            update={"training": training, "created_at": datetime.now(UTC)}
+            update={
+                "training": training,
+                "calibration_source": "target",
+                "created_at": datetime.now(UTC),
+            }
         ).model_dump()
     )
     (out_dir / "metadata.json").write_text(
@@ -708,6 +749,109 @@ def _recalibrate_d7(
     return metadata, len(snapshots)
 
 
+def _recalibrate_two_component(
+    out_dir: Path,
+    runs: Sequence[tuple[GroundTruthRun, Path]],
+    metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    """Refit the target Isolation Forest and both conformal calibrators.
+
+    Spec §5.3 splits the target benign runs: the first third (sorted by
+    ``run_id``) refits the Isolation Forest, the remainder calibrates the
+    supervised and forest components on disjoint traffic. Fewer than two
+    target runs cannot provide both sides and is refused.
+    """
+
+    if len(runs) < 2:
+        raise ValueError(
+            "two-component recalibration needs >= 2 target benign runs: "
+            "the first third refits the Isolation Forest and the rest "
+            "calibrates the p-values"
+        )
+    detector = _detector(metadata)
+    features = list(detector_features(detector))
+    split_at = max(1, len(runs) // 3)
+    iforest_runs = list(runs[:split_at])
+    calibration_runs = list(runs[split_at:])
+
+    forest_snapshots: list = []
+    for _, run_dir in iforest_runs:
+        forest_snapshots.extend(
+            snapshots_for_run(detector, out_dir, run_dir, metadata)
+        )
+    if not forest_snapshots:
+        raise InsufficientBenignWindows(
+            detector, zero_window_floor(COMPONENTS), 0
+        )
+
+    calibration_snapshots: list = []
+    for _, run_dir in calibration_runs:
+        calibration_snapshots.extend(
+            snapshots_for_run(detector, out_dir, run_dir, metadata)
+        )
+    guard = calibration_guard(detector)
+    eligible = (
+        calibration_snapshots
+        if guard is None
+        else [
+            snapshot
+            for snapshot in calibration_snapshots
+            if guard(snapshot.features)
+        ]
+    )
+    if not eligible:
+        raise InsufficientBenignWindows(
+            detector, zero_window_floor(COMPONENTS), len(calibration_snapshots)
+        )
+
+    iforest = fit_iforest(feature_matrix(forest_snapshots, features))
+    joblib.dump(iforest, out_dir / IFOREST_FILE)
+    supervised = joblib.load(out_dir / "supervised.joblib")
+
+    matrix = feature_matrix(eligible, features)
+    run_records = [run for run, _ in calibration_runs]
+    calibrator_supervised, threshold = calibrate_benign(
+        supervised_raw_scores(supervised, matrix),
+        run_records,
+        f"{detector}-{SUPERVISED_MODEL_NAME}",
+        budget,
+        components=COMPONENTS,
+    )
+    calibrator_iforest, _ = calibrate_benign(
+        iforest_raw_scores(iforest, matrix),
+        run_records,
+        f"{detector}-{IFOREST_MODEL_NAME}",
+        budget,
+        components=COMPONENTS,
+    )
+    calibrator_supervised.save(out_dir / CALIBRATION_SUPERVISED_FILE)
+    calibrator_iforest.save(out_dir / CALIBRATION_IFOREST_FILE)
+
+    alpha = calibrator_supervised.summary(budget)["alpha"]
+    calibration = {
+        "m": float(COMPONENTS),
+        "alpha": float(alpha),
+        "benign_windows": float(len(calibration_snapshots)),
+    }
+    if guard is not None:
+        calibration["guard_eligible_windows"] = float(len(eligible))
+    training = dict(metadata.training)
+    training["iforest_runs"] = [run.run_id for run, _ in iforest_runs]
+    training["iforest_windows"] = len(forest_snapshots)
+    training["calibration_windows"] = len(eligible)
+    if guard is not None:
+        training["calibration_guard_windows"] = len(eligible)
+    updated = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": calibration,
+            "training": training,
+        }
+    )
+    return updated, len(eligible)
+
+
 _REFIT = {
     "D1": _recalibrate_d1,
     "D2": _recalibrate_d2,
@@ -736,7 +880,11 @@ def recalibrate_model(
         metadata_path.read_text(encoding="utf-8")
     )
     detector = _detector(metadata)
-    _check_contract(metadata, detector)
+    two_component = has_two_component(model)
+    if two_component:
+        _check_two_component_contract(metadata, detector)
+    else:
+        _check_contract(metadata, detector)
 
     runs = _load_target_runs(run_dirs)
     budget = float(
@@ -758,6 +906,21 @@ def recalibrate_model(
 
     shutil.copytree(model, out)
     try:
+        if two_component:
+            updated, windows = _recalibrate_two_component(
+                out, runs, metadata, budget
+            )
+            split_at = max(1, len(runs) // 3)
+            return _write_metadata(
+                out,
+                updated,
+                detector,
+                [run for run, _ in runs[split_at:]],
+                model,
+                budget,
+                windows,
+                iforest_runs=[run for run, _ in runs[:split_at]],
+            )
         updated, windows = _REFIT[detector](
             out, runs, metadata, budget
         )

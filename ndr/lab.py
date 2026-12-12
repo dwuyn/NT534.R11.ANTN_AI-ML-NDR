@@ -4,28 +4,39 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import joblib
 import json
 import math
 import re
 import shutil
 import subprocess
+from functools import partial
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
+import numpy as np
+
 from ndr.anomaly.score import score
 from ndr.anomaly.train import train
 from ndr.beacon.score import score_beacon
-from ndr.beacon.train import train_beacon
+from ndr.beacon.train import BEACON_SCORER_HEURISTIC, train_beacon
 from ndr.brute.score import score_brute
 from ndr.brute.train import train_brute
 from ndr.contracts import GroundTruthRun, ModelMetadata
 from ndr.dns.score import score_dns
-from ndr.dns.train import train_dns
+from ndr.dns.train import train_dns_heuristic
 from ndr.evaluation import detection_matches_run, evaluate
-from ndr.features.calibration import InsufficientBenignWindows
+from ndr.features.calibration import (
+    InsufficientBenignWindows,
+    calibrate_benign,
+    zero_window_floor,
+)
+from ndr.lab_models import BENIGN_GROUP, LabDataset, train_supervised
+from ndr.lateral.score import score_lateral
+from ndr.lateral.train import train_lateral
 from ndr.reporting.model_card import write_model_card
 from ndr.risk.engine import (
     build_alerts,
@@ -36,7 +47,26 @@ from ndr.risk.engine import (
 from ndr.risk.report import build_risk_report
 from ndr.scan.score import score_scan
 from ndr.scan.train import train_scan
-from ndr.splits import RunSplit, load_runs, load_splits
+from ndr.splits import RunSplit, benign_runs, load_runs, load_splits
+from ndr.two_component import (
+    COMPONENTS,
+    CALIBRATION_IFOREST_FILE,
+    CALIBRATION_SUPERVISED_FILE,
+    IFOREST_FILE,
+    IFOREST_MODEL_NAME,
+    SUPERVISED_FILE,
+    SUPERVISED_MODEL_NAME,
+    TWO_COMPONENT_SCORER,
+    calibration_guard,
+    detector_features,
+    feature_matrix,
+    fit_iforest,
+    has_two_component,
+    iforest_raw_scores,
+    score_two_component,
+    snapshots_for_run,
+    supervised_raw_scores,
+)
 
 LAB_LOG_TYPES = (
     "conn",
@@ -69,29 +99,30 @@ LAB_LOG_FILENAMES = {
     "eve": ("eve.json", "eve.json.gz"),
 }
 LAB_ATTACK_SCENARIOS = frozenset(
-    {"port_scan", "brute_force", "c2_beaconing", "dns_tunneling"}
+    {
+        "port_scan",
+        "brute_force",
+        "c2_beaconing",
+        "lateral_movement",
+        "dns_tunneling",
+    }
 )
-LAB_SUPPORTED_DETECTORS = frozenset({"D1", "D2", "D3", "D5", "D7"})
+LAB_SUPPORTED_DETECTORS = frozenset({"D1", "D2", "D3", "D5", "D6", "D7"})
 LAB_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 LAB_MODEL_DIRS = {
     "D1": "anomaly",
     "D2": "scan",
     "D3": "brute",
     "D5": "beacon",
+    "D6": "lateral",
     "D7": "dns",
-}
-LAB_TRAINERS = {
-    "D1": train,
-    "D2": train_scan,
-    "D3": train_brute,
-    "D5": train_beacon,
-    "D7": train_dns,
 }
 LAB_SCORERS = {
     "D1": score,
     "D2": score_scan,
     "D3": score_brute,
     "D5": score_beacon,
+    "D6": score_lateral,
     "D7": score_dns,
 }
 LAB_RUN_FILENAMES = {
@@ -99,9 +130,12 @@ LAB_RUN_FILENAMES = {
     "D2": "conn.jsonl",
     "D3": "ssh.jsonl",
     "D5": "conn.jsonl",
+    "D6": "smb_mapping.jsonl",
     "D7": "dns.jsonl",
 }
-LAB_SEEDED_DETECTORS = frozenset({"D1", "D5", "D7"})
+LAB_TWO_COMPONENT_DETECTORS = frozenset({"D2", "D3", "D5", "D6", "D7"})
+LAB_RESOLVERS = frozenset({"10.77.0.30"})
+LAB_FP_BUDGET_PER_DAY = 1.0
 
 
 def load_lab_manifest(path: Path) -> list[GroundTruthRun]:
@@ -136,7 +170,7 @@ def load_lab_manifest(path: Path) -> list[GroundTruthRun]:
         if run.kind == "attack" and run.scenario not in LAB_ATTACK_SCENARIOS:
             raise ValueError(
                 f"{run.run_id}: unsupported lab attack scenario "
-                f"{run.scenario!r}; D4/D6 are out of lab scope"
+                f"{run.scenario!r}; D4 is out of lab scope"
             )
         for detector in run.expected_detection:
             if detector not in LAB_SUPPORTED_DETECTORS:
@@ -346,15 +380,16 @@ def _git_commit() -> str:
 
 
 def _require_lab_splits(splits: Mapping[str, RunSplit]) -> None:
-    expected = set(LAB_MODEL_DIRS)
-    if set(splits) == expected:
-        return
-    missing = sorted(expected - set(splits))
-    extra = sorted(set(splits) - expected)
-    raise ValueError(
-        "lab split manifest must define exactly "
-        f"{sorted(expected)}; missing {missing}, unexpected {extra}"
-    )
+    """Reject unknown detectors; a manifest may omit detectors it cannot run."""
+
+    extra = sorted(set(splits) - set(LAB_MODEL_DIRS))
+    if extra:
+        raise ValueError(
+            "lab split manifest names unknown detectors "
+            f"{extra}; expected a subset of {sorted(LAB_MODEL_DIRS)}"
+        )
+    if not splits:
+        raise ValueError("lab split manifest must define at least one detector")
 
 
 def _write_sha256sums(out_dir: Path) -> None:
@@ -395,13 +430,276 @@ def train_or_skip(
     }
 
 
+def _train_baseline(
+    detector: str,
+    split: RunSplit,
+    out_dir: Path,
+    seed: int,
+    fp_budget_per_day: float,
+    resolvers: Collection[str],
+) -> ModelMetadata:
+    """Build the detector profile and legacy artifacts the lab model reuses."""
+
+    if detector == "D2":
+        return train_scan(
+            split, out_dir, fp_budget_per_day=fp_budget_per_day
+        )
+    if detector == "D3":
+        return train_brute(
+            split, out_dir, fp_budget_per_day=fp_budget_per_day
+        )
+    if detector == "D5":
+        # The lab path fits its own supervised/iforest pair below; the D5
+        # heuristic trainer only builds the baseline and level metadata.
+        return train_beacon(
+            split,
+            out_dir,
+            seed=seed,
+            fp_budget_per_day=fp_budget_per_day,
+            scorer=BEACON_SCORER_HEURISTIC,
+        )
+    if detector == "D6":
+        return train_lateral(
+            split,
+            out_dir,
+            seed=seed,
+            fp_budget_per_day=fp_budget_per_day,
+        )
+    if detector == "D7":
+        return train_dns_heuristic(
+            split,
+            out_dir,
+            fp_budget_per_day=fp_budget_per_day,
+            resolvers=resolvers,
+        )
+    raise ValueError(f"detector {detector!r} has no two-component baseline trainer")
+
+
+def _lab_rows(
+    detector: str,
+    split: RunSplit,
+    out_dir: Path,
+    features: Sequence[str],
+) -> tuple[LabDataset, list[GroundTruthRun], list[GroundTruthRun]]:
+    """Assemble train rows in event-time order with attack variant groups."""
+
+    metadata = ModelMetadata.model_validate_json(
+        (out_dir / "metadata.json").read_text(encoding="utf-8")
+    )
+    runs = load_runs(split.train, LAB_RUN_FILENAMES[detector])
+    benign = [(run, path) for run, path in runs if run.kind == "benign"]
+    attacks = [
+        (run, path)
+        for run, path in runs
+        if run.kind == "attack"
+        and (
+            detector in run.expected_detection
+            or (not run.expected_detection and run.scenario != "benign")
+        )
+    ]
+    if not benign:
+        raise InsufficientBenignWindows(detector, 1, 0)
+    if not attacks:
+        raise ValueError(
+            f"{detector}: train split has no labelled attack runs; "
+            "the supervised component needs both classes"
+        )
+
+    ordered = sorted(benign + attacks, key=lambda item: (item[0].start_ts, item[0].run_id))
+    matrix_rows: list[list[float]] = []
+    labels: list[int] = []
+    groups: list[str] = []
+    for run, data_path in ordered:
+        snapshots = snapshots_for_run(
+            detector, out_dir, data_path.parent, metadata
+        )
+        for snapshot in snapshots:
+            label = (
+                1
+                if run.kind == "attack"
+                and snapshot.entity.src_ip == run.attacker_ip
+                else 0
+            )
+            group = run.variant if label == 1 else BENIGN_GROUP
+            if label == 1 and group == BENIGN_GROUP:
+                raise ValueError(
+                    f"{run.run_id}: attack windows must carry a variant "
+                    "group, not 'benign'"
+                )
+            matrix_rows.append([snapshot.features[name] for name in features])
+            labels.append(label)
+            groups.append(group)
+    if not any(label == 1 for label in labels):
+        raise ValueError(
+            f"{detector}: no attack window belongs to an attack run's "
+            "attacker address; refusing a supervised model without positives"
+        )
+    if not any(label == 0 for label in labels):
+        raise InsufficientBenignWindows(detector, 2, 0)
+    dataset = LabDataset(
+        matrix=np.asarray(matrix_rows, dtype=float),
+        labels=np.asarray(labels, dtype=int),
+        groups=groups,
+        feature_names=list(features),
+    )
+    return dataset, [run for run, _ in benign], [run for run, _ in attacks]
+
+
+def _fit_two_component(
+    detector: str,
+    split: RunSplit,
+    out_dir: Path,
+    seed: int,
+    fp_budget_per_day: float,
+) -> ModelMetadata:
+    features = list(detector_features(detector))
+    dataset, benign_train, attack_train = _lab_rows(
+        detector, split, out_dir, features
+    )
+
+    benign_mask = dataset.labels == 0
+    iforest = fit_iforest(dataset.matrix[benign_mask])
+    supervised, metrics = train_supervised(dataset)
+
+    calibration_runs = benign_runs(
+        load_runs(split.calibration, LAB_RUN_FILENAMES[detector]),
+        "calibration",
+    )
+    metadata = ModelMetadata.model_validate_json(
+        (out_dir / "metadata.json").read_text(encoding="utf-8")
+    )
+    calibration_snapshots = []
+    for _, data_path in calibration_runs:
+        calibration_snapshots.extend(
+            snapshots_for_run(detector, out_dir, data_path.parent, metadata)
+        )
+    guard = calibration_guard(detector)
+    eligible = (
+        calibration_snapshots
+        if guard is None
+        else [snapshot for snapshot in calibration_snapshots if guard(snapshot.features)]
+    )
+    if not eligible:
+        raise InsufficientBenignWindows(
+            detector, zero_window_floor(COMPONENTS), len(calibration_snapshots)
+        )
+    matrix = feature_matrix(eligible, features)
+    run_records = [run for run, _ in calibration_runs]
+    calibrator_supervised, threshold = calibrate_benign(
+        supervised_raw_scores(supervised, matrix),
+        run_records,
+        f"{detector}-{SUPERVISED_MODEL_NAME}",
+        fp_budget_per_day,
+        components=COMPONENTS,
+    )
+    calibrator_iforest, _ = calibrate_benign(
+        iforest_raw_scores(iforest, matrix),
+        run_records,
+        f"{detector}-{IFOREST_MODEL_NAME}",
+        fp_budget_per_day,
+        components=COMPONENTS,
+    )
+
+    joblib.dump(supervised, out_dir / SUPERVISED_FILE)
+    joblib.dump(iforest, out_dir / IFOREST_FILE)
+    calibrator_supervised.save(out_dir / CALIBRATION_SUPERVISED_FILE)
+    calibrator_iforest.save(out_dir / CALIBRATION_IFOREST_FILE)
+
+    alpha = calibrator_supervised.summary(fp_budget_per_day)["alpha"]
+    calibration = {
+        "m": float(COMPONENTS),
+        "alpha": float(alpha),
+        "benign_windows": float(len(calibration_snapshots)),
+    }
+    if guard is not None:
+        calibration["guard_eligible_windows"] = float(len(eligible))
+    training = dict(metadata.training)
+    training.update(
+        {
+            "detector": detector,
+            "components": COMPONENTS,
+            "calibration_source": "lab",
+            "runs": [run.run_id for run in benign_train],
+            "attack_runs": [run.run_id for run in attack_train],
+            "iforest_runs": [run.run_id for run in benign_train],
+            "calibration_runs": [
+                run.run_id for run, _ in calibration_runs
+            ],
+            "calibration_windows": len(eligible),
+            "fp_budget_per_day": fp_budget_per_day,
+            "seed": seed,
+        }
+    )
+    if guard is not None:
+        training["calibration_guard_windows"] = len(eligible)
+    if detector == "D5":
+        from ndr.beacon.train import IFOREST_LEVEL
+
+        training["iforest_level"] = IFOREST_LEVEL
+    updated = metadata.model_copy(
+        update={
+            "created_at": datetime.now(UTC),
+            "features": features,
+            "scorer": TWO_COMPONENT_SCORER,
+            "calibration_source": "lab",
+            "threshold": float(threshold),
+            "calibration": calibration,
+            "training": training,
+            "metrics": {
+                **metadata.metrics,
+                "supervised_pr_auc": metrics["pr_auc"],
+            },
+        }
+    )
+    (out_dir / "metadata.json").write_text(
+        updated.model_dump_json(indent=2), encoding="utf-8"
+    )
+    return updated
+
+
+def train_lab_detector(
+    detector: str,
+    split: RunSplit,
+    out_dir: Path,
+    seed: int = 42,
+    fp_budget_per_day: float = LAB_FP_BUDGET_PER_DAY,
+    resolvers: Collection[str] = LAB_RESOLVERS,
+) -> ModelMetadata:
+    """Train one lab detector, including its two components for D2–D7.
+
+    D1 keeps the single Isolation Forest model. Every other detector first
+    builds its environment baseline through the existing trainer, then fits a
+    LightGBM supervised component and an Isolation Forest on the same full
+    feature vector and calibrates both on held-out benign windows (guard
+    eligible only for D5/D7).
+    """
+
+    out_dir = Path(out_dir)
+    if detector == "D1":
+        return train(split, out_dir, seed=seed)
+    if detector not in LAB_TWO_COMPONENT_DETECTORS:
+        raise ValueError(f"unsupported lab detector {detector!r}")
+    _train_baseline(
+        detector,
+        split,
+        out_dir,
+        seed,
+        fp_budget_per_day,
+        tuple(resolvers),
+    )
+    return _fit_two_component(
+        detector, split, out_dir, seed, fp_budget_per_day
+    )
+
+
 def train_lab_models(
     runs_root: Path,
     splits_path: Path,
     out_dir: Path,
     seed: int = 42,
+    resolvers: Collection[str] = LAB_RESOLVERS,
 ) -> dict:
-    """Train the five lab detectors from an explicit split manifest.
+    """Train the lab detectors present in an explicit split manifest.
 
     Writes ``MANIFEST.json`` (git commit, split hash, per-model scorer and
     calibration), one model card per trained detector, and ``SHA256SUMS`` for
@@ -420,15 +718,15 @@ def train_lab_models(
     commit = _git_commit()
     models: dict[str, dict] = {}
     for detector, model_name in LAB_MODEL_DIRS.items():
+        if detector not in splits:
+            continue
         model_dir = out_dir / model_name
-        kwargs: dict = {}
-        if detector in LAB_SEEDED_DETECTORS:
-            kwargs["seed"] = seed
         model, entry = train_or_skip(
             splits[detector],
             model_dir,
-            LAB_TRAINERS[detector],
-            **kwargs,
+            partial(train_lab_detector, detector),
+            seed=seed,
+            resolvers=tuple(resolvers),
         )
         if model is None:
             models[model_name] = {"detector": detector, **entry}
@@ -461,6 +759,8 @@ def _stage_report_runs(
 ) -> dict[str, Path]:
     staging: dict[str, Path] = {}
     for detector in LAB_MODEL_DIRS:
+        if detector not in splits:
+            continue
         stage = workdir / "report-runs" / detector
         stage.mkdir(parents=True, exist_ok=True)
         for run_dir in splits[detector].report:
@@ -472,6 +772,32 @@ def _stage_report_runs(
             destination.symlink_to(run_dir.resolve())
         staging[detector] = stage
     return staging
+
+
+def _score_lab_model(
+    detector: str,
+    model_dir: Path,
+    report_dirs: Sequence[Path],
+    staging_dir: Path,
+    out_path: Path,
+) -> list:
+    """Score a lab model, dispatching on the two-component layout."""
+
+    if not has_two_component(model_dir):
+        return LAB_SCORERS[detector](
+            input_dir=staging_dir,
+            model_dir=model_dir,
+            out_path=out_path,
+        )
+    snapshots = []
+    for run_dir in report_dirs:
+        snapshots.extend(snapshots_for_run(detector, model_dir, run_dir))
+    events = score_two_component(model_dir, snapshots)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(event.model_dump_json() + "\n")
+    return events
 
 
 def run_lab_eval(
@@ -526,6 +852,8 @@ def run_lab_eval(
     report_runs: dict[str, list[GroundTruthRun]] = {}
 
     for detector in LAB_MODEL_DIRS:
+        if detector not in splits:
+            continue
         report_dirs = splits[detector].report
         if not report_dirs:
             raise ValueError(f"split for {detector} has no report runs")
@@ -535,6 +863,8 @@ def run_lab_eval(
         ]
 
     for detector, model_name in LAB_MODEL_DIRS.items():
+        if detector not in splits:
+            continue
         model_dir = models_dir / model_name
         if not (model_dir / "metadata.json").is_file():
             reason = manifest_models.get(model_name, {}).get(
@@ -543,10 +873,12 @@ def run_lab_eval(
             skipped.append({"detector": detector, "reason": reason})
             continue
         runs = report_runs[detector]
-        events = LAB_SCORERS[detector](
-            input_dir=staging[detector],
-            model_dir=model_dir,
-            out_path=detections_dir / f"{model_name}.jsonl",
+        events = _score_lab_model(
+            detector,
+            model_dir,
+            splits[detector].report,
+            staging[detector],
+            detections_dir / f"{model_name}.jsonl",
         )
         alerts = build_alerts(events, enrichment)
         metrics = evaluate(alerts, events, runs)
