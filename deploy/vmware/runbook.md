@@ -24,8 +24,7 @@ kem rule Kibana va playbook response cho alert ML. Cac thanh phan dang chay
 ## 2. Cai Docker, lay repo
 
 ```bash
-sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-  git curl jq ca-certificates iptables-persistent
+sudo apt-get update && sudo apt-get install -y git curl jq ca-certificates
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER" && newgrp docker
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -119,8 +118,9 @@ benign cua mang dich; khong co duong nao bo qua buoc nay.
      # Suricata: gop MOI file xoay vong (ten tuy cau hinh; snapshot khong co
      # logrotate config). prepare_lab_runs tu loc theo cua so thoi gian va
      # dedup uid, nen dua ca file vao tung ngay la an toan.
-     for f in /var/log/suricata/eve.json /var/log/suricata/eve.json.1* \
-              /var/log/suricata/eve.json-*.gz; do
+     for f in /var/log/suricata/eve.json \
+              /var/log/suricata/eve.json.[0-9]* \
+              /var/log/suricata/eve.json-*; do
        [ -e "$f" ] || continue
        case "$f" in
          *.gz) zcat "$f" >> "$out/eve.json" ;;
@@ -246,17 +246,28 @@ dung IP MGMT va chan bang DOCKER-USER:
 1. `filebeat-ndr-ml.yml`: `hosts: ["192.168.230.133:6379"]`.
 2. `docker-compose.yml`: mapping redis thanh `"192.168.230.133:6379:6379"`,
    roi `docker compose up -d redis`.
-3. Bind dung IP MGMT va chan bang DOCKER-USER. Phai co `-i <mgmt_if>`:
+3. Chi tren sensor-host path: cai `iptables-persistent` de giu rule qua
+   reboot. Tren Ubuntu 24.04 goi nay xung dot voi ufw, nen chi cai khi dung
+   DOCKER-USER:
+
+   ```bash
+   sudo apt-get install -y iptables-persistent
+   ```
+
+4. Bind dung IP MGMT va chan bang DOCKER-USER. Phai co `-i <mgmt_if>`:
    thieu interface, br_netfilter dua traffic worker->redis qua chain FORWARD
    va rule DROP se cat luon compose network. Mot rule duy nhat, mien tru
    sensor:
 
    ```bash
    MGMT_IF=$(ip -o -4 addr show | awk '$4 ~ /^192\.168\.230\./ {print $2; exit}')
-   test -n "$MGMT_IF" || { echo "khong tim thay interface MGMT"; exit 1; }
-   sudo iptables -I DOCKER-USER -i "$MGMT_IF" ! -s 192.168.230.130 \
-     -p tcp --dport 6379 -j DROP
-   sudo netfilter-persistent save   # iptables-persistent da cai o muc 2
+   if [ -z "$MGMT_IF" ]; then
+     echo "khong tim thay interface MGMT, kiem tra 'ip addr' roi chay lai"
+   else
+     sudo iptables -I DOCKER-USER -i "$MGMT_IF" ! -s 192.168.230.130 \
+       -p tcp --dport 6379 -j DROP
+     sudo netfilter-persistent save
+   fi
    ```
 
    Ufw mot minh khong du: Docker publish truoc ufw va traffic vao container

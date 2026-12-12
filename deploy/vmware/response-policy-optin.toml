@@ -7,9 +7,10 @@
 #     source ngoai WHITELIST_IPS/NETS va trong BLOCKABLE_NETS (WAN).
 #   - LAN source (192.168.217.0/24 nam trong WHITELIST_NETS): pfSense luon
 #     tra alert_only, khong bao gio block o pf. Theo pattern `lan-scan` cua
-#     teammate: status "alert_only", source_ip LAN co dinh, asset trong
-#     [assets.*]; cases_worker cho endpoint (victim) chan IP do. Gan tag
-#     `ndr-alert-only` (hoac auto-block, decide() se fallback alert_only).
+#     teammate: status "alert_only", KHONG co direction (tag `ndr-alert-only`
+#     lam response.py tra direction = None), source_ip LAN co dinh, asset
+#     trong [assets.*]; cases_worker cho endpoint (victim) chan IP do. Gan
+#     tag `ndr-alert-only` (hoac auto-block, decide() se fallback alert_only).
 #   - c2 destination: action "Isolate", KHONG co source_ip; response.py
 #     block dich qua tag `ndr-auto-block-dst`. Isolate target la asset chon
 #     theo source_ip (may nhiem), nen khong dien asset neu muon auto.
@@ -45,7 +46,6 @@ max_age = 180
 rule = "ndr-ml-lan-scan"
 status = "alert_only"
 severity = "high"
-direction = "source"
 action = "BlockPeerIP"
 source_ip = "192.168.217.132"
 asset = "victim"
@@ -56,7 +56,6 @@ max_age = 180
 rule = "ndr-ml-lateral"
 status = "alert_only"
 severity = "high"
-direction = "source"
 action = "BlockPeerIP"
 source_ip = "192.168.217.132"
 asset = "victim"

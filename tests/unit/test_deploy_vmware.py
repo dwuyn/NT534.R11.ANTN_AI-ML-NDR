@@ -43,6 +43,12 @@ def _whitelisted(address: str) -> bool:
     return any(ip in net for net in _WHITELIST_NETS)
 
 
+# response.py: BLOCKABLE_NETS and the WAN infrastructure entries of
+# WHITELIST_IPS; an example source must be routable yet not one of these.
+_BLOCKABLE_NETS = (ipaddress.ip_network("192.168.85.0/24"),)
+_WHITELIST_IPS = {"192.168.85.1", "192.168.85.2", "192.168.85.87"}
+
+
 def test_filebeat_second_instance_targets_redis():
     config = _yaml("filebeat-ndr-ml.yml")
     # Default topology: Filebeat runs on the ML VM beside Redis.
@@ -202,15 +208,22 @@ def test_response_policy_optin_examples_pass_consumer_validation():
             kinds.add("destination")
             continue
 
-        assert playbook["direction"] == "source", name
         if playbook["status"] == "blocked":
-            # decide() only blocks sources outside WHITELIST_IPS/NETS.
+            # decide() only blocks sources inside BLOCKABLE_NETS and outside
+            # WHITELIST_IPS/NETS.
+            address = ipaddress.ip_address(playbook["source_ip"])
+            assert any(address in net for net in _BLOCKABLE_NETS), name
+            assert str(address) not in _WHITELIST_IPS, name
             assert not _whitelisted(playbook["source_ip"]), name
+            assert playbook["direction"] == "source", name
             kinds.add("wan")
         else:
             # LAN sources are whitelisted; the teammate's pattern is
-            # alert_only + endpoint inventory action.
+            # alert_only + endpoint inventory action, and response.py yields
+            # direction None from the ndr-alert-only tag, so the playbook
+            # must omit direction.
             assert playbook["status"] == "alert_only", name
+            assert "direction" not in playbook, name
             assert _whitelisted(playbook["source_ip"]), name
             assert playbook["asset"] in assets, name
             kinds.add("endpoint")
