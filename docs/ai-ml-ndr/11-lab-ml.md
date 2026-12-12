@@ -176,7 +176,7 @@ Zeek/Suricata (sensor) → Filebeat#2 (disk queue, raw fields)
 | ES lỗi | Spool JSONL trên đĩa, flush trước khi index batch sống; lỗi 4xx vĩnh viễn → `dead/`, không chặn hàng đợi |
 | Redis lỗi | Filebeat giữ disk queue; rule/response cũ không ảnh hưởng |
 | Scoring lỗi | Bỏ entry lỗi parse; lỗi scoring backoff **không** `LREM` |
-| Heartbeat | Mỗi 60 s vào `ndr-ml-health`: `events`, `records_per_sec`, `lag_sec`, `dropped_late`, `skipped_rebuilt`, `scoring_errors`, `evicted`, `batches`, `detections`, `spool_pending`, `dead_letters`, `model_versions`, `rebuilt_events`, `rebuild_ok` |
+| Heartbeat | Mỗi 60 s vào `ndr-ml-health`: `events`, `records_per_sec`, `lag_sec`, `dropped_late`, `skipped_rebuilt`, `skipped_unconsumed`, `scoring_errors`, `evicted`, `batches`, `detections`, `spool_pending`, `dead_letters`, `model_versions`, `rebuilt_events`, `rebuild_ok`, `rebuild_skipped_shape` |
 | Chi phí | ~1.3 s / 6 000 record cho batch 1 h horizon (`tests/integration/test_stream_parity.py::test_score_cost_at_a_one_hour_horizon`; số đo test, không phải lab) |
 
 ### 6.3 Kiểm tra khi nạp model
