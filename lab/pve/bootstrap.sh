@@ -204,19 +204,32 @@ create_ct 210 ndr-client1 10.77.0.11 512 1 hdd-main:8
 create_ct 211 ndr-client2 10.77.0.12 512 1 hdd-main:8
 create_ct 212 ndr-client3 10.77.0.13 512 1 hdd-main:8
 
-# iodine/dnscat2 need /dev/net/tun inside the client containers (LXC does not
-# pass it through by default).
+# iodine/dnscat2 need /dev/net/tun inside every tunnel endpoint: the clients
+# run the tunnel clients and CT 201 runs the tunnel servers (iodined,
+# dnscat2-server), so the server needs TUN too. LXC does not pass it through
+# by default.
 ensure_tun() {
-    local id=$1
-    grep -q "c 10:200 rwm" "/etc/pve/lxc/$id.conf" || \
+    local id=$1 changed=0
+    [ -f "/etc/pve/lxc/$id.conf" ] || {
+        echo "container $id does not exist; cannot enable TUN" >&2
+        return 1
+    }
+    grep -q "c 10:200 rwm" "/etc/pve/lxc/$id.conf" || {
         echo "lxc.cgroup2.devices.allow: c 10:200 rwm" >> "/etc/pve/lxc/$id.conf"
-    grep -q "lxc.mount.entry: /dev/net/tun" "/etc/pve/lxc/$id.conf" || \
+        changed=1
+    }
+    grep -q "lxc.mount.entry: /dev/net/tun" "/etc/pve/lxc/$id.conf" || {
         echo "lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file,optional" >> "/etc/pve/lxc/$id.conf"
-    if [ -n "$(pct status "$id" 2>/dev/null | grep -o running || true)" ]; then
+        changed=1
+    }
+    # Only restart when the config actually changed: a plain bootstrap re-run
+    # must not interrupt in-flight collection inside the containers.
+    if [ "$changed" -eq 1 ] &&
+        pct status "$id" 2>/dev/null | grep -q running; then
         pct reboot "$id" >/dev/null 2>&1 || true
     fi
 }
-for id in 210 211 212; do
+for id in 201 210 211 212; do
     ensure_tun "$id"
 done
 
@@ -251,6 +264,15 @@ for id in 200 201 202 210 211 212 220; do
 done
 for id in 200 201 202 210 211 212 220; do
     wait_ct "$id"
+done
+
+# TUN is mounted at container start: check it before provisioning so a bad
+# LXC config fails here rather than on the first iodine/dnscat2 run.
+for id in 201 210 211 212; do
+    if ! pct exec "$id" -- test -e /dev/net/tun; then
+        echo "container $id has no /dev/net/tun; iodine/dnscat2 would fail" >&2
+        exit 1
+    fi
 done
 
 # --------------------------------------------------------------------------
