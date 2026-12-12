@@ -255,43 +255,48 @@ def _server_port(run: AttackRun) -> int | None:
     return None
 
 
-def _serialise_server_runs(
-    runs: list[AttackRun], day_start: float
+def _schedule_day(
+    runs: list[AttackRun], day_start: float, seed: int
 ) -> list[AttackRun]:
-    """Lay runs that share a CT 201 listener port end to end.
+    """Lay every run on one non-overlapping timeline inside working hours.
 
-    Each D7 variant binds UDP 53 for its authoritative server; the two plain
-    C2 beacons share TCP 8080. Overlapping those would make the second
-    listener fail to bind, so each port's runs are packed inside working
-    hours instead of trusting independent random starts.
+    The runner executes a day sequentially, so overlap makes later runs start
+    late and be skipped once they are more than 15 minutes past their planned
+    start. Runs are packed end to end from a seeded start; a same-port
+    neighbour keeps the 30 s listener gap. A day whose load does not fit the
+    08:00-19:00 window raises instead of silently dropping runs.
     """
 
-    groups: dict[int, list[tuple[int, AttackRun]]] = {}
-    result: list[AttackRun | None] = [None] * len(runs)
-    for index, run in enumerate(runs):
-        port = _server_port(run)
-        if port is None:
-            result[index] = run
-        else:
-            groups.setdefault(port, []).append((index, run))
-
-    for port in sorted(groups):
-        group = sorted(groups[port], key=lambda item: item[1].start_ts)
-        total = sum(run.end_ts - run.start_ts for _, run in group)
-        total += SERVER_GAP * (len(group) - 1)
-        first = group[0][1].start_ts - day_start
-        offset = min(
-            max(first, BUSINESS[0]),
-            max(BUSINESS[0], BUSINESS[1] - total),
+    order = sorted(
+        runs, key=lambda run: (run.start_ts, run.detector, run.variant_id)
+    )
+    window = BUSINESS[1] - BUSINESS[0]
+    gaps = sum(
+        SERVER_GAP
+        for left, right in zip(order, order[1:])
+        if _server_port(left) is not None
+        and _server_port(left) == _server_port(right)
+    )
+    total = sum(run.end_ts - run.start_ts for run in order) + gaps
+    if total > window:
+        raise ValueError(
+            f"{len(order)} runs need {total:.0f}s but the working window is "
+            f"{window:.0f}s"
         )
-        start = day_start + offset
-        for index, run in group:
-            duration = run.end_ts - run.start_ts
-            result[index] = replace(
-                run, start_ts=start, end_ts=start + duration
-            )
-            start += duration + SERVER_GAP
-    return [run for run in result if run is not None]
+    rng = random.Random(f"{seed}:{day_start!r}:schedule")
+    cursor = day_start + BUSINESS[0] + rng.uniform(0.0, window - total)
+    scheduled: list[AttackRun] = []
+    for index, run in enumerate(order):
+        duration = run.end_ts - run.start_ts
+        scheduled.append(
+            replace(run, start_ts=cursor, end_ts=cursor + duration)
+        )
+        cursor += duration
+        if index + 1 < len(order):
+            port = _server_port(run)
+            if port is not None and port == _server_port(order[index + 1]):
+                cursor += SERVER_GAP
+    return scheduled
 
 
 def _run_rng(
@@ -330,9 +335,9 @@ def plan_attacks(*, split: str, day_start: float, seed: int) -> list[AttackRun]:
     The variant-to-split assignment comes from ``configs/lab-v3-splits.json``
     (``load_variant_splits``); calibration days carry no attacks. Each variant
     runs twice so the day's traffic is not a single sample, slow evasive
-    variants get a duration long enough for their emission gate, every run
-    starts inside working hours, and runs sharing a CT 201 listener port are
-    serialised.
+    variants get a duration long enough for their emission gate, and the whole
+    day is laid out as one non-overlapping timeline inside working hours so
+    the sequential runner never skips a run.
     """
 
     if split not in SPLITS:
@@ -378,10 +383,7 @@ def plan_attacks(*, split: str, day_start: float, seed: int) -> list[AttackRun]:
                         },
                     )
                 )
-    runs = _serialise_server_runs(runs, day_start)
-    return sorted(
-        runs, key=lambda run: (run.start_ts, run.detector, run.variant_id)
-    )
+    return _schedule_day(runs, day_start, seed)
 
 
 def _source_guest(run: AttackRun) -> LabGuest:

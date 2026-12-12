@@ -235,13 +235,14 @@ def build_lab_v3_split(
 ) -> dict[str, RunSplit]:
     """Build per-detector splits from a lab-v3 corpus and variant map.
 
-    Day 1 is the lab-local (+07) day of the corpus's first benign run. Benign
-    runs land in the section whose day range holds their lab day; attack runs
-    are routed by their variant's train/report mapping and must sit on a
-    matching attack day.
-    Calibration days stay attack-free. ``D1`` receives every run (it is scored
-    on all runs) while each other detector receives the attacks that name it in
-    ``expected_detection``.
+    Day 1 is the lab-local (+07) day of the earliest train attack run. The
+    train and report day sets come from the attack runs' lab days, exactly as
+    ``ndr.eval_lab`` derives them, and must match the configured ranges, so
+    benign runs can never shift the numbering (R64). Benign runs land in the
+    section holding their lab day; attack runs are routed by their variant's
+    train/report mapping. Calibration days stay attack-free. ``D1`` receives
+    every run (it is scored on all runs) while each other detector receives the
+    attacks that name it in ``expected_detection``.
     """
 
     runs_root = Path(runs_root)
@@ -258,12 +259,36 @@ def build_lab_v3_split(
         runs.append((record, manifest.parent))
     runs.sort(key=lambda item: (item[0].start_ts, item[0].run_id))
 
-    benign_days = [
-        _record_day(record) for record, _ in runs if record.kind == "benign"
-    ]
-    if not benign_days:
-        raise ValueError(f"{runs_root}: no benign runs to anchor day 1")
-    first_benign = min(benign_days)
+    variants = load_variant_map(variants_path)
+
+    # Train/report day sets come from the attack runs' lab days, the same way
+    # eval_lab derives them; benign runs never anchor or renumber the schedule.
+    attack_days: dict[date, str] = {}
+    for record, _ in runs:
+        if record.kind != "attack":
+            continue
+        mapped = variants.get(record.variant)
+        if mapped is None:
+            raise ValueError(
+                f"{record.run_id}: attack variant {record.variant!r} is not "
+                f"classified in {variants_path}"
+            )
+        day = _record_day(record)
+        previous = attack_days.get(day)
+        if previous is not None and previous != mapped:
+            raise ValueError(
+                f"attack day {day.isoformat()} mixes {previous} and {mapped} "
+                "variants"
+            )
+        attack_days[day] = mapped
+    train_dates = {
+        day for day, section in attack_days.items() if section == "train"
+    }
+    if not train_dates:
+        raise ValueError(
+            f"{runs_root}: no train attack runs to anchor collection day 1"
+        )
+    first_train = min(train_dates)
 
     section_days: dict[int, str] = {}
     for name, days in (
@@ -282,7 +307,33 @@ def build_lab_v3_split(
     if not section_days:
         raise ValueError("at least one day range is required")
 
-    variants = load_variant_map(variants_path)
+    def day_index(day: date) -> int:
+        return (day - first_train).days + 1
+
+    for day, section in sorted(attack_days.items()):
+        index = day_index(day)
+        configured = section_days.get(index)
+        if configured != section:
+            raise ValueError(
+                f"attack day {day.isoformat()} (day {index}) falls on a "
+                f"{configured or 'unconfigured'} day but its variant is "
+                f"mapped to {section}"
+            )
+    for section in ("train", "report"):
+        actual = {
+            day_index(day)
+            for day, mapped in attack_days.items()
+            if mapped == section
+        }
+        configured = {
+            day for day, name in section_days.items() if name == section
+        }
+        if actual != configured:
+            raise ValueError(
+                f"{section} attack days {sorted(actual)} do not match the "
+                f"configured {section} days {sorted(configured)}"
+            )
+
     attack_detectors = {
         detector
         for record, _ in runs
@@ -295,42 +346,22 @@ def build_lab_v3_split(
         for detector in detectors
     }
 
-    attack_sections: dict[str, str] = {}
     for record, run_dir in runs:
-        day = (_record_day(record) - first_benign).days + 1
-        section = section_days.get(day)
+        index = day_index(_record_day(record))
+        section = section_days.get(index)
         if section is None:
             raise ValueError(
-                f"{record.run_id}: UTC day {day} is outside the configured "
+                f"{record.run_id}: lab day {index} is outside the configured "
                 "train/calibration/report day ranges"
             )
         if record.kind == "benign":
             for detector in detectors:
                 routed[detector][section].append((record, run_dir))
             continue
-        if section == "calibration":
-            raise ValueError(
-                f"{record.run_id}: attack run falls on calibration day {day}; "
-                "calibration days must stay attack-free"
-            )
-        mapped = variants.get(record.variant)
-        if mapped is None:
-            raise ValueError(
-                f"{record.run_id}: attack variant {record.variant!r} is not "
-                f"classified in {variants_path}"
-            )
-        if mapped != section:
-            raise ValueError(
-                f"{record.run_id}: variant {record.variant!r} is mapped to "
-                f"{mapped} but the run falls on a {section} day ({day})"
-            )
         if not record.expected_detection:
             raise ValueError(
                 f"{record.run_id}: attack run names no expected_detection"
             )
-        if record.run_id in attack_sections:
-            raise ValueError(f"{record.run_id}: attack routed twice")
-        attack_sections[record.run_id] = section
         for detector in sorted({*record.expected_detection, "D1"}):
             routed[detector][section].append((record, run_dir))
 

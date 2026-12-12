@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -292,11 +292,33 @@ def _lab_v3_corpus(tmp_path: Path) -> tuple[Path, Path]:
     _write_run(
         root,
         run(
+            run_id="attack-nmap-2",
+            kind="attack",
+            variant="nmap_fast",
+            start="2026-12-02T10:00:00Z",
+            end="2026-12-02T10:10:00Z",
+            expected_detection=("D2",),
+        ),
+    )
+    _write_run(
+        root,
+        run(
             run_id="attack-beacon",
             kind="attack",
             variant="beacon_https",
             start="2026-12-06T10:00:00Z",
             end="2026-12-06T11:00:00Z",
+            expected_detection=("D5",),
+        ),
+    )
+    _write_run(
+        root,
+        run(
+            run_id="attack-beacon-2",
+            kind="attack",
+            variant="beacon_https",
+            start="2026-12-07T10:00:00Z",
+            end="2026-12-07T11:00:00Z",
             expected_detection=("D5",),
         ),
     )
@@ -329,6 +351,7 @@ def test_build_lab_v3_split_routes_benign_and_attacks_by_day(
         "benign-01",
         "attack-nmap",
         "benign-02",
+        "attack-nmap-2",
     ]
     assert _names(split["D1"].calibration) == [
         "benign-03",
@@ -339,11 +362,13 @@ def test_build_lab_v3_split_routes_benign_and_attacks_by_day(
         "benign-06",
         "attack-beacon",
         "benign-07",
+        "attack-beacon-2",
     ]
     assert _names(split["D2"].train) == [
         "benign-01",
         "attack-nmap",
         "benign-02",
+        "attack-nmap-2",
     ]
     assert _names(split["D2"].report) == ["benign-06", "benign-07"]
     assert _names(split["D5"].train) == ["benign-01", "benign-02"]
@@ -351,6 +376,7 @@ def test_build_lab_v3_split_routes_benign_and_attacks_by_day(
         "benign-06",
         "attack-beacon",
         "benign-07",
+        "attack-beacon-2",
     ]
     attack_names = [
         name
@@ -358,7 +384,12 @@ def test_build_lab_v3_split_routes_benign_and_attacks_by_day(
         for name in _names(getattr(split["D1"], section))
         if name.startswith("attack-")
     ]
-    assert sorted(attack_names) == ["attack-beacon", "attack-nmap"]
+    assert sorted(attack_names) == [
+        "attack-beacon",
+        "attack-beacon-2",
+        "attack-nmap",
+        "attack-nmap-2",
+    ]
     assert not [
         name
         for name in _names(split["D1"].calibration)
@@ -378,6 +409,7 @@ def test_build_lab_v3_split_round_trips_through_load_splits(
         "benign-06",
         "attack-beacon",
         "benign-07",
+        "attack-beacon-2",
     ]
     assert _names(loaded["D5"].calibration)[0] == "benign-03"
 
@@ -386,16 +418,16 @@ def test_build_lab_v3_split_rejects_attack_on_calibration_day(
     tmp_path: Path,
 ) -> None:
     root, variants = _lab_v3_corpus(tmp_path)
-    record = run(
-        run_id="attack-nmap",
-        kind="attack",
-        variant="nmap_fast",
-        start="2026-12-03T10:00:00Z",
-        end="2026-12-03T10:10:00Z",
-        expected_detection=("D2",),
-    )
-    (root / "attack-nmap" / "run.json").write_text(
-        record.model_dump_json(), encoding="utf-8"
+    _write_run(
+        root,
+        run(
+            run_id="attack-cal",
+            kind="attack",
+            variant="nmap_fast",
+            start="2026-12-03T10:00:00Z",
+            end="2026-12-03T10:10:00Z",
+            expected_detection=("D2",),
+        ),
     )
     with pytest.raises(ValueError, match="calibration day"):
         build_lab_v3_split(root, variants)
@@ -443,43 +475,99 @@ def test_build_lab_v3_split_rejects_runs_outside_the_day_ranges(
         build_lab_v3_split(root, variants)
 
 
-def test_build_lab_v3_split_uses_lab_local_days(tmp_path: Path) -> None:
+def test_build_lab_v3_split_matches_eval_day_numbering(
+    tmp_path: Path,
+) -> None:
+    from ndr.eval_lab import _run_day
+
     root = tmp_path / "corpus"
-    # Day 1 anchors on the first benign run's lab date (2026-12-11).
-    _write_run(
-        root,
-        run(
-            run_id="benign-01",
-            variant="daily",
-            start="2026-12-11T00:00:00+07:00",
-            end="2026-12-11T01:00:00+07:00",
-        ),
+    dates = [
+        date(2026, 12, 12) + timedelta(days=offset) for offset in range(7)
+    ]
+    for index, day in enumerate(dates, start=1):
+        # Local 00:30 is 17:30Z on the previous UTC day.
+        _write_run(
+            root,
+            run(
+                run_id=f"benign-{index:02d}",
+                variant="daily",
+                start=f"{day.isoformat()}T00:30:00+07:00",
+                end=f"{day.isoformat()}T01:30:00+07:00",
+            ),
+        )
+    attacks = (
+        ("attack-train-1", "nmap_fast", dates[0]),
+        ("attack-train-2", "nmap_fast", dates[1]),
+        ("attack-report-1", "beacon_https", dates[5]),
+        ("attack-report-2", "beacon_https", dates[6]),
     )
-    # 17:30Z on the 12th is local 00:30 on the 13th: lab day 3 -> calibration.
-    _write_run(
-        root,
-        run(
-            run_id="benign-03",
-            variant="daily",
-            start="2026-12-13T00:30:00+07:00",
-            end="2026-12-13T01:30:00+07:00",
-        ),
-    )
-    # Local 23:30 on the 12th is still lab day 2 -> train.
-    _write_run(
-        root,
-        run(
-            run_id="benign-02",
-            variant="daily",
-            start="2026-12-12T23:30:00+07:00",
-            end="2026-12-13T00:30:00+07:00",
-        ),
-    )
+    records = []
+    for run_id, variant, day in attacks:
+        record = run(
+            run_id=run_id,
+            kind="attack",
+            variant=variant,
+            start=f"{day.isoformat()}T10:00:00+07:00",
+            end=f"{day.isoformat()}T11:00:00+07:00",
+            expected_detection=("D2" if variant == "nmap_fast" else "D5",),
+        )
+        _write_run(root, record)
+        records.append(record)
     variants = tmp_path / "variants.json"
-    variants.write_text(json.dumps({"variants": {}}), encoding="utf-8")
+    variants.write_text(
+        json.dumps(
+            {
+                "variants": {
+                    "nmap_fast": "train",
+                    "beacon_https": "report",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     split = build_lab_v3_split(root, variants)
-    assert _names(split["D1"].train) == ["benign-01", "benign-02"]
-    assert _names(split["D1"].calibration) == ["benign-03"]
+
+    train_dates = {
+        _run_day(record)
+        for record in records
+        if record.variant == "nmap_fast"
+    }
+    report_dates = {
+        _run_day(record)
+        for record in records
+        if record.variant == "beacon_https"
+    }
+    assert train_dates == {dates[0], dates[1]}
+    assert report_dates == {dates[5], dates[6]}
+    name_dates = {
+        f"benign-{index:02d}": day
+        for index, day in enumerate(dates, start=1)
+    }
+    assert {
+        name_dates[path.name]
+        for path in split["D1"].train
+        if path.name.startswith("benign-")
+    } == train_dates
+    assert {
+        name_dates[path.name]
+        for path in split["D1"].report
+        if path.name.startswith("benign-")
+    } == report_dates
+    assert {
+        name_dates[path.name] for path in split["D1"].calibration
+    } == set(dates[2:5])
+    assert _names(split["D1"].train) == [
+        "benign-01",
+        "attack-train-1",
+        "benign-02",
+        "attack-train-2",
+    ]
+    assert _names(split["D1"].report) == [
+        "benign-06",
+        "attack-report-1",
+        "benign-07",
+        "attack-report-2",
+    ]
 
 
 def test_parse_day_ranges() -> None:
@@ -510,5 +598,10 @@ def test_split_v3_cli_writes_manifest(tmp_path: Path, capsys) -> None:
     assert code == 0
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert set(payload) == {"D1", "D2", "D5"}
-    assert payload["D2"]["train"] == ["benign-01", "attack-nmap", "benign-02"]
+    assert payload["D2"]["train"] == [
+        "benign-01",
+        "attack-nmap",
+        "benign-02",
+        "attack-nmap-2",
+    ]
     assert "wrote 3 detector splits" in capsys.readouterr().out

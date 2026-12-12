@@ -220,10 +220,10 @@ def test_slow_evasive_variants_clear_their_emission_gate():
         by_variant.setdefault(run.variant_id, []).append(run)
     for run in by_variant["beacon_jitter"]:
         assert run.end_ts - run.start_ts >= 10 * run.params["interval_sec"]
-        assert run.end_ts - run.start_ts == 6000
+        assert run.end_ts - run.start_ts == pytest.approx(6000)
     for run in by_variant["beacon_https"]:
         assert run.end_ts - run.start_ts >= 10 * run.params["interval_sec"]
-        assert run.end_ts - run.start_ts == 9000
+        assert run.end_ts - run.start_ts == pytest.approx(9000)
     for run in by_variant["dns_slow"]:
         assert run.end_ts - run.start_ts >= 20 * run.params["query_interval_sec"]
         assert run.end_ts - run.start_ts >= 600
@@ -263,6 +263,28 @@ def test_planner_differs_by_day_and_replays_the_same_day():
     assert shapes(day_one, 0.0) != shapes(day_two, 86_400.0)
 
 
+@pytest.mark.parametrize("split", ["train", "report"])
+@pytest.mark.parametrize("seed", [1, 5, 7, 9, 42])
+def test_planned_day_never_makes_the_runner_skip(split, seed):
+    for day_start in (0.0, 86_400.0, 1_000_000.0):
+        runs = plan_attacks(split=split, day_start=day_start, seed=seed)
+        now = day_start
+        skipped = 0
+        for run in runs:
+            if run.start_ts > now:
+                now = run.start_ts
+            elif now - run.start_ts > 15 * 60:
+                skipped += 1
+                continue
+            now += run.end_ts - run.start_ts
+        assert skipped == 0, (split, seed, day_start)
+        for left, right in zip(runs, runs[1:]):
+            assert right.start_ts >= left.end_ts
+        for run in runs:
+            assert 8 * 3600 <= run.start_ts - day_start
+            assert run.end_ts - day_start <= 19 * 3600 + 1e-6
+
+
 def test_planner_pairs_attacks_with_the_right_on_wire_peer():
     runs = plan_attacks(split="train", day_start=0.0, seed=5) + plan_attacks(
         split="report", day_start=0.0, seed=5
@@ -278,16 +300,12 @@ def test_planner_pairs_attacks_with_the_right_on_wire_peer():
             assert run.victim_ip == "10.77.0.10"
 
 
-def test_server_bound_runs_leave_a_safe_gap(tmp_path, monkeypatch):
-    mapping = {variant_id: "train" for variant_id in DEFAULT_VARIANT_SPLITS}
-    monkeypatch.setattr(
-        attacks,
-        "DEFAULT_SPLITS_PATH",
-        _write_splits(tmp_path / "all-train.json", mapping),
-    )
-    runs = plan_attacks(split="train", day_start=0.0, seed=5)
+@pytest.mark.parametrize(
+    ("split", "ports"), [("train", {8080, 53}), ("report", {8080, 8443, 53})]
+)
+def test_server_bound_runs_leave_a_safe_gap(split, ports):
     by_port: dict[int, list[attacks.AttackRun]] = {}
-    for run in runs:
+    for run in plan_attacks(split=split, day_start=0.0, seed=5):
         if run.detector == "D5":
             port = 8443 if run.variant_id == "beacon_https" else 8080
         elif run.detector == "D7":
@@ -295,7 +313,7 @@ def test_server_bound_runs_leave_a_safe_gap(tmp_path, monkeypatch):
         else:
             continue
         by_port.setdefault(port, []).append(run)
-    assert set(by_port) == {8080, 8443, 53}
+    assert set(by_port) == ports
     gaps: list[float] = []
     for group in by_port.values():
         group.sort(key=lambda run: run.start_ts)
