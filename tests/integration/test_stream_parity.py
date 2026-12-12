@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ from ndr.brute.train import train_brute
 from ndr.contracts import DetectionEvent, GroundTruthRun
 from ndr.dns.train import train_dns
 from ndr.elk import ElkConfig
+from ndr.lab import train_lab_detector
 from ndr.lateral.train import train_lateral
 from ndr.malware.train import train_malware
 from ndr.risk.engine import load_detections
@@ -41,7 +43,12 @@ from ndr.stream.worker import (
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.brute import generate_brute_corpus
 from ndr.synth.dns import generate_dns_corpus
-from ndr.synth.generate import D1_BENIGN_RUNS, generate
+from ndr.synth.generate import (
+    D1_BENIGN_RUNS,
+    generate,
+    make_conn_obj,
+    write_run,
+)
 from ndr.synth.lateral import generate_lateral_corpus
 from ndr.synth.malware import generate_malware_corpus
 from ndr.synth.scan import generate_scan_corpus
@@ -63,6 +70,7 @@ def _write_checksums(root: Path) -> None:
 def _mark_target_calibration(root: Path) -> None:
     for metadata_path in sorted(root.glob("*/metadata.json")):
         data = json.loads(metadata_path.read_text(encoding="utf-8"))
+        data["calibration_source"] = "target"
         training = data.setdefault("training", {})
         training["calibration_source"] = "target"
         metadata_path.write_text(json.dumps(data), encoding="utf-8")
@@ -143,6 +151,47 @@ def target_model_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="session")
 def target_models(target_model_root: Path) -> dict[str, Path]:
     return load_models(target_model_root)
+
+
+@pytest.fixture(scope="session")
+def two_component_root(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    """A deployment-shaped root holding the lab's D2/D5 two-component dirs.
+
+    The lab trains through :func:`ndr.lab.train_lab_detector`; this fixture
+    runs that same path on the synthetic corpora and then applies the target
+    calibration mark and checksums the worker guard requires, so the parity
+    comparison exercises the two-component scorer instead of the legacy
+    single-component one.
+    """
+
+    base = tmp_path_factory.mktemp("stream-parity-two-component")
+    corpora = base / "corpora"
+    root = base / "models"
+    root.mkdir()
+    generate_scan_corpus(out_dir=corpora / "d2", seed=7, benign_runs=8)
+    train_lab_detector(
+        "D2",
+        ordered_split(corpora / "d2"),
+        root / "scan",
+        fp_budget_per_day=SYNTH_FP_PER_DAY,
+    )
+    generate_beacon_corpus(out_dir=corpora / "d5", seed=7, benign_runs=8)
+    train_lab_detector(
+        "D5",
+        ordered_split(corpora / "d5"),
+        root / "beacon",
+        fp_budget_per_day=SYNTH_FP_PER_DAY,
+    )
+    _mark_target_calibration(root)
+    _write_checksums(root)
+    return root
+
+
+@pytest.fixture(scope="session")
+def two_component_models(two_component_root: Path) -> dict[str, Path]:
+    return load_models(two_component_root)
 
 
 def _conn(
@@ -415,6 +464,87 @@ def recorded_run(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _recorded_run(tmp_path_factory.mktemp("stream-parity-run"))
 
 
+#: D5's confirmed level is a 3 600 s window; the run must outlive one so the
+#: comparison covers both beacon levels, not just ``suspicion``.
+TWO_COMPONENT_RUN_SECONDS = 3_900.0
+
+
+def _two_component_run(base: Path) -> Path:
+    """Build one run carrying a D5 beacon and repeated D2 scan bursts.
+
+    A single host pair connects to the victim every 10 s for the whole run
+    (the shape the D5 attack corpus teaches), and a second host scans 120
+    distinct destinations and ports in each 600 s block.  The run therefore
+    closes scan windows and both beacon levels, which is what the parity
+    comparison needs from a two-component model root.
+    """
+
+    rng = random.Random(11)
+    beacon_src = "10.88.0.20"
+    scan_src = "10.88.0.21"
+    victim = "10.77.0.10"
+    events: list[dict] = []
+    timestamp = BASE_TS + 0.5
+    while timestamp < BASE_TS + TWO_COMPONENT_RUN_SECONDS:
+        events.append(
+            make_conn_obj(
+                timestamp,
+                beacon_src,
+                rng.randint(49152, 65535),
+                victim,
+                443,
+                "ssl",
+                0.2,
+                1200,
+                800,
+                2,
+                2,
+                "SF",
+            )
+        )
+        timestamp += 10.0
+    for window in range(0, int(TWO_COMPONENT_RUN_SECONDS), 600):
+        for index in range(120):
+            events.append(
+                make_conn_obj(
+                    BASE_TS + window + index * 0.5,
+                    scan_src,
+                    rng.randint(49152, 65535),
+                    f"10.77.0.{1 + index % 100}",
+                    1 + index,
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "S0",
+                )
+            )
+    ground_truth = GroundTruthRun(
+        run_id="two-component",
+        scenario="benign",
+        kind="benign",
+        variant="parity",
+        start_ts=datetime.fromtimestamp(BASE_TS, tz=UTC),
+        end_ts=datetime.fromtimestamp(
+            BASE_TS + TWO_COMPONENT_RUN_SECONDS, tz=UTC
+        ),
+        tool="parity",
+        notes="two-component parity run",
+    )
+    runs_dir = base / "runs"
+    write_run(runs_dir, "two-component", ground_truth, events)
+    return runs_dir
+
+
+@pytest.fixture(scope="session")
+def two_component_run(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _two_component_run(
+        tmp_path_factory.mktemp("stream-parity-two-component-run")
+    )
+
+
 def _recorded_events(runs_dir: Path) -> list[dict]:
     events: list[dict] = []
     for run_dir in sorted(runs_dir.glob("*/run.json")):
@@ -504,6 +634,43 @@ def test_batch_and_stream_agree(
 
     assert batch, "the fixture run must produce detections"
     assert sorted(map(_key, batch)) == sorted(map(_key, worker_events))
+
+
+def test_two_component_batch_and_stream_agree_on_d2_and_d5(
+    tmp_path: Path,
+    two_component_run: Path,
+    two_component_models: dict[str, Path],
+    two_component_root: Path,
+) -> None:
+    """The lab's two-component dirs must score identically in both paths.
+
+    ``run_infer`` dispatches D2 through the flat two-component pair and D5
+    through one pair per level; the worker uses the same seam, so the only
+    way the sets can differ is a batching/windowing bug.
+    """
+
+    run_infer(
+        two_component_run, tmp_path / "batch", two_component_models
+    )
+    batch = load_detections(tmp_path / "batch" / "detections")
+    worker_events = run_worker_in_process(
+        two_component_run,
+        two_component_models,
+        tmp_path / "stream",
+        model_root=two_component_root,
+    )
+
+    assert batch, "the two-component run must produce detections"
+    assert sorted(map(_key, batch)) == sorted(map(_key, worker_events))
+    scan = [event for event in batch if event.rule.id == "NDR-ML-SCAN-001"]
+    beacon = [
+        event for event in batch if event.rule.id == "NDR-ML-BEACON-001"
+    ]
+    assert scan, "the run must close at least one D2 window"
+    assert {_level(event) for event in beacon} == {
+        "suspicion",
+        "confirmed",
+    }
 
 
 def test_score_cost_at_a_one_hour_horizon(
