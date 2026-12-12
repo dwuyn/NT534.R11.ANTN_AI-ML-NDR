@@ -1,0 +1,46 @@
+# ML VM 192.168.230.133 - Redis (bus) + `ndr stream` worker.
+#
+# Redis chỉ publish ra loopback. Nếu Filebeat thứ hai chạy trên sensor .130,
+# đổi mapping thành "192.168.230.133:6379:6379" và giới hạn firewall MGMT
+# (xem runbook, mục "Redis và Filebeat thứ hai").
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ndr-ml:lab-v3
+    command: ["stream", "--config", "/etc/ndr/stream.toml"]
+    env_file:
+      - /etc/ndr/stream.env
+    environment:
+      # `NDR_ES_INDEX` là tên trong hợp đồng bàn giao; worker thực tế đọc
+      # `NDR_ES_INDEX_ALERTS` (StreamConfig), nên đặt cả hai cùng giá trị.
+      NDR_ES_INDEX: ndr-ml-alerts
+      NDR_ES_INDEX_ALERTS: ndr-ml-alerts
+      NDR_ES_INDEX_DETECTIONS: ndr-ml-detections
+      NDR_ES_INDEX_HEALTH: ndr-ml-health
+      NDR_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 6g
+          cpus: "3.0"
+    volumes:
+      - /etc/ndr:/etc/ndr:ro
+      - /opt/ndr/models:/models:ro
+      - /opt/ndr/state:/var/lib/ndr-stream
+
+volumes:
+  redis-data:

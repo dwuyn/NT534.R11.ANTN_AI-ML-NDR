@@ -1,0 +1,74 @@
+# OPT-IN blocking examples cho alert ML - KHONG duoc nap tu dong (R57/R58).
+#
+# Chon kieu theo NGUON tan cong (xem decide/decide_dst trong response.py):
+#
+#   - WAN source (vi du 192.168.85.128): pfSense block duoc => status
+#     "blocked", gan tag `ndr-auto-block` cho rule. decide() chi block khi
+#     source ngoai WHITELIST_IPS/NETS va trong BLOCKABLE_NETS (WAN).
+#   - LAN source (192.168.217.0/24 nam trong WHITELIST_NETS): pfSense luon
+#     tra alert_only, khong bao gio block o pf. Theo pattern `lan-scan` cua
+#     teammate: status "alert_only", KHONG co direction (tag `ndr-alert-only`
+#     lam response.py tra direction = None), source_ip LAN co dinh, asset
+#     trong [assets.*]; cases_worker cho endpoint (victim) chan IP do. Gan
+#     tag `ndr-alert-only` (hoac auto-block, decide() se fallback alert_only).
+#   - c2 destination: action "Isolate", KHONG co source_ip; response.py
+#     block dich qua tag `ndr-auto-block-dst`. Isolate target la asset chon
+#     theo source_ip (may nhiem), nen khong dien asset neu muon auto.
+#
+# Truoc khi dung:
+#   1. Copy DUNG entry can bat vao /etc/ndr/response-policy.toml. Khong
+#      append ca file neu policy da co entry trung `rule` (cases_worker tu
+#      choi rule trung), va khong giu dong thoi ban alert-only cung rule.
+#   2. Dien `source_ip` co dinh theo inventory va `asset` co trong
+#      [assets.*] (asset phai cho phep action).
+#   3. Gan tag dung nhu tren vao rule Kibana tuong ung.
+#   4. Voi c2: them `10.77.0.30` vao WHITELIST_IPS cua response.py truoc khi
+#      bat. `decide_dst` co ton trong WHITELIST_IPS/NETS
+#      (response.py:57-76,138); thieu muc nay thi resolver noi bo co the bi
+#      chan khi alert DNS/C2 gop mang no lam destination.ip.
+#   5. Giu `max_age = 180` (cases_worker ban feb2ed5 chi chap nhan 1..180) va
+#      restart ndr-response + ndr-cases sau khi sua policy.
+#
+# KHONG dung file nay cho dns_tunneling.
+
+[playbooks.bruteforce-wan]
+rule = "ndr-ml-bruteforce"
+status = "blocked"
+severity = "high"
+direction = "source"
+action = "BlockPeerIP"
+source_ip = "192.168.85.128"
+asset = "victim"
+ttl = 600
+max_age = 180
+
+[playbooks.lan-scan-endpoint]
+rule = "ndr-ml-lan-scan"
+status = "alert_only"
+severity = "high"
+action = "BlockPeerIP"
+source_ip = "192.168.217.132"
+asset = "victim"
+ttl = 600
+max_age = 180
+
+[playbooks.lateral-endpoint]
+rule = "ndr-ml-lateral"
+status = "alert_only"
+severity = "high"
+action = "BlockPeerIP"
+source_ip = "192.168.217.132"
+asset = "victim"
+ttl = 600
+max_age = 180
+
+[playbooks.c2-block]
+# Block dich (C2/exfil server). Bat buoc them 10.77.0.30 vao WHITELIST_IPS
+# truoc khi bat; tag ndr-auto-block-dst phai co tren rule Kibana.
+rule = "ndr-ml-c2-beaconing"
+status = "blocked"
+severity = "high"
+direction = "destination"
+action = "Isolate"
+ttl = 600
+max_age = 180

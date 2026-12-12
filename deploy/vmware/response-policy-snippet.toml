@@ -1,0 +1,95 @@
+# Playbook ML (ndr-ml-alerts) - KHONG co playbook nao duoc bat mac dinh (R57).
+#
+# Mac dinh: khong append gi ca. Alert ML van vao Kibana va Cases, nhung
+# response.py ket thuc alert_only, direction None, va cases_worker khong co
+# playbook nao de xep hang => khong block, khong isolate bat cu thu gi.
+# Rule Kibana mang tag `ndr-alert-only` (mot trong ba tag response.py fetch)
+# nen alert van duoc ghi case/notification.
+#
+# File nay chi chua vi du DA COMMENT de tham khao. Muon bat blocking, dung
+# `response-policy-optin.toml` (active examples) va lam du cac buoc trong do:
+# dien source_ip/asset, gan tag ndr-auto-block hoac ndr-auto-block-dst, va
+# them 10.77.0.30 vao WHITELIST_IPS truoc khi block dich.
+#
+# Vi du alert-only (khong block; chi de tham khao, khong bat):
+#
+# [playbooks.lan-scan]
+# rule = "ndr-ml-lan-scan"
+# status = "alert_only"
+# severity = "high"
+# action = "Isolate"
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.bruteforce]
+# rule = "ndr-ml-bruteforce"
+# status = "alert_only"
+# severity = "high"
+# action = "Isolate"
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.c2]
+# rule = "ndr-ml-c2-beaconing"
+# status = "alert_only"
+# severity = "high"
+# action = "Isolate"
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.lateral]
+# rule = "ndr-ml-lateral"
+# status = "alert_only"
+# severity = "high"
+# action = "Isolate"
+# ttl = 600
+# max_age = 180
+#
+# Vi du blocking (chi bat sau khi dien placeholder va gan tag):
+#
+# [playbooks.lan-scan-block]
+# rule = "ndr-ml-lan-scan"
+# status = "blocked"
+# severity = "high"
+# direction = "source"
+# action = "BlockPeerIP"
+# source_ip = "192.168.217.132"
+# asset = "victim"
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.bruteforce-block]
+# rule = "ndr-ml-bruteforce"
+# status = "blocked"
+# severity = "high"
+# direction = "source"
+# action = "BlockPeerIP"
+# source_ip = "192.168.217.132"
+# asset = "victim"
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.c2-block]
+# rule = "ndr-ml-c2-beaconing"
+# status = "blocked"
+# severity = "high"
+# direction = "destination"
+# action = "BlockPeerIP"
+# source_ip = "192.168.217.129"
+# asset = "victim"
+# ttl = 600
+# max_age = 180
+#
+# [playbooks.lateral-block]
+# rule = "ndr-ml-lateral"
+# status = "blocked"
+# severity = "high"
+# direction = "source"
+# action = "BlockPeerIP"
+# source_ip = "192.168.217.132"
+# asset = "victim"
+# ttl = 600
+# max_age = 180
+#
+# KHONG bao gio bat blocking cho dns_tunneling: alert DNS gop co the mang
+# resolver noi bo 10.77.0.30 lam destination.ip.
