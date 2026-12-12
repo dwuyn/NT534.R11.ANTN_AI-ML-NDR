@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import threading
+import time
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,6 +14,7 @@ import pytest
 from ndr.contracts import DetectionEvent, Entity, ModelInfo, Rarity, RuleInfo, Window
 from ndr.elk import ElkConfig
 from ndr.features.scan import SCAN_FEATURE_SET_VERSION
+from ndr.risk.engine import build_alerts
 from ndr.stream.worker import (
     LOG_TYPE_KEY,
     StreamConfig,
@@ -191,10 +195,11 @@ def _detection(end: float) -> DetectionEvent:
 
 
 class FakeRedis:
-    def __init__(self, entries: list[str], stop=None) -> None:
+    def __init__(self, entries: list[str], stop=None, timeline=None) -> None:
         self.entries = list(entries)
         self.removed: list[str] = []
         self.stop = stop
+        self.timeline = timeline
 
     def lmove(self, source: str, destination: str, *, timeout: float = 1.0):
         if not self.entries:
@@ -205,6 +210,8 @@ class FakeRedis:
 
     def lrem(self, key: str, count: int, value: str) -> int:
         self.removed.append(value)
+        if self.timeline is not None:
+            self.timeline.append(("lrem", value))
         return 1
 
     def close(self) -> None:
@@ -212,13 +219,14 @@ class FakeRedis:
 
 
 class FakeSink:
-    def __init__(self) -> None:
+    def __init__(self, timeline=None) -> None:
         self.calls: list[str] = []
         self.detections: list[DetectionEvent] = []
         self.alerts: list = []
         self.heartbeats: list[dict] = []
         self.spool_pending = 0
         self.dead_letters = 0
+        self.timeline = timeline
 
     def flush_spool(self) -> int:
         self.calls.append("flush_spool")
@@ -227,11 +235,17 @@ class FakeSink:
     def index_detections(self, events, *, level=None) -> int:
         self.calls.append("index_detections")
         self.detections.extend(events)
+        if self.timeline is not None:
+            self.timeline.append(
+                ("index", [event.snapshot_id for event in events])
+            )
         return len(events)
 
     def index_alerts(self, alerts) -> int:
         self.calls.append("index_alerts")
         self.alerts.extend(alerts)
+        if self.timeline is not None:
+            self.timeline.append(("alert", [a.alert_id for a in alerts]))
         return len(alerts)
 
     def heartbeat(self, payload: dict) -> None:
@@ -253,8 +267,8 @@ def _config(tmp_path: Path, root: Path) -> StreamConfig:
     )
 
 
-def _conn(ts: float, uid: str = "C1") -> dict:
-    return {
+def _conn(ts: float, uid: str = "C1", *, duration: float | None = None) -> dict:
+    event = {
         "ts": ts,
         "uid": uid,
         "id": {"orig_h": "10.0.0.1", "orig_p": 49152,
@@ -265,6 +279,9 @@ def _conn(ts: float, uid: str = "C1") -> dict:
         "resp_bytes": 20,
         "conn_state": "SF",
     }
+    if duration is not None:
+        event["duration"] = duration
+    return event
 
 
 def test_worker_consumes_batches_and_acknowledges_entries(
@@ -398,10 +415,12 @@ def test_rebuild_maps_documents_and_normalises_their_timestamps(
             ]
         }
     }
-    monkeypatch.setattr(
-        "ndr.stream.worker.post_json",
-        lambda config, path, payload: json.dumps(response).encode("utf-8"),
-    )
+    def fake_post(config, path, payload):
+        if path.endswith("/_pit?keep_alive=1m"):
+            return json.dumps({"id": "pit-1"}).encode("utf-8")
+        return json.dumps(response).encode("utf-8")
+
+    monkeypatch.setattr("ndr.stream.worker.post_json", fake_post)
 
     events, ok = _rebuild_events(
         _rebuild_config(tmp_path, root), now=moment.timestamp()
@@ -459,3 +478,347 @@ def test_detection_level_names_the_d5_window() -> None:
     assert detection_level(beacon(900)) == "suspicion"
     assert detection_level(beacon(3600)) == "confirmed"
     assert detection_level(_detection(1020.0)) is None
+
+
+def _processor(tmp_path: Path, root: Path | None = None):
+    from ndr.stream.worker import _StreamProcessor
+
+    return _StreamProcessor(_config(tmp_path, root or tmp_path / "models"), {})
+
+
+def test_scratch_is_truncated_on_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    monkeypatch.setattr(
+        "ndr.stream.worker.score_snapshots",
+        lambda detector, input_dir, model_dir, out_path: [],
+    )
+    run_dir = tmp_path / "work" / "scoring" / "runs" / "stream"
+    run_dir.mkdir(parents=True)
+    (run_dir / "conn.jsonl").write_text('{"ts": 1.0, "stale": true}\n', encoding="utf-8")
+    stop = threading.Event()
+
+    run_worker(
+        _config(tmp_path, root),
+        stop=stop,
+        client=FakeRedis([], stop),
+        sink=FakeSink(),
+        rebuild=lambda config: ([], True),
+    )
+
+    assert "stale" not in (run_dir / "conn.jsonl").read_text(encoding="utf-8")
+
+
+def test_restart_emits_only_windows_after_the_rebuilt_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    moment = math.floor(time.time() / 60) * 60.0
+    seed = [
+        normalize_event(_conn(moment - 600, "C1")),
+        normalize_event(_conn(moment - 515, "C2")),
+    ]
+
+    def fake_score(detector, input_dir, model_dir, out_path):
+        if detector == "D2":
+            return [_detection(moment - 540), _detection(moment)]
+        return []
+
+    monkeypatch.setattr("ndr.stream.worker.score_snapshots", fake_score)
+    entries = [
+        json.dumps(_conn(moment - 60, "C3")),
+        json.dumps(_conn(moment, "C4")),
+    ]
+    stop = threading.Event()
+    sink = FakeSink()
+
+    run_worker(
+        _config(tmp_path, root),
+        stop=stop,
+        client=FakeRedis(entries, stop),
+        sink=sink,
+        rebuild=lambda config: (seed, True),
+        max_batches=1,
+    )
+
+    assert [event.snapshot_id for event in sink.detections] == [
+        f"fs-{int(moment)}"
+    ]
+
+
+def test_rebuilt_backlog_is_skipped_without_counting_it_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    monkeypatch.setattr(
+        "ndr.stream.worker.score_snapshots",
+        lambda detector, input_dir, model_dir, out_path: [],
+    )
+    moment = math.floor(time.time() / 60) * 60.0
+    seed = [normalize_event(_conn(moment - 1000, "C1"))]
+    entries = [
+        json.dumps(_conn(moment - 1200, "C2")),
+        json.dumps(_conn(moment - 60, "C3")),
+    ]
+    stop = threading.Event()
+    sink = FakeSink()
+
+    run_worker(
+        _config(tmp_path, root),
+        stop=stop,
+        client=FakeRedis(entries, stop),
+        sink=sink,
+        rebuild=lambda config: (seed, True),
+        max_batches=1,
+    )
+
+    assert sink.heartbeats[-1]["skipped_rebuilt"] == 1
+    assert sink.heartbeats[-1]["dropped_late"] == 0
+
+
+def test_late_arrival_past_the_emitted_end_is_not_stored_and_counted_once(
+    tmp_path: Path,
+) -> None:
+    processor = _processor(tmp_path)
+    try:
+        for ts in range(0, 1601, 60):
+            processor.ingest(normalize_event(_conn(float(ts), f"C{ts}")))
+        dns = normalize_event(
+            {
+                "ts": 1500.0,
+                "uid": "DNS-LATE",
+                "id": {"orig_h": "10.0.0.1", "resp_h": "10.0.0.30"},
+                "query": "late.example",
+            }
+        )
+
+        status = processor.ingest(dns)
+
+        assert status == "late"
+        assert processor.dropped_late == 1
+        processor.writer.flush()
+        text = (processor.writer.run_dir / "dns.jsonl").read_text(
+            encoding="utf-8"
+        )
+        assert "DNS-LATE" not in text
+    finally:
+        processor.close()
+
+
+def test_long_connection_arriving_at_close_is_accepted_once(
+    tmp_path: Path,
+) -> None:
+    processor = _processor(tmp_path)
+    try:
+        for ts in range(0, 1601, 60):
+            processor.ingest(normalize_event(_conn(float(ts), f"C{ts}")))
+        long_conn = normalize_event(
+            _conn(1000.0, "LONG", duration=600.0)
+        )
+
+        status = processor.ingest(long_conn)
+
+        assert status == "feature"
+        assert processor.dropped_late == 0
+        processor.writer.flush()
+        text = (processor.writer.run_dir / "conn.jsonl").read_text(
+            encoding="utf-8"
+        )
+        assert text.count('"LONG"') == 1
+    finally:
+        processor.close()
+
+
+def test_entry_is_acknowledged_only_after_its_batch_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+
+    def fake_score(self, end):
+        if end is None:
+            return []
+        return [_detection(end)]
+
+    monkeypatch.setattr(
+        "ndr.stream.worker._StreamProcessor._score", fake_score
+    )
+    timeline: list[tuple] = []
+    entries = [
+        json.dumps(_conn(1000.0, "C1")),
+        json.dumps(_conn(1085.0, "C2")),
+    ]
+    stop = threading.Event()
+    client = FakeRedis(entries, stop, timeline)
+    sink = FakeSink(timeline)
+
+    run_worker(
+        _config(tmp_path, root),
+        stop=stop,
+        client=client,
+        sink=sink,
+        rebuild=lambda config: ([], True),
+        max_batches=1,
+    )
+
+    assert client.removed == entries
+    first_index = timeline.index(("index", ["fs-1020"]))
+    first_lrem = timeline.index(("lrem", entries[0]))
+    assert first_index < first_lrem
+    second_index = timeline.index(("index", ["fs-1140"]))
+    second_lrem = timeline.index(("lrem", entries[1]))
+    assert second_index < second_lrem
+
+
+def test_scoring_failure_keeps_entries_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    monkeypatch.setattr("ndr.stream.worker._SCORING_BACKOFF_SEC", 0.0)
+
+    def boom(self, end):
+        raise ValueError("bad feature")
+
+    monkeypatch.setattr("ndr.stream.worker._StreamProcessor._score", boom)
+    entries = [
+        json.dumps(_conn(1000.0, "C1")),
+        json.dumps(_conn(1085.0, "C2")),
+    ]
+    stop = threading.Event()
+    client = FakeRedis(entries, stop)
+    sink = FakeSink()
+
+    run_worker(
+        _config(tmp_path, root),
+        stop=stop,
+        client=client,
+        sink=sink,
+        rebuild=lambda config: ([], True),
+        max_batches=1,
+    )
+
+    assert client.removed == []
+    assert sink.heartbeats[-1]["scoring_errors"] >= 1
+
+
+def test_alert_identity_survives_activity_longer_than_an_hour() -> None:
+    from ndr.stream.worker import _AlertIdentity
+
+    identity = _AlertIdentity()
+    recent: deque[DetectionEvent] = deque()
+    ids: list[str] = []
+    firsts: list[datetime] = []
+    base = 1_800_000_000.0
+    for minute in range(91):
+        timestamp = base + minute * 60
+        recent.append(_detection(timestamp))
+        while (
+            recent
+            and timestamp - recent[0].timestamp.timestamp() > 3600.0
+        ):
+            recent.popleft()
+        alerts = identity.stabilize(
+            build_alerts(list(recent)), now=timestamp
+        )
+        assert len(alerts) == 1
+        ids.append(alerts[0].alert_id)
+        firsts.append(alerts[0].first_seen)
+
+    assert len(set(ids)) == 1
+    assert len(set(firsts)) == 1
+
+    resumed = base + 91 * 60 + 3600
+    recent.clear()
+    recent.append(_detection(resumed))
+    alerts = identity.stabilize(build_alerts(list(recent)), now=resumed)
+    assert alerts[0].alert_id != ids[-1]
+
+
+def test_load_models_refuses_an_unlisted_model_file(tmp_path: Path) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    (root / "scan" / "extra.bin").write_bytes(b"unlisted")
+
+    with pytest.raises(ValueError, match="not listed"):
+        load_models(root)
+
+
+def test_rebuild_uses_a_point_in_time_and_shard_doc_tiebreaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ndr.stream.worker import _rebuild_events
+
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    calls: list[tuple[str, bytes]] = []
+
+    def fake_post(config, path, payload):
+        calls.append((path, payload))
+        if path.endswith("/_pit?keep_alive=1m"):
+            return json.dumps({"id": "pit-1"}).encode("utf-8")
+        return json.dumps({"hits": {"hits": []}}).encode("utf-8")
+
+    monkeypatch.setattr("ndr.stream.worker.post_json", fake_post)
+
+    events, ok = _rebuild_events(
+        _rebuild_config(tmp_path, root),
+        now=datetime(2026, 12, 12, 10, 5, tzinfo=UTC).timestamp(),
+    )
+
+    assert (events, ok) == ([], True)
+    assert calls[0][0] == "filebeat-*,logs-zeek.*/_pit?keep_alive=1m"
+    assert calls[1][0] == "_search"
+    body = json.loads(calls[1][1])
+    assert body["pit"]["id"] == "pit-1"
+    assert body["sort"] == [
+        {"@timestamp": "asc"},
+        {"_shard_doc": "asc"},
+    ]
+    assert "_id" not in json.dumps(body["sort"])
+
+
+def test_only_detectors_whose_window_grid_closes_are_scored(
+    tmp_path: Path,
+) -> None:
+    processor = _processor(tmp_path)
+    try:
+        assert processor._grid_closes("D1", 1020.0) is True
+        assert processor._grid_closes("D4", 1021.0) is True
+        assert processor._grid_closes("D5", 1020.0) is False
+        assert processor._grid_closes("D5", 1200.0) is True
+    finally:
+        processor.close()
+
+
+def test_compaction_keeps_records_after_the_batch_end(
+    tmp_path: Path,
+) -> None:
+    processor = _processor(tmp_path)
+    try:
+        for ts in range(1100):
+            processor.ingest(normalize_event(_conn(float(ts), f"OLD{ts}")))
+        processor.ingest(normalize_event(_conn(30000.0, "NEW")))
+
+        processor._compact()
+        processor.writer.flush()
+        text = (processor.writer.run_dir / "conn.jsonl").read_text(
+            encoding="utf-8"
+        )
+
+        assert '"NEW"' in text
+        assert '"OLD0"' not in text
+        assert processor.state.max_ts_seen == 30000.0
+    finally:
+        processor.close()

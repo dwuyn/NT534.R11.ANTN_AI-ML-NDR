@@ -255,18 +255,27 @@ class RollingState:
 
         return None if self._max_ts == -math.inf else self._max_ts
 
-    def add(self, event: dict[str, Any]) -> None:
+    def add(
+        self,
+        event: dict[str, Any],
+        *,
+        lateness_sec: float | None = None,
+    ) -> None:
         """Insert one event, dropping it when it is older than lateness.
 
         The high-water mark is updated first, so an event that advances it is
         never late.  Feed events in ascending time; a descending arrival older
         than ``max_ts_seen - lateness_sec`` is dropped and counted.
+        ``lateness_sec`` overrides the state default for this event only; the
+        stream worker uses it to accept a connection that closes long after
+        its start timestamp.
         """
 
+        limit = self._lateness_sec if lateness_sec is None else lateness_sec
         ts = _event_ts(event)
         if ts > self._max_ts:
             self._max_ts = ts
-        elif ts < self._max_ts - self._lateness_sec:
+        elif ts < self._max_ts - limit:
             self._dropped_late += 1
             return
         bisect.insort(self._events, event, key=_event_ts)

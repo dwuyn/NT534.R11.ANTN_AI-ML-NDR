@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -25,12 +26,13 @@ from ndr.elk import ElkConfig
 from ndr.lateral.train import train_lateral
 from ndr.malware.train import train_malware
 from ndr.risk.engine import load_detections
-from ndr.runtime import run_infer
+from ndr.runtime import DETECTOR_KEYS, run_infer
 from ndr.scan.train import train_scan
 from ndr.splits import ordered_split
 from ndr.stream.worker import (
     LOG_TYPE_KEY,
     StreamConfig,
+    _StreamProcessor,
     detection_level,
     load_models,
     score_stream,
@@ -501,3 +503,70 @@ def test_batch_and_stream_agree(
 
     assert batch, "the fixture run must produce detections"
     assert sorted(map(_key, batch)) == sorted(map(_key, worker_events))
+
+
+def test_score_cost_at_a_one_hour_horizon(
+    tmp_path: Path,
+    target_models: dict[str, Path],
+    target_model_root: Path,
+) -> None:
+    """Guard the per-batch rescoring cost on a realistic lab-shaped hour.
+
+    The worker rescans the rolling scratch run for every closed batch, so the
+    cost of one ``_score`` at the full hour is the figure Task 14 must deploy
+    against.  The assertion is a generous ceiling for this workstation; the
+    measured value is printed for the report.
+    """
+
+    base = 1_800_000_000.0
+    events: list[dict] = []
+    for host in range(10):
+        src = f"10.77.0.{11 + host}"
+        for second in range(0, 3600, 10):
+            record = _conn(
+                base + second,
+                f"CONN-{host}-{second}",
+                src,
+                f"198.51.100.{1 + host % 4}",
+                443,
+                "https",
+            )
+            record[LOG_TYPE_KEY] = "conn"
+            events.append(record)
+    for client in range(10):
+        src = f"10.77.0.{11 + client}"
+        for second in range(0, 3600, 15):
+            events.append(
+                {
+                    "ts": base + second,
+                    "uid": f"DNS-{client}-{second}",
+                    "id": {
+                        "orig_h": src,
+                        "orig_p": 53000,
+                        "resp_h": "10.77.0.30",
+                        "resp_p": 53,
+                    },
+                    "proto": "udp",
+                    "query": f"{second}.{client}.example.com",
+                    "qtype_name": "A",
+                    "rcode_name": "NOERROR",
+                    "answers": ["192.0.2.1"],
+                    LOG_TYPE_KEY: "dns",
+                }
+            )
+    events.sort(key=lambda event: float(event["ts"]))
+
+    config = _config(target_model_root, tmp_path / "cost")
+    processor = _StreamProcessor(config, target_models)
+    try:
+        processor.seed(events, now=base + 3599)
+        for detector in DETECTOR_KEYS:
+            processor._detector_scored[detector] = base + 3540
+        started = time.perf_counter()
+        processor._score(base + 3600)
+        elapsed = time.perf_counter() - started
+    finally:
+        processor.close()
+
+    print(f"one-hour _score: {elapsed:.3f}s over {len(events)} records")
+    assert elapsed < 10.0

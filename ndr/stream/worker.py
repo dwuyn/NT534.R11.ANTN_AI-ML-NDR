@@ -30,15 +30,34 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ndr.contracts import DetectionEvent, GroundTruthRun, ModelMetadata
+from ndr.contracts import (
+    AlertEvent,
+    DetectionEvent,
+    GroundTruthRun,
+    ModelMetadata,
+)
 from ndr.elk import ElkConfig, post_json
-from ndr.features.beacon import BEACON_FEATURE_SET_VERSION, BEACON_LEVELS
-from ndr.features.brute import BRUTE_FEATURE_SET_VERSION
+from ndr.features.beacon import (
+    BEACON_FEATURE_SET_VERSION,
+    BEACON_LEVELS,
+    BEACON_LEVEL_HOP_SECONDS,
+)
+from ndr.features.brute import (
+    BRUTE_FEATURE_SET_VERSION,
+    BRUTE_WINDOW_HOP_SECONDS,
+)
 from ndr.features.conn import FEATURE_SET_VERSION
 from ndr.features.dns import DNS_FEATURE_SET_VERSION
-from ndr.features.lateral import LATERAL_FEATURE_SET_VERSION
+from ndr.features.lateral import (
+    LATERAL_FEATURE_SET_VERSION,
+    LATERAL_HOP_SECONDS,
+)
 from ndr.features.malware import MALWARE_FEATURE_SET_VERSION
-from ndr.features.scan import SCAN_FEATURE_SET_VERSION
+from ndr.features.scan import (
+    SCAN_FEATURE_SET_VERSION,
+    SCAN_WINDOW_HOP_SECONDS,
+)
+from ndr.features.windows import DNS_WINDOW_HOP_SECONDS, WINDOW_HOP_SECONDS
 from ndr.risk.engine import RISK_WINDOW_SECONDS, build_alerts
 from ndr.runtime import (
     DETECTOR_FILES,
@@ -54,7 +73,7 @@ from ndr.stream.sink import (
     HEALTH_INDEX,
     ElasticSink,
 )
-from ndr.stream.window import RollingState, batch_events
+from ndr.stream.window import RollingState, batch_events, rebuild_from_events
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +86,18 @@ DETECTOR_FEATURE_VERSIONS: dict[str, str] = {
     "beacon": BEACON_FEATURE_SET_VERSION,
     "lateral": LATERAL_FEATURE_SET_VERSION,
     "dns": DNS_FEATURE_SET_VERSION,
+}
+
+#: Window hop, or ``None`` for a detector whose windows end at arbitrary
+#: seconds (D4's one-second download windows), so it is scored every batch.
+DETECTOR_WINDOW_HOP: dict[str, int | None] = {
+    "D1": WINDOW_HOP_SECONDS,
+    "D2": SCAN_WINDOW_HOP_SECONDS,
+    "D3": BRUTE_WINDOW_HOP_SECONDS,
+    "D4": None,
+    "D5": BEACON_LEVEL_HOP_SECONDS,
+    "D6": LATERAL_HOP_SECONDS,
+    "D7": DNS_WINDOW_HOP_SECONDS,
 }
 
 #: Key carrying the raw log family across batching/state and scratch files.
@@ -94,11 +125,16 @@ LOG_FILES: tuple[str, ...] = (
 _ALERT_RETENTION_SEC = 2 * RISK_WINDOW_SECONDS
 _HEARTBEAT_SEC = 60.0
 _BLOCK_TIMEOUT_SEC = 1.0
+_SCORING_BACKOFF_SEC = 2.0
 _REBUILD_PAGE_SIZE = 10_000
-_REBUILD_MAX_PAGES = 100
 _BEACON_LEVEL_BY_WINDOW = {
     window_sec: level for level, window_sec in BEACON_LEVELS.items()
 }
+
+_INGEST_BATCH = "batch"
+_INGEST_FEATURE = "feature"
+_INGEST_LATE = "late"
+_INGEST_SKIPPED = "skipped"
 
 
 # ---------------------------------------------------------------------------
@@ -204,10 +240,13 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _verify_checksums(model_root: Path) -> None:
+def _verify_checksums(model_root: Path) -> set[str]:
+    """Check every listed digest; return the listed relative paths."""
+
     checksums = model_root / "SHA256SUMS"
     if not checksums.is_file():
         raise FileNotFoundError(checksums)
+    listed: set[str] = set()
     for lineno, line in enumerate(
         checksums.read_text(encoding="utf-8").splitlines(), start=1
     ):
@@ -227,6 +266,8 @@ def _verify_checksums(model_root: Path) -> None:
             raise ValueError(
                 f"{name}: SHA256 mismatch ({actual} != {expected})"
             )
+        listed.add(Path(name).as_posix())
+    return listed
 
 
 def _calibration_source(metadata: ModelMetadata) -> str | None:
@@ -241,22 +282,30 @@ def load_models(model_root: Path) -> dict[str, Path]:
     """Validate a deployment model root and return its detector directories.
 
     The verification order is fixed by the deployment contract: the root must
-    exist, ``SHA256SUMS`` must verify every listed artifact, each detector's
-    ``metadata.json`` must parse, its ``feature_set_version`` must equal the
-    code constant that will score it, and it must record
-    ``calibration_source == "target"``.  A public or lab calibration is a
-    deployment error, never a silent fallback.
+    exist, ``SHA256SUMS`` must verify every listed artifact and list every
+    file a detector loads, each detector's ``metadata.json`` must parse, its
+    ``feature_set_version`` must equal the code constant that will score it,
+    and it must record ``calibration_source == "target"``.  A public or lab
+    calibration is a deployment error, never a silent fallback.
     """
 
     model_root = Path(model_root)
     if not model_root.is_dir():
         raise FileNotFoundError(f"{model_root}: model directory not found")
-    _verify_checksums(model_root)
+    listed = _verify_checksums(model_root)
     dirs = model_dirs_from_root(model_root)
     for key in MODEL_KEYS:
         directory = dirs.get(key)
         if directory is None:
             continue
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(model_root).as_posix()
+            if relative not in listed:
+                raise ValueError(
+                    f"{key}: {relative} is not listed in SHA256SUMS"
+                )
         metadata_path = directory / "metadata.json"
         try:
             metadata = ModelMetadata.model_validate_json(
@@ -423,6 +472,27 @@ def normalize_event(
     return event
 
 
+def _conn_duration(event: Mapping[str, Any]) -> float | None:
+    """Positive connection duration for a ``conn`` record, else ``None``.
+
+    Zeek writes a conn record when the connection closes but keeps ``ts`` at
+    the start, so a long connection arrives far behind the event-time
+    watermark; its duration extends how late it may legitimately be.
+    """
+
+    if log_type_of(event) != "conn":
+        return None
+    value = event.get("duration")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        return None
+    duration = float(value)
+    return duration if duration > 0.0 else None
+
+
 # ---------------------------------------------------------------------------
 # Scratch run directory
 # ---------------------------------------------------------------------------
@@ -433,9 +503,9 @@ class _RunWriter:
 
     The batch scorers consume a directory, not an in-memory sequence, so the
     worker keeps one append-only scratch run and periodically compacts it to
-    the rolling state.  Compaction is not needed for correctness — records
-    older than the horizon cannot fall inside a new window — only to bound
-    disk use.
+    the rolling state.  The directory is truncated at startup: a restarted
+    process rebuilds the horizon from Elasticsearch and must never append it
+    on top of the previous process's scratch.
     """
 
     def __init__(self, base: Path) -> None:
@@ -446,7 +516,7 @@ class _RunWriter:
         self.detections_dir.mkdir(parents=True, exist_ok=True)
         self._handles: dict[str, Any] = {}
         for name in LOG_FILES:
-            (self.run_dir / f"{name}.jsonl").touch()
+            (self.run_dir / f"{name}.jsonl").write_text("", encoding="utf-8")
         (self.run_dir / "run.json").write_text(
             GroundTruthRun(
                 run_id="stream",
@@ -521,59 +591,140 @@ class _StreamProcessor:
         self.last_emitted_end: float | None = None
         self.max_ts_seen: float | None = None
         self.scored_through: float | None = None
+        self.rebuilt_max_ts: float | None = None
         self.events = 0
         self.batches = 0
         self.detections = 0
+        self.scoring_errors = 0
+        self.skipped_rebuilt = 0
+        self._batch_dropped_late = 0
+        self._pending_ends: deque[float] = deque()
+        self._detector_scored: dict[str, float | None] = {
+            detector: None for detector in DETECTOR_KEYS
+        }
         self.model_versions = _model_versions(self.model_dirs)
+
+    # -- counters -------------------------------------------------------
+
+    @property
+    def dropped_late(self) -> int:
+        """Events rejected as late, counted once across state and batching."""
+
+        return self.state.dropped_late + self._batch_dropped_late
+
+    @property
+    def has_pending_scores(self) -> bool:
+        return bool(self._pending_ends)
 
     # -- ingest ---------------------------------------------------------
 
-    def seed(self, events: Iterable[Mapping[str, Any]]) -> None:
-        """Rebuild state and scratch files from a recovered event sequence."""
+    def seed(self, events: Iterable[Mapping[str, Any]], *, now: float) -> None:
+        """Rebuild the rolling state and scratch files from recovered logs.
 
-        ordered = sorted(events, key=lambda event: float(event["ts"]))
-        for event in ordered:
-            before = self.state.dropped_late
-            self.state.add(dict(event))
-            if self.state.dropped_late == before:
-                self.writer.append(event)
+        The recovered horizon is only feature history: the last aligned batch
+        boundary at or below its newest event becomes the emission watermark,
+        so a restart emits only windows that close *after* it and never
+        rewrites pre-restart detection documents with truncated-history
+        scores.
+        """
+
+        self.state = rebuild_from_events(
+            events,
+            now=now,
+            horizon_sec=self.config.horizon_sec,
+            lateness_sec=self.config.lateness_sec,
+        )
+        retained = self.state.snapshot(now)
+        for event in retained:
+            self.writer.append(event)
+        self.events += len(retained)
         self.max_ts_seen = self.state.max_ts_seen
-        self.events += len(ordered)
+        self.rebuilt_max_ts = self.max_ts_seen
+        boundary = (
+            None
+            if self.max_ts_seen is None
+            else math.floor(self.max_ts_seen / self.config.batch_sec)
+            * self.config.batch_sec
+        )
+        self.last_emitted_end = boundary
+        self.scored_through = boundary
+        self._detector_scored = {
+            detector: boundary for detector in DETECTOR_KEYS
+        }
+
+    def ingest(self, event: dict[str, Any]) -> str:
+        """Batch one normalised arrival and return what happened to it."""
+
+        ts = float(event["ts"])
+        if self.rebuilt_max_ts is not None and ts <= self.rebuilt_max_ts:
+            # The rebuild already contains this record (or it is older than
+            # the recovered horizon); replaying the Redis backlog must not
+            # count it again, and it is not "late".
+            self.skipped_rebuilt += 1
+            return _INGEST_SKIPPED
+
+        duration = _conn_duration(event)
+        effective_lateness = float(self.config.lateness_sec) + (
+            duration or 0.0
+        )
+        before = self._batch_dropped_late
+        stream = batch_events(
+            [event],
+            batch_sec=self.config.batch_sec,
+            lateness_sec=effective_lateness,
+            pending=self.pending,
+            last_emitted_end=self.last_emitted_end,
+            max_ts_seen=self.max_ts_seen,
+        )
+        self.pending = stream.pending
+        self.last_emitted_end = stream.last_emitted_end
+        self.max_ts_seen = stream.max_ts_seen
+        dropped = stream.dropped_late - before
+        for batch in stream:
+            self._pending_ends.append(batch.end)
+            self.batches += 1
+        self.events += 1
+
+        if dropped == 0:
+            return _INGEST_BATCH if self._store(event, effective_lateness) else _INGEST_LATE
+
+        if duration and self._within_lateness(ts, effective_lateness):
+            # A long connection that closed after its start-time window was
+            # emitted is still feature history for windows that close later;
+            # accept it once, but never re-emit the already scored window.
+            if self._store(event, effective_lateness):
+                return _INGEST_FEATURE
+            return _INGEST_LATE
+        self._batch_dropped_late += dropped
+        return _INGEST_LATE
+
+    def _within_lateness(self, ts: float, lateness: float) -> bool:
+        if self.max_ts_seen is None:
+            return True
+        return ts >= self.max_ts_seen - lateness
+
+    def _store(self, event: dict[str, Any], lateness: float) -> bool:
+        before = self.state.dropped_late
+        self.state.add(event, lateness_sec=lateness)
+        if self.state.dropped_late > before:
+            return False
+        self.writer.append(event)
+        return True
 
     def feed(
         self, events: Iterable[Mapping[str, Any]]
     ) -> list[DetectionEvent]:
-        """Add arrivals and score every window they close."""
+        """Add arrivals and score every window they close (parity path)."""
 
         scored: list[DetectionEvent] = []
         for raw in events:
-            event = normalize_event(dict(raw))
-            before = self.state.dropped_late
-            self.state.add(event)
-            if self.state.dropped_late == before:
-                self.writer.append(event)
-            self.events += 1
-
-            stream = batch_events(
-                [event],
-                batch_sec=self.config.batch_sec,
-                lateness_sec=self.config.lateness_sec,
-                pending=self.pending,
-                last_emitted_end=self.last_emitted_end,
-                max_ts_seen=self.max_ts_seen,
-            )
-            self.pending = stream.pending
-            self.last_emitted_end = stream.last_emitted_end
-            self.max_ts_seen = stream.max_ts_seen
-
-            for batch in stream:
-                self.batches += 1
-                scored.extend(self._score(batch.end))
-        self.detections += len(scored)
+            self.ingest(normalize_event(dict(raw)))
+            while self.has_pending_scores:
+                scored.extend(self.drain_one())
         return scored
 
-    def finish(self) -> list[DetectionEvent]:
-        """Flush the open trailing batch and score every remaining window."""
+    def flush(self) -> None:
+        """Emit the open trailing batch into the pending-score queue."""
 
         stream = batch_events(
             [],
@@ -586,10 +737,27 @@ class _StreamProcessor:
         )
         self.pending = stream.pending
         self.last_emitted_end = stream.last_emitted_end
-        self.batches += sum(1 for _ in stream)
+        for batch in stream:
+            self._pending_ends.append(batch.end)
+            self.batches += 1
+
+    def finish(self) -> list[DetectionEvent]:
+        """Score the windows left beyond the last closed batch."""
+
         if self.max_ts_seen is None:
             return []
         scored = self._score(None)
+        self.detections += len(scored)
+        return scored
+
+    def drain_one(self) -> list[DetectionEvent]:
+        """Score exactly one queued closed batch; retryable on failure."""
+
+        end = self._pending_ends[0]
+        scored = self._score(end)
+        self._pending_ends.popleft()
+        self.scored_through = end
+        self._compact()
         self.detections += len(scored)
         return scored
 
@@ -597,18 +765,21 @@ class _StreamProcessor:
 
     def _score(self, end: float | None) -> list[DetectionEvent]:
         self.writer.flush()
-        start_dt = (
-            None
-            if self.scored_through is None
-            else datetime.fromtimestamp(self.scored_through, tz=UTC)
-        )
         end_dt = None if end is None else datetime.fromtimestamp(end, tz=UTC)
         scored: list[DetectionEvent] = []
         for detector in DETECTOR_KEYS:
+            if end is not None and not self._grid_closes(detector, end):
+                continue
             key = DETECTOR_MODELS[detector]
             model_dir = self.model_dirs.get(key)
             if model_dir is None:
                 continue
+            start_ts = self._detector_scored.get(detector)
+            start_dt = (
+                None
+                if start_ts is None
+                else datetime.fromtimestamp(start_ts, tz=UTC)
+            )
             out_path = self.writer.detections_dir / DETECTOR_FILES[detector]
             events = score_snapshots(
                 detector,
@@ -622,15 +793,28 @@ class _StreamProcessor:
                 if end_dt is not None and event.window.end > end_dt:
                     continue
                 scored.append(event)
-        if end is not None:
-            self.scored_through = end
-            self._compact(end)
-        elif self.max_ts_seen is not None:
-            self.scored_through = self.max_ts_seen
+            self._detector_scored[detector] = (
+                end if end is not None else self.max_ts_seen
+            )
         return scored
 
-    def _compact(self, end: float) -> None:
-        retained = self.state.snapshot(end)
+    def _grid_closes(self, detector: str, end: float) -> bool:
+        hop = DETECTOR_WINDOW_HOP.get(detector)
+        if hop is None:
+            return True
+        if hop % self.config.batch_sec:
+            # The batch cadence does not land on every grid boundary; scoring
+            # every batch is the only way not to starve the detector.
+            return True
+        return int(round(end)) % hop == 0
+
+    def _compact(self) -> None:
+        # Compact from the newest event seen, not the batch end: the arrival
+        # that closed this batch lies beyond `end` and must stay in scratch.
+        horizon_end = self.max_ts_seen
+        if horizon_end is None:
+            return
+        retained = self.state.snapshot(horizon_end)
         stale = self.writer.written - len(retained)
         if stale > 1024 and stale * 2 > self.writer.written:
             self.writer.rewrite(retained)
@@ -686,10 +870,83 @@ def score_stream(
     processor = _StreamProcessor(config, models)
     try:
         scored = processor.feed(events)
+        processor.flush()
+        while processor.has_pending_scores:
+            scored.extend(processor.drain_one())
         scored.extend(processor.finish())
     finally:
         processor.close()
     return scored
+
+
+# ---------------------------------------------------------------------------
+# Alert identity
+# ---------------------------------------------------------------------------
+
+
+class _AlertIdentity:
+    """Keep one alert id and ``first_seen`` per open incident across batches.
+
+    ``build_alerts`` derives the id from the earliest seed still retained; as
+    that seed ages out of the worker's recent-detection buffer the id would
+    slide and index a new document for the same incident.  Incidents with a
+    seed at least every ``RISK_WINDOW_SECONDS`` keep their original identity;
+    a longer gap closes the incident and a resume gets a fresh alert.
+    """
+
+    def __init__(self, window_sec: float = RISK_WINDOW_SECONDS) -> None:
+        self.window_sec = float(window_sec)
+        self._open: dict[tuple, tuple[str, datetime, datetime]] = {}
+
+    @staticmethod
+    def _key(alert: AlertEvent) -> tuple:
+        return (
+            tuple(sorted(alert.entities.items())),
+            alert.scenario or "",
+        )
+
+    def stabilize(
+        self, alerts: Sequence[AlertEvent], *, now: float | None
+    ) -> list[AlertEvent]:
+        if now is None:
+            return list(alerts)
+        kept: dict[tuple, tuple[str, datetime, datetime]] = {}
+        result: list[AlertEvent] = []
+        for alert in alerts:
+            last_seen = alert.last_seen or alert.timestamp
+            if now - last_seen.timestamp() > self.window_sec:
+                # The incident is over; stop re-indexing it.
+                continue
+            key = self._key(alert)
+            existing = kept.get(key) or self._open.get(key)
+            if (
+                existing is not None
+                and now - existing[2].timestamp() > self.window_sec
+            ):
+                existing = None
+            if existing is None:
+                result.append(alert)
+                kept[key] = (
+                    alert.alert_id,
+                    alert.first_seen or alert.timestamp,
+                    last_seen,
+                )
+            else:
+                result.append(
+                    alert.model_copy(
+                        update={
+                            "alert_id": existing[0],
+                            "first_seen": existing[1],
+                        }
+                    )
+                )
+                kept[key] = (
+                    existing[0],
+                    existing[1],
+                    max(existing[2], last_seen),
+                )
+        self._open = kept
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -833,19 +1090,41 @@ def _redis_from_url(url: str) -> RedisClient:
 def _rebuild_events(
     config: StreamConfig, *, now: float | None = None
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Query the last horizon of Filebeat documents for a restart rebuild."""
+    """Query the last horizon of Filebeat documents for a restart rebuild.
+
+    Elasticsearch 9 disables fielddata on ``_id``, so pagination sorts on
+    ``@timestamp`` with ``_shard_doc`` as the tiebreaker inside a
+    point-in-time search.  Records are returned by timestamp, and a failed
+    page keeps the pages already read (``rebuild_ok`` is then ``False``).
+    """
 
     moment = time.time() if now is None else now
     start = datetime.fromtimestamp(moment - config.horizon_sec, tz=UTC)
     end = datetime.fromtimestamp(moment, tz=UTC)
+    try:
+        body = post_json(
+            config.es,
+            "filebeat-*,logs-zeek.*/_pit?keep_alive=1m",
+            b"",
+        )
+        pit = json.loads(body).get("id")
+    except (RuntimeError, ValueError, AttributeError) as exc:
+        logger.warning("state rebuild unavailable: %s", exc)
+        return [], False
+    if not isinstance(pit, str) or not pit:
+        logger.warning("state rebuild unavailable: no point-in-time id")
+        return [], False
+
     events: list[dict[str, Any]] = []
     search_after: list[Any] | None = None
     ok = False
-    for _page in range(_REBUILD_MAX_PAGES):
+    failed = False
+    while True:
         query: dict[str, Any] = {
             "size": _REBUILD_PAGE_SIZE,
             "track_total_hits": False,
-            "sort": [{"@timestamp": "asc"}, {"_id": "asc"}],
+            "pit": {"id": pit, "keep_alive": "1m"},
+            "sort": [{"@timestamp": "asc"}, {"_shard_doc": "asc"}],
             "query": {
                 "bool": {
                     "filter": [
@@ -866,12 +1145,13 @@ def _rebuild_events(
         try:
             body = post_json(
                 config.es,
-                "filebeat-*,logs-zeek.*/_search?ignore_unavailable=true",
+                "_search",
                 json.dumps(query).encode("utf-8"),
             )
             response = json.loads(body)
         except (RuntimeError, ValueError) as exc:
             logger.warning("state rebuild stopped early: %s", exc)
+            failed = True
             break
         ok = True
         hits = response.get("hits", {}).get("hits", [])
@@ -891,12 +1171,8 @@ def _rebuild_events(
         if not isinstance(sort_values, list) or not sort_values:
             break
         search_after = sort_values
-    else:
-        logger.warning(
-            "state rebuild stopped at the %d-page cap", _REBUILD_MAX_PAGES
-        )
     events.sort(key=lambda event: float(event["ts"]))
-    return events, ok
+    return events, ok and not failed
 
 
 # ---------------------------------------------------------------------------
@@ -922,7 +1198,9 @@ def _heartbeat(
         "events": processor.events,
         "records_per_sec": processor.events / elapsed,
         "lag_sec": None if max_ts is None else max(0.0, now - max_ts),
-        "dropped_late": processor.state.dropped_late,
+        "dropped_late": processor.dropped_late,
+        "skipped_rebuilt": processor.skipped_rebuilt,
+        "scoring_errors": processor.scoring_errors,
         "evicted": processor.state.evicted,
         "batches": processor.batches,
         "detections": processor.detections,
@@ -974,14 +1252,14 @@ def run_worker(
 ) -> None:
     """Consume raw records until ``stop`` (or ``max_batches`` for tests).
 
-    Each consumed entry is batched, the windows it closes are scored through
-    :func:`ndr.runtime.score_snapshots`, detections and fused alerts go to
-    :class:`ElasticSink`, and only then is the entry removed from
-    ``processing_list``.  An Elasticsearch failure spools and the loop keeps
-    consuming; a Redis failure backs off and retries.
+    A Redis entry is acknowledged (``LREM``) only after the batch that
+    contains it has been scored and written, so a crash leaves the entry in
+    ``processing_list`` for replay.  Scoring failures keep the entry queued
+    and back off; an Elasticsearch failure spools and ingestion continues.
     """
 
     stop = stop or threading.Event()
+    started = time.time()
     model_dirs = load_models(config.model_root)
     workdir = Path(config.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -998,14 +1276,56 @@ def run_worker(
 
     rebuilt, rebuild_ok = (rebuild or _rebuild_events)(config)
     if rebuilt:
-        processor.seed(rebuilt)
+        processor.seed(rebuilt, now=time.time())
     logger.info(
         "rebuilt_events=%d rebuild_ok=%s", len(rebuilt), rebuild_ok
     )
 
-    started = time.time()
     last_heartbeat = 0.0
     recent: deque[DetectionEvent] = deque()
+    identity = _AlertIdentity()
+    acks: list[tuple[float, str | bytes]] = []
+
+    def heartbeat(now: float, *, force: bool = False) -> None:
+        nonlocal last_heartbeat
+        if not force and now - last_heartbeat < _HEARTBEAT_SEC:
+            return
+        _heartbeat(
+            sink,
+            processor,
+            now=now,
+            rebuilt_events=len(rebuilt),
+            rebuild_ok=rebuild_ok,
+            started=started,
+        )
+        last_heartbeat = now
+
+    def bucket_end(ts: float) -> float:
+        return (
+            math.floor(ts / config.batch_sec) * config.batch_sec
+            + config.batch_sec
+        )
+
+    def discard(value: str | bytes) -> None:
+        try:
+            connection.lrem(config.processing_list, 1, value)
+        except (RedisError, OSError) as exc:
+            logger.warning("LREM failed for a processed entry: %s", exc)
+
+    def ack_through(limit: float) -> None:
+        if limit is None:
+            return
+        remaining: list[tuple[float, str | bytes]] = []
+        for entry_end, value in acks:
+            if entry_end <= limit:
+                try:
+                    connection.lrem(config.processing_list, 1, value)
+                except (RedisError, OSError) as exc:
+                    logger.warning("LREM failed after write: %s", exc)
+                    remaining.append((entry_end, value))
+            else:
+                remaining.append((entry_end, value))
+        acks[:] = remaining
 
     def write(detections: Sequence[DetectionEvent]) -> None:
         if not detections:
@@ -1017,18 +1337,38 @@ def run_worker(
         for level, events in by_level.items():
             sink.index_detections(events, level=level)
         recent.extend(detections)
-        _trim_alerts(
-            recent,
-            latest=processor.max_ts_seen,
+        _trim_alerts(recent, latest=processor.max_ts_seen)
+        alerts = identity.stabilize(
+            build_alerts(list(recent)), now=processor.max_ts_seen
         )
-        alerts = build_alerts(list(recent))
         if alerts:
             sink.index_alerts(alerts)
+
+    def pump() -> bool:
+        """Score and write every queued batch; ``False`` means retry later."""
+
+        while processor.has_pending_scores:
+            try:
+                detections = processor.drain_one()
+            except Exception as exc:  # scoring failure: keep the raw entries
+                processor.scoring_errors += 1
+                logger.exception(
+                    "scoring failed for a closed batch; entries stay queued: %s",
+                    exc,
+                )
+                return False
+            write(detections)
+            ack_through(processor.scored_through)
+        return True
 
     try:
         while not stop.is_set():
             if max_batches is not None and processor.batches >= max_batches:
                 break
+            if processor.has_pending_scores and not pump():
+                heartbeat(time.time())
+                stop.wait(_SCORING_BACKOFF_SEC)
+                continue
             try:
                 value = connection.lmove(
                     config.raw_list,
@@ -1037,6 +1377,7 @@ def run_worker(
                 )
             except (RedisError, OSError) as exc:
                 logger.warning("Redis unavailable: %s", exc)
+                heartbeat(time.time())
                 stop.wait(_BLOCK_TIMEOUT_SEC)
                 continue
 
@@ -1044,41 +1385,41 @@ def run_worker(
             if value is not None:
                 try:
                     payload = json.loads(value)
-                    detections = processor.feed([payload])
+                    event = normalize_event(payload)
                 except (ValueError, TypeError) as exc:
                     logger.warning("dropping invalid queue entry: %s", exc)
-                    try:
-                        connection.lrem(config.processing_list, 1, value)
-                    except (RedisError, OSError):
-                        pass
+                    discard(value)
                 else:
-                    write(detections)
-                    try:
-                        connection.lrem(config.processing_list, 1, value)
-                    except (RedisError, OSError) as exc:
-                        logger.warning("LREM failed after processing: %s", exc)
+                    status = processor.ingest(event)
+                    if status == _INGEST_BATCH:
+                        acks.append((bucket_end(event["ts"]), value))
+                        if not pump():
+                            stop.wait(_SCORING_BACKOFF_SEC)
+                    elif status == _INGEST_LATE:
+                        # Dropped before entering any window; the heartbeat
+                        # counter already includes it.
+                        discard(value)
+                    else:
+                        # Rebuilt duplicate or a long-connection feature-only
+                        # arrival: handled, no future batch depends on it.
+                        discard(value)
 
-            if now - last_heartbeat >= _HEARTBEAT_SEC:
-                _heartbeat(
-                    sink,
-                    processor,
-                    now=now,
-                    rebuilt_events=len(rebuilt),
-                    rebuild_ok=rebuild_ok,
-                    started=started,
-                )
-                last_heartbeat = now
+            if value is None:
+                sink.flush_spool()
+            heartbeat(now)
 
-        write(processor.finish())
+        processor.flush()
+        if pump():
+            try:
+                final = processor.finish()
+            except Exception as exc:
+                processor.scoring_errors += 1
+                logger.exception("final scoring failed; entries stay queued: %s", exc)
+            else:
+                write(final)
+                ack_through(math.inf)
     finally:
         processor.close()
-        _heartbeat(
-            sink,
-            processor,
-            now=time.time(),
-            rebuilt_events=len(rebuilt),
-            rebuild_ok=rebuild_ok,
-            started=started,
-        )
+        heartbeat(time.time(), force=True)
         if owned_client:
             connection.close()
