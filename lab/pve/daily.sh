@@ -2,11 +2,12 @@
 # Daily collection driver for the PVE lab (ndr-daily.timer, 01:10).
 #
 # For the requested day (default yesterday):
-#   1. merge the internal/external capture streams per hour and replay each
-#      merged pcap through the pinned Zeek/Suricata containers;
+#   1. merge the internal/external capture streams per closed hour and replay
+#      each merged pcap through the pinned Zeek/Suricata containers;
 #   2. build the run manifest (one-hour benign runs per LAN host, minus hours
 #      overlapping an attack for that attack's hosts, plus the attack labels);
-#   3. prepare lab-v3 run directories and run dataset QC.
+#   3. prepare lab-v3 run directories, slice benign runs per host, run QC;
+#   4. compress/prune captures under the R27 retention rules.
 set -euo pipefail
 
 LAB_ROOT=${NDR_LAB_ROOT:-/mnt/hdd-other/ndr-lab}
@@ -33,6 +34,8 @@ if ! DAY=$(date -d "$DAY_ARG" +%F 2>/dev/null); then
     exit 2
 fi
 DAY_COMPACT=${DAY//-/}
+PREV_DAY=$(date -d "$DAY -1 day" +%F)
+PREV_COMPACT=${PREV_DAY//-/}
 LOGS="$LAB_ROOT/logs"
 mkdir -p "$LOGS"
 # Tee everything; the cron/timer journal keeps the exit status.
@@ -50,26 +53,39 @@ MERGE="$LAB_ROOT/merge/$DAY"
 RAW="$LAB_ROOT/raw/$DAY"
 RUNS="$LAB_ROOT/runs/$DAY"
 MANIFEST="$LAB_ROOT/manifests/$DAY.json"
-mkdir -p "$MERGE" "$RAW" "$RUNS" "$LAB_ROOT/manifests"
+QC_HISTORY="$LAB_ROOT/qc-history/$DAY.jsonl"
+mkdir -p "$MERGE" "$RAW" "$RUNS" "$LAB_ROOT/manifests" "$LAB_ROOT/qc-history"
 chown -R 100000:100000 "$MERGE" "$RAW"
 echo '[]' > "$LAB_ROOT/empty-labels.json"
 chmod 0644 "$LAB_ROOT/empty-labels.json"
 
-# --------------------------------------------------------------------------
-# 1. merge and replay every captured hour of the day
-# --------------------------------------------------------------------------
-declare -A hour_prefixes=()
-for file in "$LAB_ROOT/pcap/internal/${DAY_COMPACT}T"*.pcap \
-            "$LAB_ROOT/pcap/external/${DAY_COMPACT}T"*.pcap; do
-    [ -e "$file" ] || continue
-    base=$(basename "$file")
-    hour_prefixes["${base:0:11}"]=1
-done
+compress_file() {
+    local file=$1
+    if command -v zstd >/dev/null 2>&1; then
+        zstd -3 -q --rm "$file"
+    else
+        gzip -6 "$file"
+    fi
+}
 
-if [ "${#hour_prefixes[@]}" -eq 0 ]; then
-    echo "==> no capture files for $DAY; nothing to collect yet"
-    exit 0
-fi
+# --------------------------------------------------------------------------
+# 0. retention of earlier days runs BEFORE the disk guard, so a nearly full
+#    volume can free space before deciding whether to skip new work.
+# --------------------------------------------------------------------------
+echo "==> retention sweep before new work"
+while IFS= read -r -d '' file; do
+    compress_file "$file"
+done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
+    -maxdepth 1 -type f -name '*.pcap' -mmin +10 -print0)
+deleted=0
+for pattern in '*.pcap.zst' '*.pcap.gz'; do
+    while IFS= read -r -d '' file; do
+        rm -f "$file"
+        deleted=$((deleted + 1))
+    done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
+        -maxdepth 1 -type f -name "$pattern" -mmin +2880 -print0)
+done
+echo "==> retention deleted $deleted compressed captures older than 48 h"
 
 # Disk guard (ruling R27): do not start new merges when the lab volume is
 # nearly full; capture keeps running and a later run catches up.
@@ -80,21 +96,83 @@ if [ "${AVAIL_KB:-0}" -lt $((25 * 1024 * 1024)) ]; then
     exit 1
 fi
 
-mapfile -t prefixes < <(printf '%s\n' "${!hour_prefixes[@]}" | sort)
-for prefix in "${prefixes[@]}"; do
-    hour=${prefix:9:2}
-    merged="$MERGE/$hour.pcap"
-    if [ ! -s "$merged" ]; then
-        echo "==> merge hour $hour"
-        /usr/local/sbin/ndr-merge-capture.sh \
-            "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-            "$merged" "$prefix"
+# --------------------------------------------------------------------------
+# 1. merge and replay every closed hour of the day
+# --------------------------------------------------------------------------
+declare -A hour_prefixes=()
+for file in "$LAB_ROOT/pcap/internal/${DAY_COMPACT}T"*.pcap \
+            "$LAB_ROOT/pcap/external/${DAY_COMPACT}T"*.pcap; do
+    [ -e "$file" ] || continue
+    base=$(basename "$file")
+    hour_prefixes["${base:0:11}"]=1
+done
+# Already-replayed hours whose captures are compressed (or whose pcap is gone)
+for raw_hour in "$RAW"/*; do
+    [ -f "$raw_hour/.complete" ] || continue
+    hour=$(basename "$raw_hour")
+    hour_prefixes["${DAY_COMPACT}T$hour"]=1
+done
+# Rotation is not clock-aligned: the previous day's last file can hold the
+# first minutes of this day, so hour 00 also merges that tail.
+prev_prefix="${PREV_COMPACT}T23"
+prev_files=("$LAB_ROOT/pcap/internal/${prev_prefix}"*.pcap \
+            "$LAB_ROOT/pcap/external/${prev_prefix}"*.pcap)
+if [ -e "${prev_files[0]}" ]; then
+    hour_prefixes["${DAY_COMPACT}T00"]=1
+fi
+
+# Legacy raw dirs from before the .complete marker: mark them as replayed if
+# their hour has no open capture any more.
+for raw_hour in "$RAW"/*; do
+    [ -d "$raw_hour/raw" ] || continue
+    [ -s "$raw_hour/raw/conn.log" ] || continue
+    [ -f "$raw_hour/.complete" ] && continue
+    hour=$(basename "$raw_hour")
+    if [ -z "$(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
+        -maxdepth 1 -type f -name "${DAY_COMPACT}T$hour"*.pcap -mmin -10 \
+        -print -quit)" ]; then
+        printf 'legacy=1\nreplayed_at=%s\n' "$(date -Is)" > "$raw_hour/.complete"
+        echo "==> marked legacy replay hour $hour complete"
     fi
+done
+
+if [ "${#hour_prefixes[@]}" -eq 0 ]; then
+    echo "==> no capture files or completed hours for $DAY; nothing to collect yet"
+    exit 0
+fi
+
+mapfile -t prefixes < <(printf '%s\n' "${!hour_prefixes[@]}" | sort)
+for key in "${prefixes[@]}"; do
+    hour=${key:9:2}
     raw_hour="$RAW/$hour"
-    if [ -s "$raw_hour/raw/conn.log" ]; then
+    if [ -f "$raw_hour/.complete" ]; then
         echo "==> hour $hour already replayed"
         continue
     fi
+    merge_prefixes=("$key")
+    if [ "$hour" = "00" ] && [ -e "${prev_files[0]}" ]; then
+        merge_prefixes+=("$prev_prefix")
+    fi
+    open_file=""
+    for prefix in "${merge_prefixes[@]}"; do
+        open_file=$(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
+            -maxdepth 1 -type f -name "${prefix}"*.pcap -mmin -10 \
+            -print -quit)
+        [ -n "$open_file" ] && break
+    done
+    if [ -n "$open_file" ]; then
+        echo "==> hour $hour capture still open (or modified < 10 min); skipping"
+        continue
+    fi
+    merged="$MERGE/$hour.pcap"
+    rm -f "$merged"
+    echo "==> merge hour $hour"
+    /usr/local/sbin/ndr-merge-capture.sh \
+        "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
+        "$merged" "${merge_prefixes[@]}" || {
+        echo "merge failed for hour $hour" >&2
+        exit 1
+    }
     echo "==> replay hour $hour"
     rm -rf "$raw_hour"
     pct exec 220 -- bash -lc "cd /data/repo && uv run ndr labgen replay \
@@ -103,6 +181,11 @@ for prefix in "${prefixes[@]}"; do
         --out /data/raw/$DAY/$hour \
         --site /data/zeek-site \
         --rules /data/rules/$RULES_DATE"
+    sha=$(sha256sum "$merged" | awk '{print $1}')
+    printf 'pcap_sha256=%s\nreplayed_at=%s\n' "$sha" "$(date -Is)" \
+        > "$raw_hour/.complete"
+    # The merged pcap is no longer needed once its raw logs are written.
+    rm -f "$merged"
 done
 
 # --------------------------------------------------------------------------
@@ -114,19 +197,21 @@ for raw_hour in "$RAW"/*; do
     [ -s "$raw_hour/raw/conn.log" ] || continue
     available_hours+=(--hour "$((10#$(basename "$raw_hour")))")
 done
+if [ "${#available_hours[@]}" -eq 0 ]; then
+    echo "no replayed hours to prepare for $DAY" >&2
+    exit 1
+fi
 labels_file="$LAB_ROOT/labels/labels-$DAY.json"
 manifest_args=(labgen day-manifest --day "$DAY" --out "$MANIFEST")
 if [ -s "$labels_file" ]; then
     manifest_args+=(--labels "$labels_file")
 fi
-if [ "${#available_hours[@]}" -gt 0 ]; then
-    manifest_args+=("${available_hours[@]}")
-fi
+manifest_args+=("${available_hours[@]}")
 echo "==> build manifest"
 "$UV" run -q --project "$REPO" ndr "${manifest_args[@]}"
 
 # --------------------------------------------------------------------------
-# 3. prepare run directories and QC
+# 3. prepare run directories (per-host benign slicing) and QC
 # --------------------------------------------------------------------------
 rm -rf "$RUNS"
 raw_dirs=()
@@ -134,10 +219,6 @@ for raw_hour in "$RAW"/*; do
     [ -s "$raw_hour/raw/conn.log" ] || continue
     raw_dirs+=("$raw_hour/raw")
 done
-if [ "${#raw_dirs[@]}" -eq 0 ]; then
-    echo "no replayed hours to prepare for $DAY" >&2
-    exit 1
-fi
 echo "==> prepare lab-v3 runs"
 "$UV" run -q --project "$REPO" python - "$MANIFEST" "$RUNS" "${raw_dirs[@]}" <<'PY'
 import json
@@ -146,6 +227,7 @@ from bisect import bisect_left
 from pathlib import Path
 
 from ndr.lab import load_lab_manifest
+from ndr.labgen.daily import slice_benign_runs
 from ndr.labgen.replay import prepare_lab_v3
 
 manifest = Path(sys.argv[1])
@@ -180,53 +262,87 @@ filtered.write_text(
 )
 print(f"dropped {len(runs) - len(kept)} run windows without conn events")
 paths = prepare_lab_v3(raws, filtered, out)
+
+# R28: slice benign runs by originating host so a flow appears in exactly one
+# benign run; attack traffic stays only in the attacker's run.
+counts = slice_benign_runs(paths, kept)
+print(f"sliced {len(counts)} benign runs by originating host")
+
+# A host may originate no traffic in an hour; its sliced benign run is empty
+# and would otherwise be an identical duplicate of another empty run. Drop it
+# from both the run tree and the manifest.
+empty_benign = {
+    run.run_id
+    for run in kept
+    if run.kind == "benign"
+    and not (out / run.run_id / "conn.jsonl").stat().st_size
+}
+if empty_benign:
+    import shutil
+
+    for run_id in sorted(empty_benign):
+        shutil.rmtree(out / run_id, ignore_errors=True)
+    kept = [run for run in kept if run.run_id not in empty_benign]
+    filtered.write_text(
+        json.dumps(
+            [run.model_dump(mode="json") for run in kept], indent=2
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"dropped {len(empty_benign)} empty benign runs")
+
+empty_attacks = [
+    run.run_id
+    for run in kept
+    if run.kind == "attack"
+    and not (out / run.run_id / "conn.jsonl").stat().st_size
+]
+if empty_attacks:
+    raise SystemExit(
+        "attack runs with no conn events: " + ", ".join(empty_attacks)
+    )
 print(f"prepared {len(paths)} lab-v3 runs in {out}")
 PY
 
 echo "==> dataset QC"
 "$UV" run -q --project "$REPO" ndr dataset-qc \
     --runs "$RUNS" --json "$RUNS/qc.json"
-
-# QC "clean" means dataset-qc completed and wrote its report; QC warnings
-# (duplicate_capture, coverage, attack_peer_contact) are logged but do not
-# block retention. A replay/prepare/QC *failure* exits earlier and keeps the
-# pcaps.
 [ -s "$RUNS/qc.json" ] || { echo "dataset-qc did not write $RUNS/qc.json" >&2; exit 1; }
-python3 - "$RUNS/qc.json" <<'PY'
+python3 - "$RUNS/qc.json" "$QC_HISTORY" <<'PY'
 import json
 import sys
+from datetime import UTC, datetime
+from pathlib import Path
 
-report = json.load(open(sys.argv[1], encoding="utf-8"))
+report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+summary = {
+    "checked_at": datetime.now(UTC).isoformat(),
+    "runs": len(report.get("runs", {})),
+    "flagged_runs": len(report.get("flagged_runs", [])),
+    "duplicate_groups": len(report.get("duplicate_captures", [])),
+    "flagged_sources": report.get("flagged_sources", []),
+}
+with Path(sys.argv[2]).open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps(summary, sort_keys=True) + "\n")
 print(
-    "QC:",
-    f"runs={report.get('flagged_runs') and len(report['flagged_runs'])}",
-    f"duplicate_groups={len(report.get('duplicate_captures', []))}",
-    f"flagged_sources={report.get('flagged_sources', [])}",
+    f"QC: runs={summary['runs']} flagged={summary['flagged_runs']} "
+    f"duplicate_groups={summary['duplicate_groups']} "
+    f"flagged_sources={summary['flagged_sources']}"
 )
 PY
 
-# Retention (ruling R27): compress the day's hourly raw captures (files older
-# than 10 minutes so the currently written hour is untouched), keep the
-# compressed copies for 48 h, then delete only those. Prepared runs and the
-# replay manifest stay permanent. Merged pcaps are reproducible from the
-# compressed raw streams and are removed after a clean prepare/QC.
+# --------------------------------------------------------------------------
+# 4. retention for this day (merged pcaps are already deleted per hour)
+# --------------------------------------------------------------------------
 echo "==> compressing $DAY raw captures"
 compressed=0
-if command -v zstd >/dev/null 2>&1; then
-    while IFS= read -r -d '' file; do
-        zstd -3 -q --rm "$file"
-        compressed=$((compressed + 1))
-    done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-        -maxdepth 1 -type f -name "${DAY_COMPACT}T*.pcap" -mmin +10 -print0)
-else
-    while IFS= read -r -d '' file; do
-        gzip -6 "$file"
-        compressed=$((compressed + 1))
-    done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-        -maxdepth 1 -type f -name "${DAY_COMPACT}T*.pcap" -mmin +10 -print0)
-fi
+while IFS= read -r -d '' file; do
+    compress_file "$file"
+    compressed=$((compressed + 1))
+done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
+    -maxdepth 1 -type f -name "${DAY_COMPACT}T*.pcap" -mmin +10 -print0)
 echo "==> compressed $compressed hourly capture files"
-rm -f "$MERGE"/*.pcap
 
 deleted=0
 for pattern in '*.pcap.zst' '*.pcap.gz'; do

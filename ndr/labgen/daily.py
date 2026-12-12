@@ -7,6 +7,7 @@ day-manifest`` after the day's captures have been replayed and prepared.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -106,6 +107,53 @@ def build_day_manifest(
 
     runs.extend(attacks)
     return runs
+
+
+def slice_benign_run(run_dir: Path, host_ip: str) -> int:
+    """Keep only records originated by ``host_ip`` in a prepared benign run.
+
+    ``prepare_lab_runs`` slices by time only, so the seven per-host windows of
+    one hour share the whole hour's traffic (including an attack flow). Keeping
+    records with ``id.orig_h`` equal to the run's host makes every flow appear
+    in exactly one benign run, and attack traffic only in the attacker's run
+    (which the manifest drops around the attack window).
+    """
+
+    run_dir = Path(run_dir)
+    kept_total = 0
+    for path in sorted(run_dir.glob("*.jsonl")):
+        kept: list[str] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("id.orig_h") == host_ip:
+                kept.append(line)
+        path.write_text(
+            "\n".join(kept) + ("\n" if kept else ""), encoding="utf-8"
+        )
+        kept_total += len(kept)
+    return kept_total
+
+
+def slice_benign_runs(
+    prepared: Sequence[Path], runs: Sequence[GroundTruthRun]
+) -> dict[str, int]:
+    """Apply :func:`slice_benign_run` to every benign run; return counts."""
+
+    by_id = {path.name: Path(path) for path in prepared}
+    counts: dict[str, int] = {}
+    for run in runs:
+        if run.kind != "benign" or not run.victim_ip:
+            continue
+        path = by_id.get(run.run_id)
+        if path is None:
+            continue
+        counts[run.run_id] = slice_benign_run(path, run.victim_ip)
+    return counts
 
 
 def labels_from_file(path: Path) -> list[GroundTruthRun]:

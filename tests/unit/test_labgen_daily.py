@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 from ndr.contracts import GroundTruthRun
-from ndr.labgen.daily import build_day_manifest
+from ndr.labgen.daily import build_day_manifest, slice_benign_runs
 from ndr.labgen.day import day_start_for
 
 DAY = "2026-12-12"
@@ -118,3 +119,60 @@ def test_partial_day_can_restrict_hours():
     runs = build_day_manifest(DAY, [], HOSTS, hours=[6, 7])
     assert len(runs) == 2 * len(HOSTS)
     assert {run.run_id.rsplit("-", 1)[-1] for run in runs} == {"06", "07"}
+
+
+def test_slice_benign_runs_puts_each_flow_in_one_host_run(tmp_path):
+    client = "10.77.0.11"
+    victim = "10.77.0.10"
+    client_run = GroundTruthRun(
+        run_id="benign-2026-12-12-client1-07",
+        scenario="benign",
+        kind="benign",
+        variant="daily",
+        start_ts=datetime.fromtimestamp(day_start_for(DAY) + 7 * 3600, UTC),
+        end_ts=datetime.fromtimestamp(day_start_for(DAY) + 8 * 3600, UTC),
+        victim_ip=client,
+        tool="labgen",
+        source="lab-v3",
+        environment="pve",
+    )
+    victim_run = client_run.model_copy(
+        update={"run_id": "benign-2026-12-12-victim-07", "victim_ip": victim}
+    )
+    client_dir = tmp_path / client_run.run_id
+    victim_dir = tmp_path / victim_run.run_id
+    for directory in (client_dir, victim_dir):
+        directory.mkdir()
+        (directory / "dns.jsonl").write_text("")
+    records = [
+        {"id.orig_h": client, "id.resp_h": victim, "note": "client->victim"},
+        {"id.orig_h": victim, "id.resp_h": "10.77.0.30", "note": "victim->service"},
+        {"id.orig_h": client, "id.resp_h": "10.77.0.40", "note": "attack"},
+        {"no_id_orig": True, "note": "eve/notice record"},
+    ]
+    for directory in (client_dir, victim_dir):
+        (directory / "conn.jsonl").write_text(
+            "\n".join(json.dumps(record) for record in records) + "\n"
+        )
+
+    counts = slice_benign_runs([client_dir, victim_dir], [client_run, victim_run])
+
+    client_records = [
+        json.loads(line)
+        for line in (client_dir / "conn.jsonl").read_text().splitlines()
+    ]
+    victim_records = [
+        json.loads(line)
+        for line in (victim_dir / "conn.jsonl").read_text().splitlines()
+    ]
+    assert counts == {client_run.run_id: 2, victim_run.run_id: 1}
+    assert [record["note"] for record in client_records] == [
+        "client->victim",
+        "attack",
+    ]
+    assert [record["note"] for record in victim_records] == ["victim->service"]
+    client_ids = {id(record) for record in client_records}
+    assert client_ids.isdisjoint({id(record) for record in victim_records})
+    assert not any(
+        record.get("no_id_orig") for record in client_records + victim_records
+    )

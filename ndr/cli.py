@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -531,6 +532,13 @@ def _site_commit(site_dir: Path) -> str:
     return result.stdout.strip() or "unknown"
 
 
+def _label_exit_code(label: GroundTruthRun) -> int | None:
+    import re
+
+    match = re.search(r"exit_code=(-?\d+)", label.notes)
+    return int(match.group(1)) if match else None
+
+
 def _write_labels(path: Path, labels: dict[str, GroundTruthRun]) -> None:
     """Write labels atomically, sorted by run window then run id."""
 
@@ -557,12 +565,47 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
         split=args.split, day_start=day_start, seed=args.seed
     )
     aborted = 0
+    failed = 0
+    skipped = 0
     for run in planned:
+        if not args.dry_run:
+            delay = run.start_ts - time.time()
+            if delay > 0:
+                print(
+                    f"waiting {delay:.0f}s for "
+                    f"{run.detector}/{run.variant_id} at "
+                    f"{datetime.fromtimestamp(run.start_ts, UTC).isoformat()}",
+                    flush=True,
+                )
+                time.sleep(delay)
+            elif -delay > 15 * 60:
+                skipped += 1
+                print(
+                    f"skipped {run.detector}/{run.variant_id}: planned start "
+                    f"is {-delay:.0f}s in the past",
+                    file=sys.stderr,
+                )
+                continue
         try:
             label = attacks.run_attack(run, dry_run=args.dry_run)
         except attacks.LabRunAborted as exc:
             aborted += 1
             print(f"aborted {run.detector}/{run.variant_id}: {exc}", file=sys.stderr)
+            continue
+        exit_code = _label_exit_code(label)
+        # hydra returns 1 when no password was found (completed brute force);
+        # 124 is the planned timeout of long-running attacks. Anything else is
+        # an unexpected failure: keep the run log but do not label its window.
+        if exit_code is not None and exit_code not in (0, 1, 124):
+            failed += 1
+            marked = label.model_copy(
+                update={"notes": f"{label.notes}; failed_exit={exit_code}"}
+            )
+            print(
+                f"failed {run.detector}/{run.variant_id}: unexpected exit "
+                f"{exit_code}; run kept under the attack output root",
+                file=sys.stderr,
+            )
             continue
         merged[label.run_id] = label
         # Write after each run so a crash or a killed collection still leaves
@@ -574,10 +617,10 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
         )
     _write_labels(labels_path, merged)
     print(
-        f"{len(planned)} runs, {aborted} aborted, "
-        f"{len(merged)} labels in {labels_path}"
+        f"{len(planned)} runs, {aborted} aborted, {failed} failed, "
+        f"{skipped} skipped, {len(merged)} labels in {labels_path}"
     )
-    return 1 if aborted else 0
+    return 1 if (aborted or failed or skipped) else 0
 
 
 def _cmd_labgen_day_manifest(args: argparse.Namespace) -> int:

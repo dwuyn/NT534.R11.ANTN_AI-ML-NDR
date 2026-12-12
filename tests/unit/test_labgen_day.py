@@ -53,7 +53,8 @@ def test_run_day_skips_ended_actions_and_logs_count(monkeypatch, capsys):
     from ndr.labgen.benign import BenignAction
 
     now = time.time()
-    day_start = day_start_for("today")
+    day_start = now - 3600.0
+    monkeypatch.setattr("ndr.labgen.day.day_start_for", lambda day: day_start)
     in_progress = BenignAction(
         kind="web",
         start_offset=now - day_start - 5,

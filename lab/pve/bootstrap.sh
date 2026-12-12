@@ -168,6 +168,22 @@ create_ct 210 ndr-client1 10.77.0.11 512 1 hdd-main:8
 create_ct 211 ndr-client2 10.77.0.12 512 1 hdd-main:8
 create_ct 212 ndr-client3 10.77.0.13 512 1 hdd-main:8
 
+# iodine/dnscat2 need /dev/net/tun inside the client containers (LXC does not
+# pass it through by default).
+ensure_tun() {
+    local id=$1
+    grep -q "c 10:200 rwm" "/etc/pve/lxc/$id.conf" || \
+        echo "lxc.cgroup2.devices.allow: c 10:200 rwm" >> "/etc/pve/lxc/$id.conf"
+    grep -q "lxc.mount.entry: /dev/net/tun" "/etc/pve/lxc/$id.conf" || \
+        echo "lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file,optional" >> "/etc/pve/lxc/$id.conf"
+    if [ -n "$(pct status "$id" 2>/dev/null | grep -o running || true)" ]; then
+        pct reboot "$id" >/dev/null 2>&1 || true
+    fi
+}
+for id in 210 211 212; do
+    ensure_tun "$id"
+done
+
 if ! pct status 220 >/dev/null 2>&1; then
     log "creating CT 220 ndr-replay"
     pct create 220 "$TEMPLATE" \
@@ -305,6 +321,7 @@ install -m 0755 "$SELF_DIR/capture.sh" /usr/local/sbin/ndr-capture.sh
 install -m 0755 "$SELF_DIR/merge-capture.sh" /usr/local/sbin/ndr-merge-capture.sh
 install -m 0755 "$SELF_DIR/daily.sh" /usr/local/sbin/ndr-daily.sh
 install -m 0755 "$SELF_DIR/benign-start.sh" /usr/local/sbin/ndr-benign-start.sh
+install -m 0755 "$SELF_DIR/attack.sh" /usr/local/sbin/ndr-attack.sh
 install -m 0644 "$SELF_DIR/systemd/ndr-capture.service" /etc/systemd/system/
 install -m 0644 "$SELF_DIR/systemd/ndr-firewall.service" /etc/systemd/system/
 install -m 0644 "$SELF_DIR/systemd/ndr-benign@.service" /etc/systemd/system/

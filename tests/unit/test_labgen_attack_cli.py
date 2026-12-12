@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time as clock
 from datetime import UTC, datetime
 
 from ndr import cli
@@ -8,7 +9,9 @@ from ndr.contracts import GroundTruthRun
 from ndr.labgen.attacks import AttackRun, LabRunAborted
 
 
-def _attack_run(tag: str = "one", *, start: float = 1000.0) -> AttackRun:
+def _attack_run(tag: str = "one", *, start: float | None = None) -> AttackRun:
+    if start is None:
+        start = clock.time()
     return AttackRun(
         detector="D2",
         variant_id="nmap_fast",
@@ -21,7 +24,14 @@ def _attack_run(tag: str = "one", *, start: float = 1000.0) -> AttackRun:
     )
 
 
-def _label(run_id: str, *, start: float = 1000.0) -> GroundTruthRun:
+def _label(
+    run_id: str,
+    *,
+    start: float | None = None,
+    notes: str = "evasive=false; exit_code=0",
+) -> GroundTruthRun:
+    if start is None:
+        start = clock.time()
     return GroundTruthRun(
         run_id=run_id,
         scenario="port_scan",
@@ -36,6 +46,7 @@ def _label(run_id: str, *, start: float = 1000.0) -> GroundTruthRun:
         expected_detection=["D2"],
         environment="pve",
         cv_group="D2",
+        notes=notes,
     )
 
 
@@ -73,12 +84,15 @@ def test_attack_dry_run_writes_labels_without_executing(monkeypatch, tmp_path, c
 
 
 def test_attack_aborts_are_logged_and_affect_exit_code(monkeypatch, tmp_path, capsys):
-    runs = [_attack_run("one", start=1000.0), _attack_run("two", start=2000.0)]
+    runs = [_attack_run("one"), _attack_run("two")]
+    calls = 0
 
     def fake_run(run, *, dry_run=False):
-        if run.start_ts == 1000.0:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
             raise LabRunAborted("CT 201 listener did not start")
-        return _label("lab-d2-nmap_fast-2000", start=2000.0)
+        return _label("lab-d2-nmap_fast-2000")
 
     monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: runs)
     monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
@@ -105,13 +119,13 @@ def test_attack_aborts_are_logged_and_affect_exit_code(monkeypatch, tmp_path, ca
 
 
 def test_attack_merges_with_earlier_labels(monkeypatch, tmp_path):
-    earlier = _label("lab-d2-nmap_fast-500", start=500.0)
+    earlier = _label("lab-d2-nmap_fast-500")
     (tmp_path / "labels-2026-12-12.json").write_text(
         json.dumps([earlier.model_dump(mode="json")]), encoding="utf-8"
     )
 
     def fake_run(run, *, dry_run=False):
-        return _label("lab-d2-nmap_fast-1000", start=1000.0)
+        return _label("lab-d2-nmap_fast-1000")
 
     monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run()])
     monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
@@ -138,4 +152,109 @@ def test_attack_merges_with_earlier_labels(monkeypatch, tmp_path):
     assert [item["run_id"] for item in labels] == [
         "lab-d2-nmap_fast-500",
         "lab-d2-nmap_fast-1000",
+    ]
+
+
+def test_attack_sleeps_for_planned_start_and_skips_past(monkeypatch, tmp_path, capsys):
+    now = clock.time()
+    runs = [
+        _attack_run("future", start=now + 30),
+        _attack_run("past", start=now - 1200),
+    ]
+    sleeps: list[float] = []
+    calls: list[float] = []
+
+    def fake_run(run, *, dry_run=False):
+        calls.append(run.start_ts)
+        return _label("lab-d2-nmap_fast-future")
+
+    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: runs)
+    monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
+    monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: sleeps.append(seconds))
+
+    code = cli.main(
+        [
+            "labgen",
+            "attack",
+            "--split",
+            "train",
+            "--day",
+            "2026-12-12",
+            "--seed",
+            "7",
+            "--out",
+            str(tmp_path),
+        ]
+    )
+
+    assert code == 1  # the past run was skipped
+    assert calls == [runs[0].start_ts]
+    assert sleeps and 25 <= sleeps[0] <= 31
+    assert "skipped D2/nmap_fast" in capsys.readouterr().err
+    labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
+    assert [item["run_id"] for item in labels] == ["lab-d2-nmap_fast-future"]
+
+
+def test_attack_excludes_unexpected_exit(monkeypatch, tmp_path, capsys):
+    def fake_run(run, *, dry_run=False):
+        return _label("lab-d2-nmap_fast-bad", notes="evasive=false; exit_code=2")
+
+    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run()])
+    monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
+
+    code = cli.main(
+        [
+            "labgen",
+            "attack",
+            "--split",
+            "train",
+            "--day",
+            "2026-12-12",
+            "--seed",
+            "7",
+            "--out",
+            str(tmp_path),
+        ]
+    )
+
+    assert code == 1
+    assert "failed D2/nmap_fast" in capsys.readouterr().err
+    labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
+    assert labels == []
+
+
+def test_attack_accepts_expected_nonzero_exits(monkeypatch, tmp_path):
+    codes = iter((1, 124))
+
+    def fake_run(run, *, dry_run=False):
+        code = next(codes)
+        return _label(f"lab-d2-nmap_fast-{code}", notes=f"evasive=false; exit_code={code}")
+
+    monkeypatch.setattr(
+        "ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run(), _attack_run()]
+    )
+    monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
+    monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
+
+    assert (
+        cli.main(
+            [
+                "labgen",
+                "attack",
+                "--split",
+                "train",
+                "--day",
+                "2026-12-12",
+                "--seed",
+                "7",
+                "--out",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
+    assert sorted(item["run_id"] for item in labels) == [
+        "lab-d2-nmap_fast-1",
+        "lab-d2-nmap_fast-124",
     ]

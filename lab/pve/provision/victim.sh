@@ -31,6 +31,15 @@ EOF
 systemctl enable --now vsftpd
 systemctl restart vsftpd
 
+# Hydra's parallel SSH attempts trip OpenSSH 10 PerSourcePenalties, which
+# disables all children before any auth failure is logged. The lab needs the
+# failed attempts (D3 features and Zeek ssh.log).
+if ! grep -q '^PerSourcePenalties no' /etc/ssh/sshd_config; then
+    printf '\nMaxStartups 100:30:200\nPerSourcePenalties no\n' >> /etc/ssh/sshd_config
+fi
+sshd -t
+systemctl restart ssh
+
 cat > /var/www/html/index.html <<'EOF'
 <!doctype html>
 <html><head><title>NDR lab victim</title></head>
