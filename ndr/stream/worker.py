@@ -75,6 +75,19 @@ from ndr.stream.sink import (
     ElasticSink,
 )
 from ndr.stream.window import RollingState, batch_events, rebuild_from_events
+from ndr.zeek import (
+    parse_conn_obj,
+    parse_dce_rpc_obj,
+    parse_dns_obj,
+    parse_files_obj,
+    parse_ftp_obj,
+    parse_http_obj,
+    parse_intel_obj,
+    parse_smb_files_obj,
+    parse_smb_mapping_obj,
+    parse_ssh_obj,
+    parse_ssl_obj,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1217,16 +1230,53 @@ def _redis_from_url(url: str) -> RedisClient:
 # State rebuild from Elasticsearch
 # ---------------------------------------------------------------------------
 
+#: Raw-record validators, one per log family, reusing the exact parsers the
+#: batch feature builders apply.  Filebeat's zeek/suricata modules write
+#: ECS-shaped documents (``source.ip``, ``zeek.session_id`` instead of
+#: ``uid``/``ts``/``proto``/``id.*``); ingesting one would poison the scratch
+#: run and make every later scoring pass raise, so only documents a live
+#: scoring pass could read may enter the rebuilt state.
+_REBUILD_VALIDATORS: dict[str, Callable[[dict[str, Any]], object | None]] = {
+    "conn": parse_conn_obj,
+    "dns": parse_dns_obj,
+    "http": parse_http_obj,
+    "ssh": parse_ssh_obj,
+    "ftp": parse_ftp_obj,
+    "files": parse_files_obj,
+    "ssl": parse_ssl_obj,
+    "smb_mapping": parse_smb_mapping_obj,
+    "smb_files": parse_smb_files_obj,
+    "dce_rpc": parse_dce_rpc_obj,
+    "intel": parse_intel_obj,
+    "notice": parse_notice,
+    "eve": parse_alert,
+}
+
+
+def _raw_shape_ok(event: dict[str, Any]) -> bool:
+    """True when the document's family parser accepts this raw record."""
+
+    validator = _REBUILD_VALIDATORS.get(log_type_of(event))
+    if validator is None:
+        return False
+    try:
+        return validator(event) is not None
+    except (TypeError, ValueError):
+        return False
+
 
 def _rebuild_events(
     config: StreamConfig, *, now: float | None = None
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], bool, int]:
     """Query the last horizon of Filebeat documents for a restart rebuild.
 
     Elasticsearch 9 disables fielddata on ``_id``, so pagination sorts on
     ``@timestamp`` with ``_shard_doc`` as the tiebreaker inside a
-    point-in-time search.  Records are returned by timestamp, and a failed
-    page keeps the pages already read (``rebuild_ok`` is then ``False``).
+    point-in-time search.  Records are returned by timestamp; each document
+    must pass the parser of the log family it claims, and documents that fail
+    are skipped and counted.  A failed page keeps the pages already read
+    (``rebuild_ok`` is then ``False``), and so does a page that is mostly
+    unparsable — the symptom of querying ECS-shaped indices.
     """
 
     moment = time.time() if now is None else now
@@ -1241,15 +1291,17 @@ def _rebuild_events(
         pit = json.loads(body).get("id")
     except (RuntimeError, ValueError, AttributeError) as exc:
         logger.warning("state rebuild unavailable: %s", exc)
-        return [], False
+        return [], False, 0
     if not isinstance(pit, str) or not pit:
         logger.warning("state rebuild unavailable: no point-in-time id")
-        return [], False
+        return [], False, 0
 
     events: list[dict[str, Any]] = []
     search_after: list[Any] | None = None
     ok = False
     failed = False
+    shape_failed = False
+    skipped_shape = 0
     try:
         while True:
             query: dict[str, Any] = {
@@ -1305,14 +1357,40 @@ def _rebuild_events(
             )
             if not isinstance(hits, list) or not hits:
                 break
+            page_failed = 0
             for hit in hits:
                 source = hit.get("_source") if isinstance(hit, dict) else None
                 if not isinstance(source, dict):
+                    page_failed += 1
+                    skipped_shape += 1
                     continue
                 try:
-                    events.append(normalize_event(dict(source)))
-                except ValueError as exc:
-                    logger.warning("skipping rebuild document: %s", exc)
+                    event = normalize_event(dict(source))
+                except ValueError:
+                    page_failed += 1
+                    skipped_shape += 1
+                    continue
+                if not _raw_shape_ok(event):
+                    page_failed += 1
+                    skipped_shape += 1
+                    continue
+                events.append(event)
+            if page_failed * 2 > len(hits):
+                shape_failed = True
+                logger.warning(
+                    "rebuild_ok=false: %d of %d documents in one page failed "
+                    "raw-shape validation (rebuild_skipped_shape=%d); the "
+                    "queried indices are likely ECS-shaped — Filebeat's "
+                    "zeek/suricata modules write source.ip/zeek.session_id "
+                    "instead of uid/ts/proto/id.*. Keeping the %d validated "
+                    "records read so far; fix the index that feeds the "
+                    "rebuild, not the worker.",
+                    page_failed,
+                    len(hits),
+                    skipped_shape,
+                    len(events),
+                )
+                break
             if len(hits) < _REBUILD_PAGE_SIZE:
                 break
             sort_values = (
@@ -1331,7 +1409,7 @@ def _rebuild_events(
         except (RuntimeError, ValueError, AttributeError) as exc:
             logger.warning("could not close the rebuild point-in-time: %s", exc)
     events.sort(key=lambda event: float(event["ts"]))
-    return events, ok and not failed
+    return events, ok and not failed and not shape_failed, skipped_shape
 
 
 # ---------------------------------------------------------------------------
@@ -1346,6 +1424,7 @@ def _heartbeat(
     now: float,
     rebuilt_events: int,
     rebuild_ok: bool,
+    rebuild_skipped_shape: int,
     started: float,
 ) -> None:
     elapsed = max(now - started, 1e-9)
@@ -1368,6 +1447,7 @@ def _heartbeat(
         "model_versions": dict(processor.model_versions),
         "rebuilt_events": rebuilt_events,
         "rebuild_ok": rebuild_ok,
+        "rebuild_skipped_shape": rebuild_skipped_shape,
     }
     try:
         sink.heartbeat(payload)
@@ -1433,11 +1513,16 @@ def run_worker(
     owned_client = client is None
     connection = client if client is not None else _redis_from_url(config.redis_url)
 
-    rebuilt, rebuild_ok = (rebuild or _rebuild_events)(config)
+    rebuilt, rebuild_ok, rebuild_skipped_shape = (
+        rebuild or _rebuild_events
+    )(config)
     if rebuilt:
         processor.seed(rebuilt, now=time.time())
     logger.info(
-        "rebuilt_events=%d rebuild_ok=%s", len(rebuilt), rebuild_ok
+        "rebuilt_events=%d rebuild_ok=%s rebuild_skipped_shape=%d",
+        len(rebuilt),
+        rebuild_ok,
+        rebuild_skipped_shape,
     )
     replay: deque[str | bytes] = deque()
 
@@ -1501,6 +1586,7 @@ def run_worker(
             now=now,
             rebuilt_events=len(rebuilt),
             rebuild_ok=rebuild_ok,
+            rebuild_skipped_shape=rebuild_skipped_shape,
             started=started,
         )
         last_heartbeat = now
@@ -1576,6 +1662,16 @@ def run_worker(
             event = normalize_event(payload)
         except (ValueError, TypeError) as exc:
             logger.warning("dropping invalid queue entry: %s", exc)
+            discard(value)
+            return
+        if not _raw_shape_ok(event):
+            # A record no detector parser accepts would sit in the scratch
+            # run and make every later scoring pass raise, blocking the
+            # queue forever; drop it before it can poison state.
+            logger.warning(
+                "dropping queue entry no detector parser accepts: %r",
+                value[:120],
+            )
             discard(value)
             return
         status = processor.ingest(event)
