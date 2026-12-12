@@ -123,6 +123,17 @@ LAB_RUN_FILENAMES = {
 LAB_TWO_COMPONENT_DETECTORS = frozenset({"D2", "D3", "D5", "D6", "D7"})
 LAB_RESOLVERS = frozenset({"10.77.0.30"})
 LAB_FP_BUDGET_PER_DAY = 1.0
+# R69: the lab corpus is much thinner than the public one, so a detector that
+# uses the public window gate produces too few benign calibration windows to
+# resolve the production FP budget. These per-detector overrides apply to lab
+# training only; the public/prelab trainers keep their own defaults.
+LAB_CALIBRATION: dict[str, dict[str, int]] = {
+    # Every auth record can seed a window; the ``auth_fail_count >= 5`` guard
+    # still gates alerts, exactly as the public D3 model does.
+    "D3": {"min_events": 1},
+    # A window holding >= 3 distinct names is still meaningful for D7.
+    "D7": {"min_events": 3},
+}
 
 
 class LabTrainingRefused(ValueError):
@@ -432,16 +443,26 @@ def _train_baseline(
     seed: int,
     fp_budget_per_day: float,
     resolvers: Collection[str],
+    min_events: int | None = None,
 ) -> ModelMetadata:
-    """Build the detector profile and legacy artifacts the lab model reuses."""
+    """Build the detector profile and legacy artifacts the lab model reuses.
+
+    ``min_events`` overrides the detector's window gate when the lab
+    calibration table sets one; it is stored in the metadata so the
+    two-component snapshot builder uses the same gate.
+    """
 
     if detector == "D2":
         return train_scan(
             split, out_dir, fp_budget_per_day=fp_budget_per_day
         )
     if detector == "D3":
+        extra = {} if min_events is None else {"min_events": min_events}
         return train_brute(
-            split, out_dir, fp_budget_per_day=fp_budget_per_day
+            split,
+            out_dir,
+            fp_budget_per_day=fp_budget_per_day,
+            **extra,
         )
     if detector == "D5":
         # The lab path fits its own supervised/iforest pair below; the D5
@@ -461,11 +482,13 @@ def _train_baseline(
             fp_budget_per_day=fp_budget_per_day,
         )
     if detector == "D7":
+        extra = {} if min_events is None else {"min_events": min_events}
         return train_dns_heuristic(
             split,
             out_dir,
             fp_budget_per_day=fp_budget_per_day,
             resolvers=resolvers,
+            **extra,
         )
     raise ValueError(f"detector {detector!r} has no two-component baseline trainer")
 
@@ -587,7 +610,9 @@ def _fit_two_component(
         load_runs(split.calibration, LAB_RUN_FILENAMES[detector]),
         "calibration",
     )
-    guard = calibration_guard(detector)
+    guard = calibration_guard(
+        detector, min_events=metadata.training.get("min_events")
+    )
     levels = component_levels(detector)
     calibration_levels: dict[str, dict] = {}
     thresholds: dict[str | None, float] = {}
@@ -774,6 +799,7 @@ def train_lab_detector(
         seed,
         fp_budget_per_day,
         tuple(resolvers),
+        min_events=LAB_CALIBRATION.get(detector, {}).get("min_events"),
     )
     return _fit_two_component(
         detector, split, out_dir, seed, fp_budget_per_day

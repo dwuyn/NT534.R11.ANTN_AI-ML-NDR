@@ -87,7 +87,7 @@ def score_dns(
                 calibrator_heuristic,
                 calibrator_heuristic.p_values(raw, ids),
                 metadata.threshold,
-                [dns_guard(snapshot.features) for snapshot in snapshots],
+                [dns_guard(snapshot.features, min_unique=min_events) for snapshot in snapshots],
             )
             contributions = [
                 contribution_vector(
@@ -112,7 +112,7 @@ def score_dns(
                 calibrator_lgbm,
                 p_values,
                 metadata.threshold,
-                [dns_guard(snapshot.features) for snapshot in snapshots],
+                [dns_guard(snapshot.features, min_unique=min_events) for snapshot in snapshots],
                 beyond_benign_range,
             )
             contributions = shap_matrix(lgbm, matrix)

@@ -654,7 +654,9 @@ def _heuristic_events(
 ) -> list[DetectionEvent]:
     ids = [snapshot.snapshot_id for snapshot in snapshots]
     threshold = calibrator.threshold(budget, components=1)
-    guard = event_guard(detector)
+    guard = event_guard(
+        detector, min_events=metadata.training.get("min_events")
+    )
     rows = score_rows(
         calibrator,
         calibrator.p_values(_heuristic_raw(detector, snapshots), ids),
@@ -690,7 +692,9 @@ def _iforest_events(
     matrix = feature_matrix(snapshots, features)
     ids = [snapshot.snapshot_id for snapshot in snapshots]
     threshold = calibrator.threshold(budget, components=COMPONENTS)
-    guard = event_guard(detector)
+    guard = event_guard(
+        detector, min_events=metadata.training.get("min_events")
+    )
     rows = score_rows(
         calibrator,
         calibrator.p_values(iforest_raw_scores(forest, matrix), ids),
@@ -804,7 +808,9 @@ def _ablation_events(
         ids,
     )
     threshold = ablation.thresholds[level]
-    guard = event_guard(detector)
+    guard = event_guard(
+        detector, min_events=metadata.training.get("min_events")
+    )
     rows = score_rows(
         calibrator_supervised,
         p_combined,

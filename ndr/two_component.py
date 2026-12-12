@@ -16,6 +16,7 @@ pair.
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
+from functools import partial
 from pathlib import Path
 
 import joblib
@@ -139,12 +140,14 @@ def detector_features(detector: str) -> tuple[str, ...]:
     raise ValueError(f"detector {detector!r} has no two-component feature list")
 
 
-def calibration_guard(detector: str):
+def calibration_guard(detector: str, *, min_events: int | None = None):
     """Guard filter for the calibration sample, or ``None`` for all windows.
 
     R17b restricts the D5 and D7 calibration distributions to windows the
     emission guard would let through; a slow beacon or a one-query-per-minute
-    tunnel must still be calibrated against the windows that can alert.
+    tunnel must still be calibrated against the windows that can alert. A lab
+    D7 model passes its lowered ``min_events`` (R69) so the guard matches the
+    window gate that produced the model.
     """
 
     if detector == "D5":
@@ -154,11 +157,13 @@ def calibration_guard(detector: str):
     if detector == "D7":
         from ndr.features.heuristics import dns_guard
 
-        return dns_guard
+        if min_events is None:
+            return dns_guard
+        return partial(dns_guard, min_unique=min_events)
     return None
 
 
-def event_guard(detector: str):
+def event_guard(detector: str, *, min_events: int | None = None):
     if detector == "D2":
         from ndr.features.heuristics import scan_guard
 
@@ -178,7 +183,9 @@ def event_guard(detector: str):
     if detector == "D7":
         from ndr.features.heuristics import dns_guard
 
-        return dns_guard
+        if min_events is None:
+            return dns_guard
+        return partial(dns_guard, min_unique=min_events)
     raise ValueError(f"detector {detector!r} has no two-component guard")
 
 
@@ -394,7 +401,7 @@ def score_two_component(
             budget, components=COMPONENTS
         )
     )
-    guard = event_guard(detector)
+    guard = event_guard(detector, min_events=metadata.training.get("min_events"))
     rows = score_rows(
         calibrator_supervised,
         p_combined,
