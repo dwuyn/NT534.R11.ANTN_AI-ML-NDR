@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import socket
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -504,6 +505,39 @@ def test_repeated_alerts_keep_first_ingest_and_skip_unchanged(
     assert restarted.index_alerts([changed_again]) == 1
     third = fake_es.bulk_calls[2][0][2]
     assert third["event"]["ingested"] == first["event"]["ingested"]
+
+
+def test_rising_risk_restamps_ingest_and_same_risk_keeps_it(
+    tmp_path: Path, fake_es: FakeES
+) -> None:
+    sink = ElasticSink(fake_es.config(), tmp_path / "spool")
+    rule_only = _alert().model_copy(update={"risk": 50, "level": "medium"})
+
+    assert sink.index_alerts([rule_only]) == 1
+    first = fake_es.bulk_calls[0][0][2]["event"]["ingested"]
+
+    time.sleep(0.005)
+    escalated = rule_only.model_copy(
+        update={
+            "risk": 80,
+            "level": "high",
+            "count": 2,
+            "last_seen": MOMENT + timedelta(seconds=60),
+        }
+    )
+    assert sink.index_alerts([escalated]) == 1
+    second = fake_es.bulk_calls[1][0][2]["event"]["ingested"]
+    assert second != first
+
+    same_risk = escalated.model_copy(
+        update={
+            "count": 3,
+            "last_seen": MOMENT + timedelta(seconds=120),
+        }
+    )
+    assert sink.index_alerts([same_risk]) == 1
+    third = fake_es.bulk_calls[2][0][2]["event"]["ingested"]
+    assert third == second
 
 
 def test_alert_failure_spools_and_replays(tmp_path: Path, fake_es: FakeES) -> None:

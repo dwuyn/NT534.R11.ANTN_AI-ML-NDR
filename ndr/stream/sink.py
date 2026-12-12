@@ -158,6 +158,44 @@ def _alert_fingerprint(alert: AlertEvent) -> str:
     return json.dumps([alert.risk, alert.level, alert.count, bucket])
 
 
+#: Risk at which the shipped Kibana rule fires (``ndr.risk >= 60``).  A first
+#: crossing must be visible to a rule that looks back on ingestion time.
+_ALERT_RISK_THRESHOLD = 60.0
+_ALERT_LEVEL_RANK = {
+    "low": 0,
+    "medium": 1,
+    "high": 2,
+    "critical": 3,
+}
+
+
+def _alert_escalates(record: Mapping[str, Any], alert: AlertEvent) -> bool:
+    """True when a rewrite raises the signal or first crosses the rule line.
+
+    Risk and level only move upward for one incident id (an ML seed joins a
+    rule-only alert, corroboration bonuses add risk), so an increase is an
+    escalation that must be published immediately; a count/last-seen rewrite
+    at the same risk and level keeps the pinned ingestion time.
+    """
+
+    previous = record.get("risk")
+    risk = float(alert.risk)
+    if isinstance(previous, bool) or not isinstance(previous, (int, float)):
+        # No baseline (first write or a state file from before this field):
+        # re-stamp rather than risk hiding an escalation.
+        return True
+    if risk > float(previous):
+        return True
+    if float(previous) < _ALERT_RISK_THRESHOLD <= risk:
+        return True
+    previous_level = record.get("level")
+    if not isinstance(previous_level, str):
+        previous_level = None
+    return _ALERT_LEVEL_RANK.get(alert.level, 0) > _ALERT_LEVEL_RANK.get(
+        previous_level, 0
+    )
+
+
 def _document(model: DetectionEvent) -> dict[str, Any]:
     document = model.model_dump(mode="json")
     document["@timestamp"] = document["timestamp"]
@@ -243,11 +281,15 @@ class ElasticSink:
         return self._index(entries)
 
     def index_alerts(self, alerts: Sequence[AlertEvent]) -> int:
-        """Write changed alerts, keeping each id's first ``event.ingested``.
+        """Write changed alerts, pinning ``event.ingested`` against rewrite churn.
 
         An alert the worker re-emits unchanged would otherwise be rewritten
         every batch; the new ``_version`` makes Kibana treat it as a new
-        signal, so identical content is not indexed again at all.
+        signal, so identical content is not indexed again at all.  A rewrite
+        that keeps the same risk and level reuses the first ingestion time,
+        while a rising risk/level (or a first crossing of the Kibana rule
+        threshold) is re-stamped so the rule's ingestion-time lookback sees
+        the escalation.
         """
 
         if not alerts:
@@ -265,18 +307,28 @@ class ElasticSink:
                     "ingested": stamp,
                     "ingested_ts": time.time(),
                     "fingerprint": None,
+                    "risk": None,
+                    "level": None,
                 }
             fingerprint = _alert_fingerprint(alert)
             if record.get("fingerprint") == fingerprint:
                 continue
+            ingested = record["ingested"]
+            ingested_ts = record.get("ingested_ts")
+            if _alert_escalates(record, alert):
+                ingested = stamp
+                ingested_ts = time.time()
             updates[alert.alert_id] = {
-                **record,
+                "ingested": ingested,
+                "ingested_ts": ingested_ts,
                 "fingerprint": fingerprint,
+                "risk": float(alert.risk),
+                "level": alert.level,
             }
             entries.append(
                 (
                     self._action(self.alerts_index, alert.alert_id),
-                    alert_doc(alert, ingested=record["ingested"]),
+                    alert_doc(alert, ingested=ingested),
                 )
             )
         accepted = self._index(entries)
