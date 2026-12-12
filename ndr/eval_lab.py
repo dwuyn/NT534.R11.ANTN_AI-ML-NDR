@@ -113,6 +113,11 @@ NOTICE_DETECTORS = {
 }
 
 
+#: Notice slugs that are D7's resolver evidence; only these are dropped when
+#: their source is the lab resolver (R59).
+RESOLVER_DNS_SLUGS = frozenset({"dns_tunneling", "intel"})
+
+
 def _level_key(detector: str, level: str | None) -> str:
     return detector if level is None else f"{detector}:{level}"
 
@@ -373,7 +378,8 @@ def _zeek_signals(runs: Sequence[_Run]) -> _Signals:
                 continue
             if not isinstance(src, str) or not src:
                 continue
-            if src in LAB_RESOLVERS:
+            slug = notice_slug(note)
+            if src in LAB_RESOLVERS and slug in RESOLVER_DNS_SLUGS:
                 signals.excluded_resolver += 1
                 continue
             key = f"{run.record.run_id}#zeek#{index}"
@@ -381,10 +387,29 @@ def _zeek_signals(runs: Sequence[_Run]) -> _Signals:
                 _pseudo_alert(key, ts, src, _peer(payload), note)
             )
             signals.kinds[key] = run.record.kind
-            signals.detectors[key] = NOTICE_DETECTORS.get(
-                notice_slug(note)
-            )
+            signals.detectors[key] = NOTICE_DETECTORS.get(slug)
     return signals
+
+
+def _suricata_dns_alert(payload: dict[str, Any]) -> bool:
+    """Whether a Suricata alert represents D7 DNS traffic.
+
+    R59 limits the resolver-source drop to D7-mapped alerts; an inventory scan
+    alert from the resolver therefore stays in the scan arm.
+    """
+
+    for key in ("src_port", "dest_port"):
+        value = payload.get(key)
+        if value == 53 or value == "53":
+            return True
+    alert = payload.get("alert")
+    if isinstance(alert, dict):
+        text = " ".join(
+            str(alert.get(key, "")) for key in ("signature", "category")
+        ).lower()
+        if "dns" in text or "tunnel" in text:
+            return True
+    return False
 
 
 def _suricata_signals(runs: Sequence[_Run]) -> _Signals:
@@ -401,7 +426,7 @@ def _suricata_signals(runs: Sequence[_Run]) -> _Signals:
             src = payload.get("src_ip")
             if ts is None or not isinstance(src, str) or not src:
                 continue
-            if src in LAB_RESOLVERS:
+            if src in LAB_RESOLVERS and _suricata_dns_alert(payload):
                 signals.excluded_resolver += 1
                 continue
             dst = payload.get("dest_ip")

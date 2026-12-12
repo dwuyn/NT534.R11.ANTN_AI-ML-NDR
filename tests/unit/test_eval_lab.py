@@ -34,8 +34,8 @@ def _notice(ts: float, src: str, note: str, dst: str | None) -> dict:
     return payload
 
 
-def _eve(ts: float, src: str, dst: str) -> dict:
-    return {
+def _eve(ts: float, src: str, dst: str, *, dns: bool = False) -> dict:
+    payload = {
         "ts": ts,
         "timestamp": datetime.fromtimestamp(ts, UTC).isoformat(),
         "event_type": "alert",
@@ -48,6 +48,9 @@ def _eve(ts: float, src: str, dst: str) -> dict:
             "severity": 2,
         },
     }
+    if dns:
+        payload.update({"proto": "udp", "src_port": 53})
+    return payload
 
 
 def fixture_corpus(tmp_path: Path) -> Path:
@@ -135,7 +138,7 @@ def fixture_corpus(tmp_path: Path) -> Path:
         attack / "eve.jsonl",
         [
             _eve(report_day + 12 * HOUR + 120, ATTACK_SRC, VICTIM),
-            _eve(report_day + 12 * HOUR + 180, RESOLVER, "198.51.100.9"),
+            _eve(report_day + 12 * HOUR + 180, RESOLVER, "198.51.100.9", dns=True),
         ],
     )
 
@@ -571,3 +574,42 @@ def test_ablation_skips_missing_full_training_run(tmp_path: Path) -> None:
     assert "missing from the corpus" in (
         result["arms"]["full_no_layer0"]["skipped"]
     )
+
+
+def test_resolver_exclusion_only_drops_d7_notices(
+    tmp_path: Path,
+) -> None:
+    root = fixture_corpus(tmp_path)
+    report_day = DAY + 6 * DAY_SECONDS
+    _append(
+        root / "report-benign-a" / "notice.jsonl",
+        [
+            _notice(report_day + 8 * HOUR + 120, RESOLVER,
+                    "NDR::Port_Scan", VICTIM),
+            _notice(report_day + 8 * HOUR + 180, RESOLVER,
+                    "NDR::DNS_Tunneling", VICTIM),
+        ],
+    )
+
+    result = _evaluate(tmp_path, match_budget=True)
+    zeek = result["arms"]["zeek_script"]
+
+    # .30's inventory Port_Scan stays in D2; only the DNS notice is dropped.
+    assert result["zeek_fp_per_detector"] == {
+        "D2": 48.0,
+        "D3": 0.0,
+        "D5": 24.0,
+        "D6": 0.0,
+        "D7": 0.0,
+    }
+    assert result["match_budget_detectors"]["D2"] == {
+        "zeek_fp_per_day": 48.0, "budget": 48.0, "source": "zeek",
+    }
+    assert result["budget_applied"]["D2"] == 48.0
+    assert zeek["fp_per_day"] == 72.0
+    assert zeek["alerts"] == 4
+    # Base attack DNS notice plus the new benign DNS notice; the Port_Scan
+    # and the non-DNS Suricata alert from .30 are not dropped.
+    assert zeek["excluded_resolver"] == 2
+    assert result["excluded_resolver"]["zeek_script"] == 2
+    assert result["excluded_resolver"]["suricata"] == 1
