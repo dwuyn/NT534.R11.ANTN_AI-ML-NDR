@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import ssl
@@ -10,6 +11,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from ndr.contracts import AlertEvent
@@ -69,42 +71,83 @@ def _authorization(config: ElkConfig) -> str:
     return f"Basic {token}"
 
 
-def export_alerts(alerts: Sequence[AlertEvent], config: ElkConfig) -> int:
-    if not alerts:
-        return 0
+@lru_cache(maxsize=16)
+def _ssl_context(ca_cert: Path | None) -> ssl.SSLContext:
+    """Cached TLS context; rebuilding it and re-reading the CA is waste."""
 
-    context = (
-        ssl.create_default_context(cafile=str(config.ca_cert))
-        if config.ca_cert is not None
-        else ssl.create_default_context()
-    )
-    url = f"{config.url}/{config.index}/_doc?refresh=true"
+    if ca_cert is None:
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=str(ca_cert))
+
+
+def request_json(
+    config: ElkConfig,
+    path: str,
+    payload: bytes,
+    *,
+    method: str = "POST",
+) -> bytes:
+    """Send a JSON body to ``config.url/path`` and return the response body.
+
+    Shared by the batch exporter, the streaming sink and the worker's state
+    rebuild so TLS, auth and error translation live in one place.  Transport
+    and HTTP failures raise :class:`RuntimeError`; callers decide whether to
+    retry or spool.
+    """
+
+    context = _ssl_context(config.ca_cert)
     headers = {
         "Content-Type": "application/json",
         "Authorization": _authorization(config),
     }
+    request = urllib.request.Request(
+        f"{config.url}/{path}",
+        data=payload,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(
+            request, context=context, timeout=config.timeout
+        ) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"ELK export failed: HTTP {exc.code}: {body[:300]}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"ELK export failed: {exc.reason}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        # urlopen leaks response-phase failures: timeouts, RemoteDisconnected,
+        # IncompleteRead.  They are transport failures like any other.
+        raise RuntimeError(f"ELK export failed: {exc}") from exc
+
+
+def post_json(config: ElkConfig, path: str, payload: bytes) -> bytes:
+    """POST a JSON body to ``config.url/path`` and return the response body."""
+
+    return request_json(config, path, payload, method="POST")
+
+
+def delete_json(config: ElkConfig, path: str, payload: bytes = b"") -> bytes:
+    """DELETE with an optional JSON body (Elasticsearch point-in-time)."""
+
+    return request_json(config, path, payload, method="DELETE")
+
+
+def export_alerts(alerts: Sequence[AlertEvent], config: ElkConfig) -> int:
+    if not alerts:
+        return 0
 
     exported = 0
     for alert in alerts:
         payload = alert.model_dump(mode="json")
         payload["@timestamp"] = payload["timestamp"]
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
+        post_json(
+            config,
+            f"{config.index}/_doc?refresh=true",
+            json.dumps(payload).encode("utf-8"),
         )
-        try:
-            with urllib.request.urlopen(
-                request, context=context, timeout=config.timeout
-            ) as response:
-                response.read()
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(
-                f"ELK export failed: HTTP {exc.code}: {body[:300]}"
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"ELK export failed: {exc.reason}") from exc
         exported += 1
     return exported

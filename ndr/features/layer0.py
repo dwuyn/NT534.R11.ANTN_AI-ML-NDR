@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -164,7 +164,7 @@ def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
                 yield payload
 
 
-def _parse_notice(payload: dict[str, Any]) -> NoticeRecord | None:
+def parse_notice(payload: Mapping[str, Any]) -> NoticeRecord | None:
     ts = _as_float(payload.get("ts"))
     # SumStats notices carry ``src``; conn-derived notices only ``id.orig_h``.
     src = payload.get("src") or payload.get("id.orig_h")
@@ -177,7 +177,7 @@ def _parse_notice(payload: dict[str, Any]) -> NoticeRecord | None:
     return NoticeRecord(ts, src, note, str(sub) if sub is not None else "")
 
 
-def _parse_alert(payload: dict[str, Any]) -> SuricataAlert | None:
+def parse_alert(payload: Mapping[str, Any]) -> SuricataAlert | None:
     if payload.get("event_type") != "alert":
         return None
     # The prep step derives a numeric ``ts`` from the ISO ``timestamp``;
@@ -213,12 +213,12 @@ def load_layer0(run_dir: Path) -> tuple[list[NoticeRecord], list[SuricataAlert]]
     notices = [
         record
         for payload in _iter_jsonl(run_dir / "notice.jsonl")
-        if (record := _parse_notice(payload)) is not None
+        if (record := parse_notice(payload)) is not None
     ]
     alerts = [
         record
         for payload in _iter_jsonl(run_dir / "eve.jsonl")
-        if (record := _parse_alert(payload)) is not None
+        if (record := parse_alert(payload)) is not None
     ]
     return notices, alerts
 

@@ -1,0 +1,369 @@
+"""Idempotent Elasticsearch sink for streamed detections, alerts and health.
+
+Writes use ``_bulk`` with deterministic document ids so a replay can never
+duplicate a detection, an alert or a heartbeat.  Elasticsearch being down or
+rejecting documents never raises out of the streaming loop: retryable failures
+go to a JSONL spool that :meth:`ElasticSink.flush_spool` replays, permanent
+rejections and unreadable spool files are quarantined under ``dead/``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import socket
+import time
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ndr.contracts import AlertEvent, DetectionEvent
+from ndr.elk import ElkConfig, post_json
+
+DETECTIONS_INDEX = "ndr-ml-detections"
+ALERTS_INDEX = "ndr-ml-alerts"
+HEALTH_INDEX = "ndr-ml-health"
+
+_BULK_PATH = "_bulk?refresh=true"
+
+# One bulk operation: the action line and the document body that follows it.
+Entry = tuple[dict[str, dict[str, str]], dict[str, Any]]
+
+
+def detection_doc_id(event: DetectionEvent, level: str | None = None) -> str:
+    """Deterministic id for one detection level of one window and entity."""
+
+    entity = event.entity
+    key = (
+        f"{event.rule.id}|{entity.type}|{entity.src_ip}|{entity.dst_ip}|"
+        f"{entity.dst_port}|{event.window.start.isoformat()}|{level or ''}"
+    )
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def _json_timestamp(value: datetime) -> str:
+    """UTC ISO timestamp in the same form Pydantic's JSON mode emits."""
+
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def alert_doc(alert: AlertEvent) -> dict[str, Any]:
+    """Map a fused alert to the ECS-ish document ``ndr-response`` consumes.
+
+    ``source.ip`` and ``destination.ip`` prefer ``AlertEvent.entities``.  A
+    rule-only alert shapes its entity like the scenario's ML detector, so a
+    scan/malware alert can lack a destination there; the rule seeds' original
+    destinations are preserved under ``evidence.rule_dst_ips`` /
+    ``rule_dst_ports`` and fill the ECS fields deterministically.
+    """
+
+    entities = alert.entities
+    evidence = alert.evidence
+    first_seen = alert.first_seen or alert.timestamp
+    last_seen = alert.last_seen or alert.timestamp
+    rules = evidence.get("rules") or []
+    document: dict[str, Any] = {
+        "@timestamp": _json_timestamp(alert.timestamp),
+        "event": {
+            "kind": "alert",
+            "dataset": "ndr.alerts",
+            "module": "ndr-risk",
+            "category": ["network", "intrusion_detection"],
+        },
+        "alert": {
+            "id": alert.alert_id,
+            "status": alert.status,
+            "first_seen": _json_timestamp(first_seen),
+            "last_seen": _json_timestamp(last_seen),
+            "count": alert.count,
+        },
+        "rule": {"id": rules[0] if rules else ""},
+        "ndr.risk": alert.risk,
+        "ndr.level": alert.level,
+        "ndr.alert_id": alert.alert_id,
+        "ndr.evidence": dict(evidence),
+        "mitre": {
+            "tactic": list(alert.mitre.tactic),
+            "technique": list(alert.mitre.technique),
+        },
+        "response": {
+            "recommended": alert.response.recommended,
+            "auto_action": alert.response.auto_action,
+            "approval_required": alert.response.approval_required,
+        },
+    }
+    if alert.scenario is not None:
+        document["ndr.scenario"] = alert.scenario
+
+    source_ip = entities.get("src_ip")
+    if source_ip:
+        document["source"] = {"ip": source_ip}
+    rule_dst_ips = evidence.get("rule_dst_ips") or []
+    destination_ip = entities.get("dst_ip") or (
+        rule_dst_ips[0] if rule_dst_ips else None
+    )
+    if destination_ip:
+        document["destination"] = {"ip": destination_ip}
+    port = entities.get("dst_port")
+    if port is None:
+        rule_dst_ports = evidence.get("rule_dst_ports") or []
+        port = rule_dst_ports[0] if rule_dst_ports else None
+    if port is not None:
+        try:
+            document.setdefault("destination", {})["port"] = int(port)
+        except (TypeError, ValueError):
+            pass
+    proto = entities.get("proto")
+    if proto:
+        document["network"] = {"transport": proto}
+    return document
+
+
+def _document(model: DetectionEvent) -> dict[str, Any]:
+    document = model.model_dump(mode="json")
+    document["@timestamp"] = document["timestamp"]
+    return document
+
+
+def _retryable(outcome: Mapping[str, Any]) -> bool:
+    """429 and 5xx are transient; any other 4xx is a permanent rejection."""
+
+    status = outcome.get("status")
+    return not isinstance(status, int) or status == 429 or status >= 500
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _count_documents(directory: Path) -> int:
+    if not directory.is_dir():
+        return 0
+    return sum(
+        1
+        for path in directory.glob("*.jsonl")
+        for line in path.read_bytes().splitlines()
+        if line.strip()
+    )
+
+
+class ElasticSink:
+    """Bulk-index detections and alerts, spooling anything Elasticsearch rejects."""
+
+    def __init__(
+        self,
+        config: ElkConfig,
+        spool_dir: Path,
+        *,
+        detections_index: str = DETECTIONS_INDEX,
+        alerts_index: str = ALERTS_INDEX,
+        health_index: str = HEALTH_INDEX,
+    ) -> None:
+        self.config = config
+        self.spool_dir = Path(spool_dir)
+        self.detections_index = detections_index
+        self.alerts_index = alerts_index
+        self.health_index = health_index
+
+    @property
+    def spool_pending(self) -> int:
+        """Documents waiting in the live spool for the next flush."""
+
+        return _count_documents(self.spool_dir)
+
+    @property
+    def dead_letters(self) -> int:
+        """Documents quarantined after a permanent rejection."""
+
+        return _count_documents(self.spool_dir / "dead")
+
+    def index_detections(
+        self, events: Sequence[DetectionEvent], *, level: str | None = None
+    ) -> int:
+        entries: list[Entry] = []
+        for event in events:
+            document = _document(event)
+            if level is not None:
+                document["ndr.level"] = level
+            entries.append(
+                (
+                    self._action(
+                        self.detections_index, detection_doc_id(event, level)
+                    ),
+                    document,
+                )
+            )
+        return self._index(entries)
+
+    def index_alerts(self, alerts: Sequence[AlertEvent]) -> int:
+        entries: list[Entry] = [
+            (self._action(self.alerts_index, alert.alert_id), alert_doc(alert))
+            for alert in alerts
+        ]
+        return self._index(entries)
+
+    def heartbeat(self, payload: Mapping[str, Any]) -> None:
+        """Write one health document, keyed by host and minute."""
+
+        ts = payload.get("ts")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            ts = time.time()
+        doc_id = f"{socket.gethostname()}|{int(ts // 60)}"
+        self._index([(self._action(self.health_index, doc_id), dict(payload))])
+
+    def flush_spool(self) -> int:
+        """Replay spooled documents oldest-first.
+
+        Permanently rejected documents and unreadable files are moved to
+        ``dead/`` and replay continues; the first retryable failure keeps the
+        remaining files in place for the next attempt.
+        """
+
+        if not self.spool_dir.is_dir():
+            return 0
+        accepted_total = 0
+        for path in sorted(self.spool_dir.glob("*.jsonl")):
+            try:
+                entries = self._read_spool(path)
+            except (ValueError, KeyError, TypeError):
+                self._move_to_dead(path)
+                continue
+            if not entries:
+                path.unlink(missing_ok=True)
+                continue
+            accepted, retryable, permanent = self._post_bulk(entries)
+            accepted_total += accepted
+            if permanent:
+                self._dead_letter(permanent, path.name)
+            if retryable:
+                # Keep retryable entries, in order, for the next flush;
+                # deleting now would lose them.
+                if len(retryable) != len(entries):
+                    self._write_spool(path, retryable)
+                break
+            path.unlink(missing_ok=True)
+        return accepted_total
+
+    def _index(self, entries: Sequence[Entry]) -> int:
+        if not entries:
+            return 0
+        accepted, retryable, permanent = self._post_bulk(entries)
+        if permanent:
+            self._dead_letter(permanent, self._new_name())
+        if retryable:
+            self._spool(retryable)
+        return accepted
+
+    def _post_bulk(
+        self, entries: Sequence[Entry]
+    ) -> tuple[int, list[Entry], list[Entry]]:
+        """Send one bulk request.
+
+        Returns the accepted count plus entries to retry later and entries
+        rejected permanently (quarantine material).
+        """
+
+        try:
+            body = post_json(self.config, _BULK_PATH, _encode_bulk(entries))
+            response = json.loads(body)
+        except (RuntimeError, ValueError):
+            return 0, list(entries), []
+
+        if not isinstance(response, dict):
+            return 0, list(entries), []
+        items = response.get("items")
+        if not isinstance(items, list):
+            if response.get("errors"):
+                return 0, list(entries), []
+            return len(entries), [], []
+
+        accepted = 0
+        retryable: list[Entry] = []
+        permanent: list[Entry] = []
+        for entry, item in zip(entries, items):
+            outcome = next(iter(item.values()), {}) if isinstance(item, dict) else {}
+            if not isinstance(outcome, dict):
+                retryable.append(entry)
+            elif outcome.get("error") is None:
+                accepted += 1
+            elif _retryable(outcome):
+                retryable.append(entry)
+            else:
+                permanent.append(entry)
+        retryable.extend(entries[len(items) :])
+        return accepted, retryable, permanent
+
+    @staticmethod
+    def _action(index: str, doc_id: str) -> dict[str, dict[str, str]]:
+        return {"index": {"_index": index, "_id": doc_id}}
+
+    @staticmethod
+    def _new_name() -> str:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        return f"{stamp}-{os.getpid()}.jsonl"
+
+    @staticmethod
+    def _unique_path(directory: Path, name: str) -> Path:
+        path = directory / name
+        counter = 1
+        while path.exists():
+            path = directory / f"{Path(name).stem}-{counter}{Path(name).suffix}"
+            counter += 1
+        return path
+
+    def _spool(self, entries: Sequence[Entry]) -> Path:
+        self.spool_dir.mkdir(parents=True, exist_ok=True)
+        path = self._unique_path(self.spool_dir, self._new_name())
+        self._write_spool(path, entries)
+        return path
+
+    def _dead_letter(self, entries: Sequence[Entry], name: str) -> Path:
+        dead_dir = self.spool_dir / "dead"
+        dead_dir.mkdir(parents=True, exist_ok=True)
+        path = self._unique_path(dead_dir, name)
+        self._write_spool(path, entries)
+        return path
+
+    def _move_to_dead(self, path: Path) -> Path:
+        dead_dir = self.spool_dir / "dead"
+        dead_dir.mkdir(parents=True, exist_ok=True)
+        target = self._unique_path(dead_dir, path.name)
+        path.replace(target)
+        _fsync_directory(dead_dir)
+        _fsync_directory(path.parent)
+        return target
+
+    def _write_spool(self, path: Path, entries: Sequence[Entry]) -> None:
+        temporary = path.with_name(f".{path.name}.tmp")
+        with temporary.open("w", encoding="utf-8") as handle:
+            for action, document in entries:
+                record = {"index": action["index"], "doc": document}
+                handle.write(json.dumps(record) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+        _fsync_directory(path.parent)
+
+    @staticmethod
+    def _read_spool(path: Path) -> list[Entry]:
+        entries: list[Entry] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            entries.append(({"index": record["index"]}, record["doc"]))
+        return entries
+
+
+def _encode_bulk(entries: Sequence[Entry]) -> bytes:
+    lines: list[str] = []
+    for action, document in entries:
+        lines.append(json.dumps(action))
+        lines.append(json.dumps(document))
+    return ("\n".join(lines) + "\n").encode("utf-8")

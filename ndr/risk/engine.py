@@ -6,8 +6,8 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,13 +17,19 @@ from ndr.contracts import (
     DetectionEvent,
     Entity,
     Mitre,
+    ModelInfo,
     ResponseRecommendation,
+    RuleInfo,
+    Window,
 )
+from ndr.features.layer0 import notice_slug, suricata_category_slug
 
 RISK_WINDOW_SECONDS = 1800
 INTEL_BONUS = 10
 ASSET_BONUS = 10
 AGREEMENT_BONUS = 10
+RULE_AGREEMENT_BONUS = 10
+RULE_BASE_RISK = 50.0
 ANOMALY_BONUS = 10
 KILL_CHAIN_BONUS = 5
 ALLOWLIST_PENALTY = 10
@@ -32,6 +38,29 @@ FP_RATE_THRESHOLD = 0.5
 RARITY_FLOOR = 0.01
 
 ANOMALY_RULE_ID = "NDR-ML-ANOM-001"
+
+#: Zeek notice slug (``notice_slug``) -> D8 alert scenario.
+NOTICE_SCENARIOS: dict[str, str] = {
+    "port_scan": "port_scan",
+    "ssh_bruteforce": "brute_force",
+    "ftp_bruteforce": "brute_force",
+    "c2_beacon": "c2_beaconing",
+    "dns_tunneling": "dns_tunneling",
+    "intel": "intel",
+    "other": "zeek_notice",
+}
+
+#: Suricata category slug (``suricata_category_slug``) -> D8 alert scenario.
+SURICATA_SCENARIOS: dict[str, str] = {
+    "attempted_admin": "brute_force",
+    "policy_violation": "policy_violation",
+    "trojan": "malware_download",
+    "malware": "malware_download",
+    "other": "suricata_alert",
+}
+
+#: Rule sources without a specific scenario; they may corroborate any ML group.
+GENERIC_RULE_SCENARIOS = frozenset({"zeek_notice", "suricata_alert"})
 
 
 @dataclass(frozen=True)
@@ -132,6 +161,84 @@ def demo_enrichment() -> dict[str, EntityEnrichment]:
     }
 
 
+def _scenario_for_rule(rule_id: str, name: str) -> str:
+    """Derive the D8 scenario from a notice name or Suricata category.
+
+    The rule source is the id prefix (``zeek``/``suricata``); the name is a
+    Zeek notice (``NDR::Port_Scan``) or a Suricata category.  Unknown names
+    fall back to the source's generic scenario.
+    """
+
+    source = rule_id.split(":", 1)[0]
+    if source == "suricata":
+        slug = suricata_category_slug(name)
+        return SURICATA_SCENARIOS.get(slug, "suricata_alert")
+    slug = notice_slug(name)
+    return NOTICE_SCENARIOS.get(slug, "zeek_notice")
+
+
+def rule_seed(
+    ts: float,
+    src_ip: str,
+    dst_ip: str,
+    *,
+    name: str,
+    scenario: str = "",
+    score: float = 1.0,
+    signature_id: int | None = None,
+) -> DetectionEvent:
+    """Build a detections-shaped seed for a Zeek notice or Suricata alert.
+
+    ``scenario`` is an optional hint: :func:`_scenario_for_rule` derives the
+    real scenario from the rule id/name and may override it.  The hint cannot
+    be stored because ``DetectionEvent`` has no scenario field and the name is
+    authoritative; it survives only in the decided call shape.
+
+    A Zeek notice name carries a ``::`` namespace (``NDR::Port_Scan``); a
+    Suricata event passes its numeric ``signature_id`` and keeps the category
+    as ``name``.
+    """
+
+    moment = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    if signature_id is not None:
+        source = "suricata"
+        rule_id = f"suricata:{signature_id}"
+    elif "::" in name:
+        source = "zeek"
+        rule_id = f"zeek:{name}"
+    else:
+        source = "suricata"
+        rule_id = f"suricata:{name}"
+    # ``scenario`` stays in the decided call shape, but the rule name is
+    # authoritative: DetectionEvent has no scenario field, and an override
+    # smuggled onto the model would vanish on a JSON round-trip.
+    return DetectionEvent(
+        timestamp=moment,
+        rule=RuleInfo(id=rule_id, name=name, version="1"),
+        model=ModelInfo(
+            name="zeek_notice" if source == "zeek" else "suricata",
+            version="1",
+            type="scorecard",
+        ),
+        score=score,
+        threshold=0.0,
+        is_alert=True,
+        top_features=[],
+        entity=Entity(
+            type="host_pair" if dst_ip else "host",
+            src_ip=src_ip,
+            dst_ip=dst_ip or None,
+        ),
+        window=Window(
+            start=moment - timedelta(seconds=1),
+            end=moment,
+            size_sec=1,
+        ),
+        uids=[],
+        snapshot_id=f"rule-{rule_id}-{int(ts)}",
+    )
+
+
 def load_detections(input_dir: Path) -> list[DetectionEvent]:
     paths = sorted(input_dir.glob("*.jsonl"))
     if not paths:
@@ -199,6 +306,16 @@ class _Group:
     seed_events: list[DetectionEvent]
     first_seen: datetime
     last_seen: datetime
+    rule_events: list[DetectionEvent] = field(default_factory=list)
+
+    @property
+    def source_ip(self) -> str:
+        events = self.seed_events or self.rule_events
+        return events[0].entity.src_ip
+
+    @property
+    def all_events(self) -> list[DetectionEvent]:
+        return [*self.seed_events, *self.rule_events]
 
 
 def _interval_overlaps(
@@ -285,6 +402,155 @@ def _build_groups(seeds: Sequence[DetectionEvent]) -> list[_Group]:
     return groups
 
 
+def _event_scenario(event: DetectionEvent) -> str:
+    """Scenario derived from the rule id/name (no hidden model state)."""
+
+    return _scenario_for_rule(event.rule.id, event.rule.name)
+
+
+def _rule_meta(event: DetectionEvent) -> DetectorMeta:
+    scenario = _event_scenario(event)
+    source = event.rule.id.split(":", 1)[0]
+    for meta in ALERT_RULES.values():
+        if meta.scenario == scenario:
+            # Keep the scenario's MITRE/stage, but a rule-only alert must not
+            # claim an ML reason.
+            return DetectorMeta(
+                scenario=meta.scenario,
+                tactic=meta.tactic,
+                technique=meta.technique,
+                stage=meta.stage,
+                reason=f"{source}_rule",
+            )
+    return DetectorMeta(
+        scenario=scenario,
+        tactic=(),
+        technique=(),
+        stage=0,
+        reason=f"{source}_rule",
+    )
+
+
+def _groups_overlap(group: _Group, event: DetectionEvent) -> bool:
+    return group.source_ip == event.entity.src_ip and _interval_overlaps(
+        group.first_seen, group.last_seen, event.timestamp, event.timestamp
+    )
+
+
+def _match_ml_group(
+    groups: Sequence[_Group], event: DetectionEvent
+) -> _Group | None:
+    """Find an ML group a rule seed may corroborate.
+
+    The spec groups by machine and scenario, so fold only when the scenarios
+    agree; a generic rule source (an unclassified notice/alert) corroborates
+    any scenario.
+    """
+
+    scenario = _event_scenario(event)
+    generic = scenario in GENERIC_RULE_SCENARIOS
+    for group in groups:
+        if not group.seed_events or not _groups_overlap(group, event):
+            continue
+        if generic or group.meta.scenario == scenario:
+            return group
+    return None
+
+
+def _rule_entity_shape(event: DetectionEvent) -> Entity:
+    """Entity shape of the scenario's ML detector for a rule-only group.
+
+    Rule records know fields their ML counterpart does not (a scan notice has
+    a destination, an ML scan only the source host), so shape the group entity
+    like the detector that would emit the fused alert.  The original record
+    stays in ``evidence.rule_alerts``.
+    """
+
+    scenario = _event_scenario(event)
+    entity = event.entity
+    if scenario in {
+        "port_scan",
+        "brute_force",
+        "lateral_movement",
+        "malware_download",
+    }:
+        return Entity(type="host", src_ip=entity.src_ip)
+    if scenario == "c2_beaconing":
+        return Entity(
+            type="host_pair", src_ip=entity.src_ip, dst_ip=entity.dst_ip
+        )
+    if scenario == "dns_tunneling":
+        return Entity(
+            type="host_domain", src_ip=entity.src_ip, domain=entity.domain
+        )
+    return entity
+
+
+def _match_rule_group(
+    groups: Sequence[_Group], event: DetectionEvent
+) -> _Group | None:
+    """Find an existing rule-only group for the same incident."""
+
+    scenario = _event_scenario(event)
+    entity_key = _entity_key(_rule_entity_shape(event))
+    for group in groups:
+        if group.seed_events or not _groups_overlap(group, event):
+            continue
+        if group.entity_key != entity_key:
+            continue
+        if group.rule_id == event.rule.id or group.meta.scenario == scenario:
+            return group
+    return None
+
+
+def _merge_rule_alerts(
+    groups: list[_Group], rule_alerts: Sequence[DetectionEvent]
+) -> None:
+    seen: set[tuple[tuple[str, str, str, str, str, str], str, str]] = set()
+    seeds: list[DetectionEvent] = []
+    for event in rule_alerts:
+        if not event.is_alert:
+            continue
+        key = (
+            _entity_key(event.entity),
+            event.rule.id,
+            event.snapshot_id,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        seeds.append(event)
+    seeds.sort(
+        key=lambda event: (
+            _entity_key(event.entity),
+            event.timestamp,
+            event.snapshot_id,
+        )
+    )
+
+    for event in seeds:
+        group = _match_ml_group(groups, event) or _match_rule_group(
+            groups, event
+        )
+        if group is None:
+            shaped = _rule_entity_shape(event)
+            groups.append(
+                _Group(
+                    rule_id=event.rule.id,
+                    meta=_rule_meta(event),
+                    entity_key=_entity_key(shaped),
+                    seed_events=[],
+                    first_seen=event.timestamp,
+                    last_seen=event.timestamp,
+                    rule_events=[event],
+                )
+            )
+            continue
+        group.rule_events.append(event)
+        group.first_seen = min(group.first_seen, event.timestamp)
+        group.last_seen = max(group.last_seen, event.timestamp)
+
+
 def _matching_anomalies(
     group: _Group, valid: Sequence[DetectionEvent]
 ) -> list[DetectionEvent]:
@@ -294,7 +560,7 @@ def _matching_anomalies(
     for event in valid:
         if event.rule.id != ANOMALY_RULE_ID:
             continue
-        if event.entity.src_ip != group.seed_events[0].entity.src_ip:
+        if event.entity.src_ip != group.source_ip:
             continue
         if not (
             event.window.start <= group.last_seen + slack
@@ -311,10 +577,13 @@ def _matching_anomalies(
 def _agreement_models(
     group: _Group, valid: Sequence[DetectionEvent]
 ) -> set[str]:
+    if not group.seed_events:
+        # Rule-only groups never count as ML agreement.
+        return set()
     slack = timedelta(seconds=RISK_WINDOW_SECONDS)
     start = group.first_seen - slack
     end = group.last_seen + slack
-    source_ip = group.seed_events[0].entity.src_ip
+    source_ip = group.source_ip
     return {
         event.model.name
         for event in valid
@@ -325,11 +594,14 @@ def _agreement_models(
 
 
 def _kill_chain_advances(group: _Group, groups: Sequence[_Group]) -> bool:
-    source_ip = group.seed_events[0].entity.src_ip
+    if not group.seed_events:
+        # Rule-only groups carry no ML stage; they never advance the chain.
+        return False
+    source_ip = group.source_ip
     for other in groups:
-        if other is group:
+        if other is group or not other.seed_events:
             continue
-        if other.seed_events[0].entity.src_ip != source_ip:
+        if other.source_ip != source_ip:
             continue
         if other.meta.scenario == group.meta.scenario:
             continue
@@ -346,6 +618,8 @@ def _kill_chain_advances(group: _Group, groups: Sequence[_Group]) -> bool:
 
 
 def _group_base(group: _Group) -> float:
+    if not group.seed_events:
+        return RULE_BASE_RISK
     lowest = math.inf
     for event in group.seed_events:
         if event.rarity is None:
@@ -361,6 +635,7 @@ def _risk_for_group(
     anomalies: Sequence[DetectionEvent],
     enrich: EntityEnrichment,
     detectors_agree: bool,
+    rule_agreement: bool,
     kill_chain_advance: bool,
 ) -> int:
     risk = _group_base(group)
@@ -372,6 +647,8 @@ def _risk_for_group(
         risk += ASSET_BONUS
     if detectors_agree:
         risk += AGREEMENT_BONUS
+    if rule_agreement:
+        risk += RULE_AGREEMENT_BONUS
     if kill_chain_advance:
         risk += KILL_CHAIN_BONUS
     if enrich.allowlisted:
@@ -385,6 +662,7 @@ def _reasons_for(
     group: _Group,
     anomalies: Sequence[DetectionEvent],
     detectors_agree: bool,
+    rule_agreement: bool,
     kill_chain_advance: bool,
     enrich: EntityEnrichment,
 ) -> list[str]:
@@ -393,6 +671,8 @@ def _reasons_for(
         reasons.append("anomaly_corroboration")
     if detectors_agree:
         reasons.append("detectors_agree")
+    if rule_agreement:
+        reasons.append("rule_agreement")
     if enrich.intel_match:
         reasons.append("intel_match")
     if enrich.asset_critical:
@@ -430,6 +710,8 @@ def _alert_id(group: _Group, rule_id: str, first_seen: datetime) -> str:
 def build_alerts(
     detections: Sequence[DetectionEvent],
     enrichment: Mapping[str, EntityEnrichment] | None = None,
+    *,
+    rule_alerts: Sequence[DetectionEvent] | None = None,
 ) -> list[AlertEvent]:
     enrichment = enrichment or {}
     valid = [event for event in detections if event.is_alert]
@@ -454,12 +736,14 @@ def build_alerts(
     )
 
     groups = _build_groups(seeds)
+    _merge_rule_alerts(groups, rule_alerts or [])
     alerts: list[AlertEvent] = []
     for group in groups:
-        source_ip = group.seed_events[0].entity.src_ip
+        source_ip = group.source_ip
         anomalies = _matching_anomalies(group, valid)
         agree_models = _agreement_models(group, valid)
         detectors_agree = len(agree_models) >= 2
+        rule_agreement = bool(group.seed_events and group.rule_events)
         kill_chain_advance = _kill_chain_advances(group, groups)
         enrich = enrichment.get(source_ip, EntityEnrichment())
         risk = _risk_for_group(
@@ -467,28 +751,59 @@ def build_alerts(
             anomalies,
             enrich,
             detectors_agree,
+            rule_agreement,
             kill_chain_advance,
         )
-        confidence = max(
-            event.score for event in [*group.seed_events, *anomalies]
-        )
+        confidence_events = [*group.seed_events, *anomalies]
+        if not confidence_events:
+            confidence_events = group.rule_events
+        confidence = max(event.score for event in confidence_events)
         reasons = _reasons_for(
             group,
             anomalies,
             detectors_agree,
+            rule_agreement,
             kill_chain_advance,
             enrich,
         )
-        entity = group.seed_events[0].entity
+        entity = (
+            group.all_events[0].entity
+            if group.seed_events
+            else _rule_entity_shape(group.rule_events[0])
+        )
         evidence = {
             "detections": sorted(
                 {event.snapshot_id for event in group.seed_events}
             ),
+            "rule_alerts": sorted(
+                {event.snapshot_id for event in group.rule_events}
+            ),
             "uids": sorted(
-                {uid for event in group.seed_events for uid in event.uids}
+                {uid for event in group.all_events for uid in event.uids}
             ),
             "models": sorted(agree_models),
-            "rules": sorted({event.rule.id for event in group.seed_events}),
+            "rules": sorted({event.rule.id for event in group.all_events}),
+            "rule_dst_ips": sorted(
+                {
+                    event.entity.dst_ip
+                    for event in group.rule_events
+                    if event.entity.dst_ip
+                }
+            ),
+            "rule_dst_ports": sorted(
+                {
+                    str(event.entity.dst_port)
+                    for event in group.rule_events
+                    if event.entity.dst_port is not None
+                }
+            ),
+            "rule_domains": sorted(
+                {
+                    event.entity.domain
+                    for event in group.rule_events
+                    if event.entity.domain
+                }
+            ),
             "anomaly_detections": sorted(
                 {event.snapshot_id for event in anomalies}
             ),
@@ -502,7 +817,7 @@ def build_alerts(
                 status="open",
                 risk=risk,
                 level=risk_level(risk),
-                count=len(group.seed_events),
+                count=len(group.all_events),
                 confidence=confidence,
                 reasons=reasons,
                 scenario=group.meta.scenario,
