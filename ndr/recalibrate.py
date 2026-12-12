@@ -241,7 +241,9 @@ def _write_metadata(
     if isinstance(allowlist, dict):
         allowlist = dict(allowlist)
         allowlist["popularity_source"] = "target"
-        allowlist["popularity_runs"] = [run.run_id for run in runs]
+        allowlist.setdefault(
+            "popularity_runs", [run.run_id for run in runs]
+        )
         training["allowlist"] = allowlist
     updated = ModelMetadata.model_validate(
         metadata.model_copy(

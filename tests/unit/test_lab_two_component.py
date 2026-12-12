@@ -318,3 +318,34 @@ def test_legacy_scorer_refuses_component_metadata_without_artifacts(
             model_dir,
             tmp_path / "out.jsonl",
         )
+
+
+@pytest.mark.parametrize(
+    ("detector", "scorer_name", "message"),
+    [
+        ("D2", "score_scan", "D2 scorer does not support two-component models"),
+        ("D3", "score_brute", "D3 scorer does not support two-component models"),
+        ("D6", "score_lateral", "D6 scorer does not support two-component models"),
+    ],
+)
+def test_legacy_scorers_refuse_two_component_dirs(
+    tmp_path: Path, detector: str, scorer_name: str, message: str
+) -> None:
+    train_detector_fixture(tmp_path, detector=detector)
+    scorers = {
+        "score_scan": __import__(
+            "ndr.scan.score", fromlist=["score_scan"]
+        ).score_scan,
+        "score_brute": __import__(
+            "ndr.brute.score", fromlist=["score_brute"]
+        ).score_brute,
+        "score_lateral": __import__(
+            "ndr.lateral.score", fromlist=["score_lateral"]
+        ).score_lateral,
+    }
+    with pytest.raises(ValueError, match=message):
+        scorers[scorer_name](
+            input_dir=tmp_path / "runs",
+            model_dir=tmp_path,
+            out_path=tmp_path / "out.jsonl",
+        )

@@ -88,6 +88,7 @@ def test_recalibrated_d7_keeps_resolver_exclusion(tmp_path: Path) -> None:
 
 def test_d5_recalibration_rebuilds_target_popularity(tmp_path: Path) -> None:
     model_dir, run_dirs = recalibrate_fixture(tmp_path, detector="D5")
+    meta = json.loads((model_dir / "metadata.json").read_text(encoding="utf-8"))
     lab_model = tmp_path / "model"
     run = run_dirs["b2"]
 
@@ -106,6 +107,12 @@ def test_d5_recalibration_rebuilds_target_popularity(tmp_path: Path) -> None:
         for snapshot in after
     }
     assert after_fanout.keys() == before_fanout.keys()
+    assert meta["training"]["allowlist"]["popularity_source"] == "target"
+    assert meta["training"]["allowlist"]["popularity_runs"] == [
+        "b1",
+        "b2",
+        "b3",
+    ]
     assert any(
         after_fanout[source] > before_fanout[source]
         for source in after_fanout

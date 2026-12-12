@@ -264,6 +264,17 @@ def has_two_component(model_dir: Path) -> bool:
     return any(model_dir.glob("supervised_*.joblib"))
 
 
+def refuse_two_component(
+    model_dir: Path, metadata: ModelMetadata, detector: str
+) -> None:
+    """Reject a two-component dir in a single-component legacy scorer."""
+
+    if metadata.scorer == TWO_COMPONENT_SCORER or has_two_component(model_dir):
+        raise ValueError(
+            f"{detector} scorer does not support two-component models"
+        )
+
+
 def _level_threshold(metadata: ModelMetadata, level: str | None) -> float:
     if level is None:
         return float(metadata.threshold)

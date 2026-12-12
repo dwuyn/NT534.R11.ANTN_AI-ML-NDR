@@ -9,6 +9,7 @@ import numpy as np
 from ndr.anomaly.train import discover_runs
 from ndr.beacon.model import top_features
 from ndr.contracts import DetectionEvent, ModelInfo, ModelMetadata, RuleInfo
+from ndr.two_component import refuse_two_component
 from ndr.features.baseline import load_profile
 from ndr.features.calibration import BenignCalibrator, score_rows
 from ndr.features.heuristics import (
@@ -32,6 +33,7 @@ def score_scan(
     metadata = ModelMetadata.model_validate_json(
         (model_dir / "metadata.json").read_text(encoding="utf-8")
     )
+    refuse_two_component(model_dir, metadata, "D2")
     if metadata.feature_set_version != SCAN_FEATURE_SET_VERSION:
         raise ValueError(
             f"model feature_set_version {metadata.feature_set_version} "

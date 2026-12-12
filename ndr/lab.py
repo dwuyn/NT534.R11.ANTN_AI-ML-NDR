@@ -19,14 +19,10 @@ from typing import TextIO
 import joblib
 import numpy as np
 
-from ndr.anomaly.score import score
 from ndr.anomaly.train import train
-from ndr.beacon.score import score_beacon
 from ndr.beacon.train import BEACON_SCORER_HEURISTIC, train_beacon
-from ndr.brute.score import score_brute
 from ndr.brute.train import train_brute
 from ndr.contracts import GroundTruthRun, ModelMetadata
-from ndr.dns.score import score_dns
 from ndr.dns.train import train_dns_heuristic
 from ndr.evaluation import detection_matches_run, evaluate
 from ndr.features.calibration import (
@@ -35,7 +31,6 @@ from ndr.features.calibration import (
     zero_window_floor,
 )
 from ndr.lab_models import BENIGN_GROUP, LabDataset, train_supervised
-from ndr.lateral.score import score_lateral
 from ndr.lateral.train import train_lateral
 from ndr.reporting.model_card import write_model_card
 from ndr.risk.engine import (
@@ -45,7 +40,6 @@ from ndr.risk.engine import (
     write_alerts,
 )
 from ndr.risk.report import build_risk_report
-from ndr.scan.score import score_scan
 from ndr.scan.train import train_scan
 from ndr.splits import RunSplit, benign_runs, load_runs, load_splits
 from ndr.two_component import (
@@ -60,10 +54,8 @@ from ndr.two_component import (
     detector_features,
     feature_matrix,
     fit_iforest,
-    has_two_component,
     iforest_filename,
     iforest_raw_scores,
-    score_two_component,
     snapshots_for_run,
     supervised_filename,
     supervised_raw_scores,
@@ -117,14 +109,6 @@ LAB_MODEL_DIRS = {
     "D5": "beacon",
     "D6": "lateral",
     "D7": "dns",
-}
-LAB_SCORERS = {
-    "D1": score,
-    "D2": score_scan,
-    "D3": score_brute,
-    "D5": score_beacon,
-    "D6": score_lateral,
-    "D7": score_dns,
 }
 LAB_RUN_FILENAMES = {
     "D1": "conn.jsonl",
