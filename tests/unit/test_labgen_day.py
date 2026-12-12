@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -48,6 +49,41 @@ def test_run_day_dry_run_prints_plan_without_running(capsys):
     assert all(a["params"]["guest"] == 210 for a in payload["actions"])
 
 
+def test_run_day_skips_ended_actions_and_logs_count(monkeypatch, capsys):
+    from ndr.labgen.benign import BenignAction
+
+    now = time.time()
+    day_start = day_start_for("today")
+    in_progress = BenignAction(
+        kind="web",
+        start_offset=now - day_start - 5,
+        duration=60.0,
+        params={"guest": 200},
+    )
+    ended = BenignAction(
+        kind="ntp",
+        start_offset=0.0,
+        duration=10.0,
+        params={"guest": 200},
+    )
+    monkeypatch.setattr(
+        "ndr.labgen.day.instance_plan",
+        lambda instance, *, day_start: [ended, in_progress],
+    )
+    ran: list[str] = []
+
+    def fake_run(action, *, timeout):
+        ran.append(action.kind)
+        return 0
+
+    monkeypatch.setattr("ndr.labgen.day.run_action", fake_run)
+    assert run_day("victim", day="today") == 0
+    out = capsys.readouterr().out
+    assert ran == ["web"]
+    assert '"skipped_past": 1' in out
+    assert '"reason": "past"' in out
+
+
 def test_run_day_skips_actions_that_are_already_late(monkeypatch):
     calls: list[object] = []
 
@@ -56,5 +92,5 @@ def test_run_day_skips_actions_that_are_already_late(monkeypatch):
         return 0
 
     monkeypatch.setattr("ndr.labgen.day.run_action", _fake_run)
-    assert run_day("victim", day="yesterday", grace=0.0) == 0
+    assert run_day("victim", day="yesterday") == 0
     assert calls == []

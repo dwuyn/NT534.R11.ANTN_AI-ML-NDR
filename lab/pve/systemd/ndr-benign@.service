@@ -4,12 +4,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
-EnvironmentFile=/etc/ndr-lab/secrets.env
-WorkingDirectory=/opt/ndr-lab/repo
-ExecStart=/usr/local/bin/ndr-lab labgen benign --profile %i --day today
-Restart=on-failure
-RestartSec=60
-
-[Install]
-WantedBy=multi-user.target
+# Oneshot: the day's generator runs as a transient unit started here, so this
+# service is inactive immediately and the timer keeps its next 00:00 elapse.
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/usr/local/sbin/ndr-benign-start.sh %i
+CollectMode=inactive-or-failed

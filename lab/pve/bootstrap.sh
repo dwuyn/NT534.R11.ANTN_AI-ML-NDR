@@ -299,14 +299,18 @@ chown 100000:100000 "$RULES_REGISTRY/pinned"
 # Firewall and capture/timers
 # --------------------------------------------------------------------------
 log "installing firewall, capture and systemd units"
-apt-get install -y -qq tcpslice >/dev/null 2>&1 || true
+apt-get install -y -qq tcpslice zstd >/dev/null 2>&1 || true
 install -m 0755 "$SELF_DIR/firewall.sh" /usr/local/sbin/ndr-firewall.sh
 install -m 0755 "$SELF_DIR/capture.sh" /usr/local/sbin/ndr-capture.sh
 install -m 0755 "$SELF_DIR/merge-capture.sh" /usr/local/sbin/ndr-merge-capture.sh
+install -m 0755 "$SELF_DIR/daily.sh" /usr/local/sbin/ndr-daily.sh
+install -m 0755 "$SELF_DIR/benign-start.sh" /usr/local/sbin/ndr-benign-start.sh
 install -m 0644 "$SELF_DIR/systemd/ndr-capture.service" /etc/systemd/system/
 install -m 0644 "$SELF_DIR/systemd/ndr-firewall.service" /etc/systemd/system/
 install -m 0644 "$SELF_DIR/systemd/ndr-benign@.service" /etc/systemd/system/
 install -m 0644 "$SELF_DIR/systemd/ndr-benign@.timer" /etc/systemd/system/
+install -m 0644 "$SELF_DIR/systemd/ndr-daily.service" /etc/systemd/system/
+install -m 0644 "$SELF_DIR/systemd/ndr-daily.timer" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now ndr-firewall.service
 systemctl enable ndr-capture.service
@@ -314,7 +318,13 @@ systemctl restart ndr-capture.service
 for instance in victim service windows client-210 client-211 client-212; do
     systemctl enable --now "ndr-benign@$instance.timer" >/dev/null
 done
+systemctl enable --now ndr-daily.timer >/dev/null
 systemctl daemon-reload
+# The benign service is a oneshot starter now; restarting it is a no-op when
+# the day's generator is already running (the transient unit check).
+for instance in victim service windows client-210 client-211 client-212; do
+    systemctl restart "ndr-benign@$instance.service" >/dev/null 2>&1 || true
+done
 
 # --------------------------------------------------------------------------
 # Windows VM 400 (unattended install; started once, never rebuilt)

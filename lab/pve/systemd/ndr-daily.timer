@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily NDR lab collection processing (01:10)
+
+[Timer]
+OnCalendar=*-*-* 01:10:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

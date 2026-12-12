@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import asdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from ndr.anomaly.report import build_report
@@ -22,6 +22,7 @@ from ndr.datasets import prepare_datasets, train_datasets
 from ndr.dataqc import qc_runs, write_qc
 from ndr.dns.score import score_dns
 from ndr.dns.train import train_dns
+from ndr.contracts import GroundTruthRun
 from ndr.elk import ElkConfig, export_alerts
 from ndr.lab import (
     load_lab_manifest,
@@ -29,7 +30,8 @@ from ndr.lab import (
     run_lab_eval,
     train_lab_models,
 )
-from ndr.labgen.day import run_day
+from ndr.labgen.daily import LAN_HOSTS, build_day_manifest, labels_from_file
+from ndr.labgen.day import day_start_for, run_day
 from ndr.labgen.inventory import inventory
 from ndr.labgen.replay import (
     SURICATA_IMAGE,
@@ -529,13 +531,74 @@ def _site_commit(site_dir: Path) -> str:
     return result.stdout.strip() or "unknown"
 
 
-def _cmd_labgen_benign(args: argparse.Namespace) -> int:
-    return run_day(
-        args.profile,
-        day=args.day,
-        grace=args.grace,
-        dry_run=args.dry_run,
+def _write_labels(path: Path, labels: dict[str, GroundTruthRun]) -> None:
+    """Write labels atomically, sorted by run window then run id."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(labels.values(), key=lambda run: (run.start_ts, run.run_id))
+    payload = [run.model_dump(mode="json") for run in ordered]
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _cmd_labgen_attack(args: argparse.Namespace) -> int:
+    from ndr.labgen import attacks
+
+    day_start = day_start_for(args.day)
+    day = date.fromtimestamp(day_start).isoformat()
+    out_dir = Path(args.out)
+    labels_path = out_dir / f"labels-{day}.json"
+    existing = (
+        load_lab_manifest(labels_path) if labels_path.is_file() else []
     )
+    merged: dict[str, GroundTruthRun] = {run.run_id: run for run in existing}
+    planned = attacks.plan_attacks(
+        split=args.split, day_start=day_start, seed=args.seed
+    )
+    aborted = 0
+    for run in planned:
+        try:
+            label = attacks.run_attack(run, dry_run=args.dry_run)
+        except attacks.LabRunAborted as exc:
+            aborted += 1
+            print(f"aborted {run.detector}/{run.variant_id}: {exc}", file=sys.stderr)
+            continue
+        merged[label.run_id] = label
+        # Write after each run so a crash or a killed collection still leaves
+        # the completed labels on disk.
+        _write_labels(labels_path, merged)
+        print(
+            f"{'planned' if args.dry_run else 'ran'} "
+            f"{label.run_id} ({label.variant})"
+        )
+    _write_labels(labels_path, merged)
+    print(
+        f"{len(planned)} runs, {aborted} aborted, "
+        f"{len(merged)} labels in {labels_path}"
+    )
+    return 1 if aborted else 0
+
+
+def _cmd_labgen_day_manifest(args: argparse.Namespace) -> int:
+    labels = labels_from_file(Path(args.labels)) if args.labels else []
+    hours = list(args.hour) if args.hour else None
+    runs = build_day_manifest(args.day, labels, LAN_HOSTS, hours=hours)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        json.dumps(
+            [run.model_dump(mode="json") for run in runs], indent=2
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"{len(runs)} runs written to {out}")
+    return 0
+
+
+def _cmd_labgen_benign(args: argparse.Namespace) -> int:
+    return run_day(args.profile, day=args.day, dry_run=args.dry_run)
 
 
 def _cmd_labgen_inventory(args: argparse.Namespace) -> int:
@@ -1338,15 +1401,31 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     labgen_benign.add_argument("--day", default="today")
     labgen_benign.add_argument(
-        "--grace",
-        type=float,
-        default=300.0,
-        help="seconds an action may be late before it is skipped",
-    )
-    labgen_benign.add_argument(
         "--dry-run", action="store_true", help="print the plan without running it"
     )
     labgen_benign.set_defaults(func=_cmd_labgen_benign)
+
+    labgen_attack = labgen_sub.add_parser(
+        "attack", help="run one seeded day of lab attacks and write labels"
+    )
+    labgen_attack.add_argument(
+        "--split", required=True, choices=("train", "report", "calibration")
+    )
+    labgen_attack.add_argument("--day", required=True)
+    labgen_attack.add_argument("--seed", type=int, required=True)
+    labgen_attack.add_argument("--dry-run", action="store_true")
+    labgen_attack.add_argument("--out", default="/mnt/hdd-other/ndr-lab/labels")
+    labgen_attack.set_defaults(func=_cmd_labgen_attack)
+
+    labgen_day_manifest = labgen_sub.add_parser(
+        "day-manifest",
+        help="build one-hour benign runs plus the day's attack labels",
+    )
+    labgen_day_manifest.add_argument("--day", required=True)
+    labgen_day_manifest.add_argument("--labels", default=None)
+    labgen_day_manifest.add_argument("--hour", type=int, action="append")
+    labgen_day_manifest.add_argument("--out", required=True)
+    labgen_day_manifest.set_defaults(func=_cmd_labgen_day_manifest)
 
     labgen_inventory = labgen_sub.add_parser(
         "inventory", help="check the PVE lab topology"

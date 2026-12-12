@@ -1,0 +1,9 @@
+[Unit]
+Description=NDR lab daily replay, run manifest and QC
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ndr-daily.sh --day yesterday
+Nice=10

@@ -16,12 +16,11 @@ from datetime import date, datetime, time as day_time, timedelta
 
 from ndr.labgen.benign import BenignAction, plan_day, run_action
 
-DEFAULT_GRACE = 300.0
 MIN_TIMEOUT = 120.0
 TIMEOUT_MARGIN = 60.0
-# Threads are joined until the end of the planned day so day-long monitors
-# keep running; the process exits after a short tail.
-TAIL_SECONDS = 120.0
+# The service must be inactive before the next midnight so the daily timer can
+# arm its next elapse; stop the generator one minute early.
+END_BUFFER = 60.0
 
 
 def day_start_for(day: str, *, now: datetime | None = None) -> float:
@@ -104,21 +103,22 @@ def run_day(
     instance: str,
     *,
     day: str = "today",
-    grace: float = DEFAULT_GRACE,
     dry_run: bool = False,
 ) -> int:
-    """Run every action not already late; return 0 when the day is scheduled.
+    """Run the remaining actions of the day; return 0 when scheduled.
 
-    Actions whose offset passed more than ``grace`` seconds ago (a service
-    restarted mid-day) are skipped rather than replayed out of window; the
-    output records the skip so a missing run is visible.
+    A late start (service restarted mid-day) must not replay the morning's
+    actions back-to-back into the capture: every action whose end
+    (``start_offset + duration``) is already in the past at startup is skipped
+    and counted in the ``skipped_past`` log line. Actions in progress or in the
+    future still run.
     """
 
     day_start = day_start_for(day)
     actions = instance_plan(instance, day_start=day_start)
     start = time.time()
-    late_before = start - grace
     day_end = day_start + 86_400.0
+    deadline = day_end - END_BUFFER
 
     if dry_run:
         print(
@@ -142,23 +142,41 @@ def run_day(
         )
         return 0
 
-    threads: list[threading.Thread] = []
+    runnable: list[BenignAction] = []
+    skipped_past = 0
     for action in actions:
         due = day_start + action.start_offset
-        if due < late_before:
+        if due + action.duration <= start:
+            skipped_past += 1
             print(
                 json.dumps(
                     {
                         "skipped": action.kind,
                         "guest": action.params.get("guest"),
                         "due": due,
-                        "reason": "late",
+                        "reason": "past",
                     },
                     sort_keys=True,
                 ),
                 flush=True,
             )
             continue
+        if due >= deadline:
+            continue
+        runnable.append(action)
+    # Log the count before scheduling: a future action may sleep for hours and
+    # the late-start decision must be visible immediately.
+    print(
+        json.dumps(
+            {"instance": instance, "skipped_past": skipped_past},
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+    threads: list[threading.Thread] = []
+    for action in runnable:
+        due = day_start + action.start_offset
         delay = due - time.time()
         if delay > 0:
             time.sleep(delay)
@@ -171,7 +189,6 @@ def run_day(
         thread.start()
         threads.append(thread)
 
-    deadline = max(day_end, time.time()) + TAIL_SECONDS
     for thread in threads:
         remaining = deadline - time.time()
         if remaining <= 0:
