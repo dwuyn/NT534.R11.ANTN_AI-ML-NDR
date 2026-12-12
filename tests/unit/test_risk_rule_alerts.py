@@ -228,6 +228,56 @@ def _beacon_detection(timestamp: float, destination: str) -> DetectionEvent:
     )
 
 
+def _malware_detection(timestamp: float) -> DetectionEvent:
+    moment = _utc(timestamp)
+    return DetectionEvent(
+        timestamp=moment,
+        rule=RuleInfo(
+            id="NDR-ML-MALWARE-001", name="ML Malware Download", version="0.1.0"
+        ),
+        model=ModelInfo(
+            name="malware_lgbm", version="0.1.0", type="classification"
+        ),
+        score=0.8,
+        threshold=0.5,
+        is_alert=True,
+        top_features=[],
+        entity=Entity(type="host", src_ip="10.77.0.11"),
+        window=Window(start=_utc(timestamp - 300), end=moment, size_sec=300),
+        uids=["C-malware"],
+        snapshot_id="fs-malware",
+        rarity=Rarity(
+            p_value=0.5, expected_fp_per_day=1.0, beyond_benign_range=True
+        ),
+    )
+
+
+def _dns_detection(timestamp: float, domain: str) -> DetectionEvent:
+    moment = _utc(timestamp)
+    return DetectionEvent(
+        timestamp=moment,
+        rule=RuleInfo(
+            id="NDR-ML-DNS-001", name="ML DNS Tunneling", version="0.1.0"
+        ),
+        model=ModelInfo(
+            name="dns_tunnel_lgbm", version="0.1.0", type="classification"
+        ),
+        score=0.8,
+        threshold=0.5,
+        is_alert=True,
+        top_features=[],
+        entity=Entity(
+            type="host_domain", src_ip="10.77.0.11", domain=domain
+        ),
+        window=Window(start=_utc(timestamp - 300), end=moment, size_sec=300),
+        uids=[f"C-{domain}"],
+        snapshot_id=f"fs-dns-{domain}",
+        rarity=Rarity(
+            p_value=0.5, expected_fp_per_day=1.0, beyond_benign_range=True
+        ),
+    )
+
+
 def test_separate_beacon_destinations_keep_separate_ids() -> None:
     from ndr.stream.worker import _AlertIdentity
 
@@ -244,7 +294,7 @@ def test_separate_beacon_destinations_keep_separate_ids() -> None:
     assert len({alert.alert_id for alert in stabilized}) == 2
 
 
-def test_rule_alerts_to_different_destinations_keep_separate_ids() -> None:
+def test_trojan_rule_alerts_then_fused_ml_share_one_id() -> None:
     from ndr.stream.worker import _AlertIdentity
 
     seeds = [
@@ -257,13 +307,78 @@ def test_rule_alerts_to_different_destinations_keep_separate_ids() -> None:
         )
         for destination in ("10.77.0.10", "10.77.0.20")
     ]
-    alerts = build_alerts([], rule_alerts=seeds)
-    assert len(alerts) == 2
-    assert alerts[0].reasons == ["suricata_rule"]
+    identity = _AlertIdentity()
 
-    stabilized = _AlertIdentity().stabilize(alerts, now=1000.0)
+    first = identity.stabilize(
+        build_alerts([], rule_alerts=seeds), now=1000.0
+    )
+    assert len(first) == 1
+    assert first[0].count == 2
+    assert first[0].reasons == ["suricata_rule"]
 
-    assert len({alert.alert_id for alert in stabilized}) == 2
+    second = identity.stabilize(
+        build_alerts([_malware_detection(1060.0)], rule_alerts=seeds),
+        now=1060.0,
+    )
+
+    assert len(second) == 1
+    assert second[0].alert_id == first[0].alert_id
+    assert second[0].count == 3
+    assert second[0].scenario == "malware_download"
+
+
+def test_src_only_dns_notice_does_not_claim_two_domains() -> None:
+    from ndr.stream.worker import _AlertIdentity
+
+    seed = rule_seed(
+        1000.0, "10.77.0.11", "", name="NDR::DNS_Tunneling"
+    )
+    identity = _AlertIdentity()
+
+    first = identity.stabilize(
+        build_alerts([], rule_alerts=[seed]), now=1000.0
+    )
+    assert len(first) == 1
+
+    second = identity.stabilize(
+        build_alerts(
+            [
+                _dns_detection(1060.0, "evil.com"),
+                _dns_detection(1060.0, "bad.net"),
+            ],
+            rule_alerts=[seed],
+        ),
+        now=1060.0,
+    )
+
+    assert len(second) == 2
+    assert len({alert.alert_id for alert in second}) == 2
+
+
+def test_dns_notice_with_destination_then_fused_alert_shares_one_id() -> None:
+    from ndr.stream.worker import _AlertIdentity
+
+    seed = rule_seed(
+        1000.0,
+        "10.77.0.11",
+        "10.77.0.53",
+        name="NDR::DNS_Tunneling",
+    )
+    identity = _AlertIdentity()
+
+    first = identity.stabilize(
+        build_alerts([], rule_alerts=[seed]), now=1000.0
+    )
+    second = identity.stabilize(
+        build_alerts(
+            [_dns_detection(1060.0, "evil.com")], rule_alerts=[seed]
+        ),
+        now=1060.0,
+    )
+
+    assert len(first) == len(second) == 1
+    assert first[0].alert_id == second[0].alert_id
+    assert second[0].count == 2
 
 
 def test_rule_only_c2_alert_then_fused_beacon_share_one_id() -> None:
@@ -315,7 +430,7 @@ def test_alert_doc_carries_response_fields() -> None:
                 1000.0,
                 "10.77.0.11",
                 "10.77.0.10",
-                name="NDR::Port_Scan",
+                name="NDR::C2_Beacon",
                 scenario="",
             )
         ],
@@ -330,7 +445,7 @@ def test_alert_doc_carries_response_fields() -> None:
     assert doc["event"]["dataset"] == "ndr.alerts"
     assert doc["ndr.risk"] == alert.risk
     assert doc["ndr.level"] == alert.level
-    assert doc["ndr.scenario"] == "port_scan"
+    assert doc["ndr.scenario"] == "c2_beaconing"
     assert doc["ndr.alert_id"] == alert.alert_id
     assert doc["ndr.evidence"] == alert.evidence
     assert doc["mitre"] == {
@@ -338,7 +453,7 @@ def test_alert_doc_carries_response_fields() -> None:
         "technique": list(alert.mitre.technique),
     }
     assert doc["alert"]["id"] == alert.alert_id
-    assert doc["rule"]["id"] == "zeek:NDR::Port_Scan"
+    assert doc["rule"]["id"] == "zeek:NDR::C2_Beacon"
     assert doc["@timestamp"] == "1970-01-01T00:16:40Z"
 
 

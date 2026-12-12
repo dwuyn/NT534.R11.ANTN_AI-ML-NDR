@@ -457,13 +457,42 @@ def _match_ml_group(
     return None
 
 
+def _rule_entity_shape(event: DetectionEvent) -> Entity:
+    """Entity shape of the scenario's ML detector for a rule-only group.
+
+    Rule records know fields their ML counterpart does not (a scan notice has
+    a destination, an ML scan only the source host), so shape the group entity
+    like the detector that would emit the fused alert.  The original record
+    stays in ``evidence.rule_alerts``.
+    """
+
+    scenario = _event_scenario(event)
+    entity = event.entity
+    if scenario in {
+        "port_scan",
+        "brute_force",
+        "lateral_movement",
+        "malware_download",
+    }:
+        return Entity(type="host", src_ip=entity.src_ip)
+    if scenario == "c2_beaconing":
+        return Entity(
+            type="host_pair", src_ip=entity.src_ip, dst_ip=entity.dst_ip
+        )
+    if scenario == "dns_tunneling":
+        return Entity(
+            type="host_domain", src_ip=entity.src_ip, domain=entity.domain
+        )
+    return entity
+
+
 def _match_rule_group(
     groups: Sequence[_Group], event: DetectionEvent
 ) -> _Group | None:
     """Find an existing rule-only group for the same incident."""
 
     scenario = _event_scenario(event)
-    entity_key = _entity_key(event.entity)
+    entity_key = _entity_key(_rule_entity_shape(event))
     for group in groups:
         if group.seed_events or not _groups_overlap(group, event):
             continue
@@ -504,11 +533,12 @@ def _merge_rule_alerts(
             groups, event
         )
         if group is None:
+            shaped = _rule_entity_shape(event)
             groups.append(
                 _Group(
                     rule_id=event.rule.id,
                     meta=_rule_meta(event),
-                    entity_key=_entity_key(event.entity),
+                    entity_key=_entity_key(shaped),
                     seed_events=[],
                     first_seen=event.timestamp,
                     last_seen=event.timestamp,
@@ -736,7 +766,11 @@ def build_alerts(
             kill_chain_advance,
             enrich,
         )
-        entity = group.all_events[0].entity
+        entity = (
+            group.all_events[0].entity
+            if group.seed_events
+            else _rule_entity_shape(group.rule_events[0])
+        )
         evidence = {
             "detections": sorted(
                 {event.snapshot_id for event in group.seed_events}

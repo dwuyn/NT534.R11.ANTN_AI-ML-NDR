@@ -949,6 +949,15 @@ def score_stream(
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _OpenIncident:
+    alert_id: str
+    first_seen: datetime
+    last_seen: datetime
+    rule_only: bool
+    rule_alerts: frozenset[str]
+
+
 class _AlertIdentity:
     """Keep one alert id and ``first_seen`` per open incident across batches.
 
@@ -958,47 +967,63 @@ class _AlertIdentity:
     seed at least every ``RISK_WINDOW_SECONDS`` keep their original identity;
     a longer gap closes the incident and a resume gets a fresh alert.
 
-    Identity is the full entity plus scenario.  A rule-only alert and the
-    later fused alert can have different entity shapes (a notice knows the
-    destination, while a scan/malware ML detector reports only the source
-    host; a beacon ML detector adds port/proto).  When the exact key is not
-    open, an entity mapping that is a subset of the other for the same source
-    host and scenario is treated as the same incident, so the rule-only write
-    is updated in place without merging two genuinely different destinations.
+    Identity is the exact full entity plus scenario.  A rule-only alert uses
+    its scenario's ML entity shape, so the fused alert usually matches
+    exactly.  When a rule seed lacks a field the ML shape has (a DNS notice
+    has no domain), the fused alert may take over an open rule-only incident
+    only when every ``evidence.rule_alerts`` id of that incident appears in
+    the new alert, and at most one new alert may claim a given incident per
+    batch.
     """
 
     def __init__(self, window_sec: float = RISK_WINDOW_SECONDS) -> None:
         self.window_sec = float(window_sec)
-        self._open: dict[
-            tuple, tuple[str, datetime, datetime, tuple[tuple[str, str], ...], str]
-        ] = {}
+        self._open: dict[tuple, _OpenIncident] = {}
 
     @staticmethod
     def _key(alert: AlertEvent) -> tuple:
         return (tuple(sorted(alert.entities.items())), alert.scenario or "")
 
     @staticmethod
-    def _compatible(
+    def _is_rule_only(alert: AlertEvent) -> bool:
+        return not alert.evidence.get("detections")
+
+    @staticmethod
+    def _rule_alert_ids(alert: AlertEvent) -> frozenset[str]:
+        return frozenset(alert.evidence.get("rule_alerts", ()))
+
+    def _claim_rule_only(
+        self,
         alert: AlertEvent,
-        entities: tuple[tuple[str, str], ...],
-        scenario: str,
-    ) -> bool:
-        if (alert.scenario or "") != scenario:
-            return False
-        current = set(alert.entities.items())
-        previous = set(entities)
-        if alert.entities.get("src_ip", "") != dict(entities).get("src_ip", ""):
-            return False
-        return current <= previous or previous <= current
+        records: Mapping[tuple, _OpenIncident],
+        claimed: set[tuple],
+        now: float,
+    ) -> tuple[tuple, _OpenIncident] | None:
+        """Find an open rule-only incident this fused alert completes."""
+
+        if self._is_rule_only(alert):
+            return None
+        rule_ids = self._rule_alert_ids(alert)
+        if not rule_ids:
+            return None
+        for key, record in records.items():
+            if key in claimed or not record.rule_only:
+                continue
+            if key[1] != (alert.scenario or ""):
+                continue
+            if now - record.last_seen.timestamp() > self.window_sec:
+                continue
+            if record.rule_alerts and record.rule_alerts <= rule_ids:
+                return key, record
+        return None
 
     def stabilize(
         self, alerts: Sequence[AlertEvent], *, now: float | None
     ) -> list[AlertEvent]:
         if now is None:
             return list(alerts)
-        kept: dict[
-            tuple, tuple[str, datetime, datetime, tuple[tuple[str, str], ...], str]
-        ] = {}
+        kept: dict[tuple, _OpenIncident] = {}
+        claimed: set[tuple] = set()
         result: list[AlertEvent] = []
         for alert in alerts:
             last_seen = alert.last_seen or alert.timestamp
@@ -1011,40 +1036,41 @@ class _AlertIdentity:
             existing = records.get(key)
             if (
                 existing is not None
-                and now - existing[2].timestamp() > self.window_sec
+                and now - existing.last_seen.timestamp() > self.window_sec
             ):
                 existing = None
             if existing is None:
-                for candidate_key, candidate in records.items():
-                    if now - candidate[2].timestamp() > self.window_sec:
-                        continue
-                    if self._compatible(alert, candidate[3], candidate[4]):
-                        key, existing = candidate_key, candidate
-                        break
+                claim = self._claim_rule_only(alert, records, claimed, now)
+                if claim is not None:
+                    claimed.add(claim[0])
+                    existing = claim[1]
             if existing is None:
                 result.append(alert)
-                kept[key] = (
-                    alert.alert_id,
-                    alert.first_seen or alert.timestamp,
-                    last_seen,
-                    tuple(sorted(alert.entities.items())),
-                    alert.scenario or "",
+                kept[key] = _OpenIncident(
+                    alert_id=alert.alert_id,
+                    first_seen=alert.first_seen or alert.timestamp,
+                    last_seen=last_seen,
+                    rule_only=self._is_rule_only(alert),
+                    rule_alerts=self._rule_alert_ids(alert),
                 )
             else:
+                claimed.add(key)
                 result.append(
                     alert.model_copy(
                         update={
-                            "alert_id": existing[0],
-                            "first_seen": existing[1],
+                            "alert_id": existing.alert_id,
+                            "first_seen": existing.first_seen,
                         }
                     )
                 )
-                kept[key] = (
-                    existing[0],
-                    existing[1],
-                    max(existing[2], last_seen),
-                    existing[3],
-                    existing[4],
+                # A reconciled alert moves to its exact entity key.
+                key = self._key(alert)
+                kept[key] = _OpenIncident(
+                    alert_id=existing.alert_id,
+                    first_seen=existing.first_seen,
+                    last_seen=max(existing.last_seen, last_seen),
+                    rule_only=self._is_rule_only(alert),
+                    rule_alerts=self._rule_alert_ids(alert),
                 )
         self._open = kept
         return result
