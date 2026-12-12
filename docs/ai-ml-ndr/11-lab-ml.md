@@ -56,9 +56,9 @@ Mỗi profile chạy bằng timer, seed theo ngày, tham số ngẫu nhiên:
 | Hoạt động | Máy | Vai trò |
 |---|---|---|
 | Web (site phổ biến), apt, NTP | client1–3, victim, Windows | Nền HTTP/TLS/DNS thật |
-| SSH quản trị, thỉnh thoảng sai mật khẩu 1–3 lần | client → victim/service | Hard negative D3 |
+| SSH quản trị mỗi 25–40 phút, 1–3 lần sai mật khẩu rồi đăng nhập đúng | client → victim/service | Hard negative D3 |
 | FTP upload/download | client → victim | Nền FTP |
-| SMB đọc/ghi share, đăng nhập Windows | client → win | Hard negative D6 |
+| SMB đọc/ghi share mỗi 10–15 phút, backup SMB ban đêm | client → win, service → win | Hard negative D6 |
 | Monitoring scrape 15/30/60 s | service → mọi máy | Hard negative D5 |
 | Backup rsync ban đêm | victim → service | Hard negative D5/D1 |
 | Quét kiểm kê nmap hợp lệ hằng ngày | service → LAN | Hard negative D2 |
@@ -133,6 +133,8 @@ Ngưỡng dưới đây là hằng số trong script teammate (`lab/pve/zeek-sit
 ### 5.3 Guard và cửa sổ alert-eligible
 
 - Cửa sổ D5/D7 chỉ được phát khi **count cửa sổ ngắn ≥ `min_events` hoặc count entity 6 h ≥ `min_events`**; nhờ vậy beacon 300–900 s và exfil 1 query/30–60 s vẫn có snapshot.
+- `min_events` khi hiệu chuẩn trên lab: D3 = 1 (guard `auth_fail_count ≥ 5` vẫn chặn alert) và D7 = 3 (guard ≥ 3 tên); D2/D5/D6 giữ mặc định. Model public/`prelab` giữ nguyên giá trị production.
+- Mật độ hard negative tăng từ ngày 2026-12-14 (SMB mỗi 10–15 phút, SSH quản trị mỗi 25–40 phút) để D3/D6 có đủ cửa sổ benign; ngày train 12–12/12–13 dùng profile cũ.
 - Guard alert đi theo cùng ngữ nghĩa: `beacon_guard = conn_count ≥ 8 or lwp_count ≥ 8`; `dns_guard = unique_subdomains ≥ 10 or lwd_unique_names ≥ 10`. D2/D3/D6 có guard riêng theo heuristic; D4 luôn qua (window là download).
 - Calibration của D5/D7 chỉ dùng **cửa sổ benign qua guard**; `W_day` cũng tính trên tập này, nên `FP/ngày ≤ α × (cửa sổ qua guard/ngày)` thay vì bị phạt oan bởi cửa sổ không thể alert. Metadata ghi `calibration.levels.<level>.guard_eligible_windows` và `training.calibration_guard_windows`.
 - Hệ quả: số cửa sổ benign của D5 tăng mạnh (entity gate), ngân sách vẫn đúng theo ngày; D2/D3/D6 giữ calibration trên toàn bộ cửa sổ benign.
@@ -280,6 +282,7 @@ Thứ tự: tạo ML VM `.133` → Docker + repo → `/etc/ndr` (stream.toml/env
 - Chỉ một môi trường train (PVE); probe PVE↔VMware chỉ chạy khi có benign VMware, trước đó LightGBM là tạm.
 - D5 không có biến thể thường trong report (chỉ `beacon_https`), nên tiêu chí "không thấp hơn trên biến thể thường" của D5 chưa đo trên PVE.
 - D6 chỉ thấy chuỗi execution primitive/SMB, chưa chứng minh lateral thành công; teammate không có script Zeek cho D6 nên baseline D6 là heuristic/rule, không phải `detect-*`.
+- D6 phụ thuộc hoàn toàn vào SMB benign của ngày calibration 14–16; nếu vẫn dưới sàn `max(2,m)/α` (α bị chặn 0.01 nên sàn ≈ 200 cửa sổ) thì D6 được ghi là **không hiệu chuẩn được** thay vì dựng model giả.
 - Baseline so sánh phụ thuộc ngưỡng script teammate tại commit ghi trong manifest; teammate đổi ngưỡng thì phải replay/đánh giá lại.
 - D8 chưa có feedback analyst (chưa học trọng số); nhãn hiện chỉ từ run.json.
 - Alert DNS luôn `alert_only`; resolver VMware `192.168.85.2` đã nằm trong `WHITELIST_IPS`, chỉ lab PVE mới phải thêm `10.77.0.30` trước khi bật C2, nếu không có thể chặn nhầm resolver.
