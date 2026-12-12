@@ -110,9 +110,19 @@ INVENTORY_TARGETS = tuple(
 PROFILES: dict[str, tuple[str, ...]] = {
     "client": ("web", "apt", "ntp", "ssh_admin", "dns_long", "smb", "ftp", "backup"),
     "victim": ("web", "apt", "ntp", "backup"),
-    "service": ("monitor", "inventory"),
+    "service": ("monitor", "inventory", "smb"),
     "windows": ("windows_update", "web", "dns", "ntp"),
 }
+
+# R70: D3/D6 need real benign hard negatives from the day-14 corpus onward.
+# Client SMB runs every 10-15 min and admin SSH every 25-40 min during
+# business hours (>= 44 SMB and >= 17 SSH actions per client per day), and the
+# service reads one backup file from the Windows share each night.
+SMB_GAP_SECONDS = (600.0, 900.0)
+SMB_DURATION_SECONDS = (30.0, 90.0)
+SSH_ADMIN_GAP_SECONDS = (1500.0, 2400.0)
+SSH_ADMIN_DURATION_SECONDS = (30.0, 120.0)
+BACKUP_SMB_DURATION_SECONDS = (60.0, 120.0)
 
 
 @dataclass(frozen=True)
@@ -198,21 +208,27 @@ def _client_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
             )
         )
 
-    for _ in range(rng.randint(6, 10)):
-        guest = rng.choice(clients)
-        target = rng.choice((victim, service))
-        actions.append(
-            _make(
-                rng,
-                "ssh_admin",
-                guest,
-                BUSINESS,
-                (30.0, 120.0),
-                target=target.address,
-                user=SSH_USER,
-                wrong_password=rng.randint(1, 3),
+    for guest in clients:
+        offset = BUSINESS[0]
+        while True:
+            duration_value = round(rng.uniform(*SSH_ADMIN_DURATION_SECONDS), 3)
+            if offset + duration_value > BUSINESS[1]:
+                break
+            target = rng.choice((victim, service))
+            actions.append(
+                BenignAction(
+                    kind="ssh_admin",
+                    start_offset=round(offset, 3),
+                    duration=duration_value,
+                    params={
+                        "guest": guest.vmid,
+                        "target": target.address,
+                        "user": SSH_USER,
+                        "wrong_password": rng.randint(1, 3),
+                    },
+                )
             )
-        )
+            offset += rng.uniform(*SSH_ADMIN_GAP_SECONDS)
 
     for _ in range(rng.randint(12, 18)):
         guest = rng.choice(clients)
@@ -229,20 +245,26 @@ def _client_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
             )
         )
 
-    for _ in range(rng.randint(5, 8)):
-        guest = rng.choice(clients)
-        actions.append(
-            _make(
-                rng,
-                "smb",
-                guest,
-                BUSINESS,
-                (30.0, 180.0),
-                server=windows.address,
-                share=WINDOWS_SHARE,
-                upload=_upload_name(rng),
+    for guest in clients:
+        offset = BUSINESS[0]
+        while True:
+            duration_value = round(rng.uniform(*SMB_DURATION_SECONDS), 3)
+            if offset + duration_value > BUSINESS[1]:
+                break
+            actions.append(
+                BenignAction(
+                    kind="smb",
+                    start_offset=round(offset, 3),
+                    duration=duration_value,
+                    params={
+                        "guest": guest.vmid,
+                        "server": windows.address,
+                        "share": WINDOWS_SHARE,
+                        "upload": _upload_name(rng),
+                    },
+                )
             )
-        )
+            offset += rng.uniform(*SMB_GAP_SECONDS)
 
     for _ in range(rng.randint(5, 8)):
         guest = rng.choice(clients)
@@ -328,6 +350,7 @@ def _victim_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
 
 def _service_actions(rng: random.Random, day_start: float) -> list[BenignAction]:
     service = LAB_GUESTS["service"]
+    windows = LAB_GUESTS["windows"]
     actions = [
         BenignAction(
             kind="monitor",
@@ -349,6 +372,18 @@ def _service_actions(rng: random.Random, day_start: float) -> list[BenignAction]
             (9 * 3600, 11 * 3600),
             (60.0, 240.0),
             targets=INVENTORY_TARGETS,
+        )
+    )
+    actions.append(
+        _make(
+            rng,
+            "smb",
+            service,
+            NIGHT,
+            BACKUP_SMB_DURATION_SECONDS,
+            server=windows.address,
+            share=WINDOWS_SHARE,
+            read_only=True,
         )
     )
     return sorted(actions, key=lambda action: action.start_offset)
@@ -419,6 +454,12 @@ def plan_day(profile: str, *, day_start: float, seed: int) -> list[BenignAction]
     ``day_start`` is the epoch second of the day's start; returned offsets are
     relative to it. The plan is pure: the same arguments always produce the
     same actions.
+
+    Rates (R70): each client opens an SMB read+write session to the Windows
+    share every 10-15 min and runs an admin SSH login (1-3 wrong passwords,
+    then the real one) every 25-40 min, both inside business hours. The
+    service profile reads one backup file from the Windows share each night.
+    These are the hard negatives for D3/D6 once the day-14 corpus lands.
     """
 
     try:
@@ -583,12 +624,17 @@ def _dig_command(action: BenignAction) -> list[str]:
 def _smb_command(action: BenignAction) -> list[str]:
     server = str(action.params["server"])
     share = str(action.params["share"])
-    upload = str(action.params["upload"])
     account = f'"LAB\\\\{SMB_USER}%${SMB_PASSWORD_ENV}"'
+    if action.params.get("read_only"):
+        # Nightly backup read: pull whatever the clients uploaded that day.
+        listing = "ls; prompt off; mget *"
+    else:
+        upload = str(action.params["upload"])
+        listing = f"ls; put /etc/hostname {upload}; get {upload} /tmp/{upload}"
     script = (
         f"{_require_env(SMB_PASSWORD_ENV)}\n"
-        f'smbclient //{server}/{share} -U {account} '
-        f'-c "ls; put /etc/hostname {upload}; get {upload} /tmp/{upload}"'
+        f"smbclient //{server}/{share} -U {account} "
+        f'-c "{listing}"'
     )
     return ["sh", "-c", script]
 
