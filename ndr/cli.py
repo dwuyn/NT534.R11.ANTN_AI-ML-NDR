@@ -677,21 +677,26 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
             continue
         merged[label.run_id] = label
         # Write after each run so a crash or a killed collection still leaves
-        # the completed labels on disk.
-        _write_labels(labels_path, merged)
+        # the completed labels on disk. A dry run plans without executing, so
+        # it must not touch the labels file.
+        if not args.dry_run:
+            _write_labels(labels_path, merged)
         print(
             f"{'planned' if args.dry_run else 'ran'} "
             f"{label.run_id} ({label.variant})",
             flush=True,
         )
-    _write_labels(labels_path, merged)
-    print(
+    summary = (
         f"{len(planned)} runs, {aborted} aborted, {failed} failed, "
         f"{skipped_labelled} skipped-past (labelled), "
         f"{skipped_missing} skipped-past (missing), "
-        f"{len(merged)} labels in {labels_path}",
-        flush=True,
+        f"{len(merged)} labels"
     )
+    if args.dry_run:
+        print(f"{summary} (dry run, nothing written)", flush=True)
+    else:
+        _write_labels(labels_path, merged)
+        print(f"{summary} in {labels_path}", flush=True)
     return 1 if (aborted or failed or skipped_missing) else 0
 
 

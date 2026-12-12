@@ -56,7 +56,9 @@ def _label(
     )
 
 
-def test_attack_dry_run_writes_labels_without_executing(monkeypatch, tmp_path, capsys):
+def test_attack_dry_run_plans_without_writing_labels(
+    monkeypatch, tmp_path, capsys
+):
     calls: list[bool] = []
 
     def fake_run(run, *, dry_run=False):
@@ -84,9 +86,12 @@ def test_attack_dry_run_writes_labels_without_executing(monkeypatch, tmp_path, c
 
     assert code == 0
     assert calls == [True]
-    labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
-    assert [item["run_id"] for item in labels] == ["lab-d2-nmap_fast-1000"]
-    assert "planned lab-d2-nmap_fast-1000" in capsys.readouterr().out
+    # A dry run only prints the plan: no labels file may appear, not even at
+    # the default --out.
+    assert not list(tmp_path.iterdir())
+    out = capsys.readouterr().out
+    assert "planned lab-d2-nmap_fast-1000" in out
+    assert "dry run, nothing written" in out
 
 
 def test_attack_aborts_are_logged_and_affect_exit_code(monkeypatch, tmp_path, capsys):
