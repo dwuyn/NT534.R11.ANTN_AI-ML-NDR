@@ -570,6 +570,11 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
     planned = attacks.plan_attacks(
         split=args.split, day_start=day_start, seed=args.seed
     )
+    print(
+        "exit policy: 0/124 for every variant; 1 only for "
+        + ", ".join(sorted(EXIT_ONE_VARIANTS)),
+        flush=True,
+    )
     aborted = 0
     failed = 0
     skipped = 0

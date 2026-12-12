@@ -83,7 +83,7 @@ ip link set vmbr2 up
 # Lab directories, repo copies, host uv
 # --------------------------------------------------------------------------
 log "lab directories and repository"
-install -d -m 0775 "$LAB_ROOT"/{pcap,raw,rules,iso,sim,windows,provisioned}
+install -d -m 0775 "$LAB_ROOT"/{pcap,raw,rules,iso,sim,windows,provisioned,tmp}
 if [ "$REPO_ROOT" != "$REPO_HOST" ]; then
     rsync -a --delete \
         --exclude .venv --exclude data --exclude models --exclude models-lab \

@@ -29,6 +29,8 @@ if [ "${#files[@]}" -eq 0 ]; then
     exit 1
 fi
 
+merge_tmp=${NDR_MERGE_TMPDIR:-${TMPDIR:-/tmp}}
+mkdir -p "$merge_tmp"
 tmpdir=""
 resolved=()
 cleanup() {
@@ -41,7 +43,7 @@ for file in "${files[@]}"; do
     case "$file" in
         *.pcap.zst)
             if [ -z "$tmpdir" ]; then
-                tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/ndr-merge.XXXXXX")
+                tmpdir=$(mktemp -d "$merge_tmp/ndr-merge.XXXXXX")
             fi
             plain="$tmpdir/$(basename "${file%.zst}")"
             zstd -d -q -c "$file" > "$plain"
@@ -49,7 +51,7 @@ for file in "${files[@]}"; do
             ;;
         *.pcap.gz)
             if [ -z "$tmpdir" ]; then
-                tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/ndr-merge.XXXXXX")
+                tmpdir=$(mktemp -d "$merge_tmp/ndr-merge.XXXXXX")
             fi
             plain="$tmpdir/$(basename "${file%.gz}")"
             gzip -dc "$file" > "$plain"

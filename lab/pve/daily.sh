@@ -43,7 +43,8 @@ DAY_COMPACT=${DAY//-/}
 PREV_DAY=$(date -d "$DAY -1 day" +%F)
 PREV_COMPACT=${PREV_DAY//-/}
 LOGS="$LAB_ROOT/logs"
-mkdir -p "$LOGS"
+mkdir -p "$LOGS" "$LAB_ROOT/tmp"
+export TMPDIR="$LAB_ROOT/tmp"
 # Tee everything; the cron/timer journal keeps the exit status.
 exec > >(tee -a "$LOGS/daily-$DAY.log") 2>&1
 
@@ -414,25 +415,7 @@ print(
 )
 PY
 
-# --------------------------------------------------------------------------
-# 4. retention for this day (merged pcaps are already deleted per hour)
-# --------------------------------------------------------------------------
-echo "==> compressing $DAY raw captures"
-compressed=0
-while IFS= read -r -d '' file; do
-    compress_file "$file"
-    compressed=$((compressed + 1))
-done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-    -maxdepth 1 -type f -name "${DAY_COMPACT}T*.pcap" -mmin +10 -print0)
-echo "==> compressed $compressed hourly capture files"
-
-deleted=0
-for pattern in '*.pcap.zst' '*.pcap.gz'; do
-    while IFS= read -r -d '' file; do
-        rm -f "$file"
-        deleted=$((deleted + 1))
-    done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-        -maxdepth 1 -type f -name "$pattern" -mmin +2880 -print0)
-done
-echo "==> retention deleted $deleted compressed captures older than 48 h"
+# The processed day's captures are intentionally left untouched. The next
+# day's R34 sweep compresses them only after the whole day has replayed,
+# prepared and passed QC (see step 0); a partial-day run must never compress.
 echo "==> daily collection for $DAY complete"
