@@ -4,7 +4,12 @@ import json
 from datetime import UTC, datetime
 
 from ndr.contracts import GroundTruthRun
-from ndr.labgen.daily import build_day_manifest, slice_benign_runs
+from ndr.labgen.daily import (
+    build_day_manifest,
+    filter_runs_with_conn,
+    retention_candidates,
+    slice_benign_runs,
+)
 from ndr.labgen.day import day_start_for
 
 DAY = "2026-12-12"
@@ -176,3 +181,96 @@ def test_slice_benign_runs_puts_each_flow_in_one_host_run(tmp_path):
     assert not any(
         record.get("no_id_orig") for record in client_records + victim_records
     )
+
+
+def test_slice_benign_runs_keeps_suricata_records_once(tmp_path):
+    from ndr.labgen.daily import _keep_record
+
+    client = "10.77.0.11"
+    victim = "10.77.0.10"
+    hosts = {client, victim}
+    records = [
+        # LAN alert: belongs to its source (client), not to the victim too.
+        {"event_type": "alert", "src_ip": client, "dest_ip": victim},
+        # Internet-sourced alert: belongs to the destination victim.
+        {"event_type": "alert", "src_ip": "203.0.113.5", "dest_ip": victim},
+        # Non-alert eve from the client stays with the client.
+        {"event_type": "dns", "src_ip": client, "dest_ip": "10.77.0.30"},
+        # Non-alert inbound eve with an external source is dropped.
+        {"event_type": "dns", "src_ip": "203.0.113.5", "dest_ip": victim},
+    ]
+    client_kept = [
+        record for record in records if _keep_record(record, client, hosts)
+    ]
+    victim_kept = [
+        record for record in records if _keep_record(record, victim, hosts)
+    ]
+    assert client_kept == [records[0], records[2]]
+    assert victim_kept == [records[1]]
+    # The LAN alert appears in exactly one benign run.
+    assert sum(
+        record is records[0] for record in client_kept + victim_kept
+    ) == 1
+
+
+def test_filter_runs_with_conn_reports_empty_attack_runs():
+    day_start = day_start_for(DAY)
+    attack = _attack(start_offset=3600.0)
+    benign = GroundTruthRun(
+        run_id="benign-2026-12-12-victim-01",
+        scenario="benign",
+        kind="benign",
+        variant="daily",
+        start_ts=datetime.fromtimestamp(day_start + 7200.0, UTC),
+        end_ts=datetime.fromtimestamp(day_start + 10800.0, UTC),
+        victim_ip="10.77.0.10",
+        tool="labgen",
+        source="lab-v3",
+        environment="pve",
+    )
+    kept, missing = filter_runs_with_conn(
+        [attack, benign], [day_start + 3610.0]
+    )
+    assert [run.run_id for run in kept] == [attack.run_id]
+    assert missing == []
+
+    kept, missing = filter_runs_with_conn([attack, benign], [])
+    assert kept == []
+    assert missing == [attack.run_id]
+
+
+def test_retention_candidates_need_earlier_day_complete_and_qc(tmp_path):
+    pcap = tmp_path / "pcap"
+    raw = tmp_path / "raw"
+    qc = tmp_path / "qc-history"
+    for name in ("20261210T100000", "20261210T110000"):
+        (pcap / "internal").mkdir(parents=True, exist_ok=True)
+        (pcap / "external").mkdir(parents=True, exist_ok=True)
+        (pcap / "internal" / f"{name}.pcap").write_bytes(b"x")
+        (pcap / "external" / f"{name}.pcap").write_bytes(b"x")
+        for hour in ("10", "11"):
+            marker = raw / "2026-12-10" / hour / ".complete"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("ok\n")
+    (qc / "2026-12-10.jsonl").parent.mkdir(parents=True, exist_ok=True)
+    (qc / "2026-12-10.jsonl").write_text("{}\n")
+
+    selected = retention_candidates(pcap, raw, qc, "2026-12-12")
+    assert len(selected) == 4
+    assert all("20261210" in path.name for path in selected)
+    # The day being processed is never selected.
+    (pcap / "internal" / "20261212T010000.pcap").write_bytes(b"x")
+    (raw / "2026-12-12" / "01").mkdir(parents=True)
+    (raw / "2026-12-12" / "01" / ".complete").write_text("ok\n")
+    (qc / "2026-12-12.jsonl").write_text("{}\n")
+    assert all(
+        "20261212" not in path.name
+        for path in retention_candidates(pcap, raw, qc, "2026-12-12")
+    )
+    # A missing hour marker blocks the whole day.
+    (raw / "2026-12-10" / "11" / ".complete").unlink()
+    assert retention_candidates(pcap, raw, qc, "2026-12-12") == []
+    # A missing QC history also blocks it.
+    (raw / "2026-12-10" / "11" / ".complete").write_text("ok\n")
+    (qc / "2026-12-10.jsonl").unlink()
+    assert retention_candidates(pcap, raw, qc, "2026-12-12") == []

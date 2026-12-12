@@ -195,6 +195,19 @@ def test_attack_sleeps_for_planned_start_and_skips_past(monkeypatch, tmp_path, c
     assert [item["run_id"] for item in labels] == ["lab-d2-nmap_fast-future"]
 
 
+def _hydra_run() -> AttackRun:
+    return AttackRun(
+        detector="D3",
+        variant_id="hydra_ssh",
+        evasive=False,
+        attacker_ip="10.77.0.11",
+        victim_ip="10.77.0.10",
+        start_ts=clock.time(),
+        end_ts=clock.time() + 60.0,
+        params={"guest": 210, "duration": 60.0},
+    )
+
+
 def test_attack_excludes_unexpected_exit(monkeypatch, tmp_path, capsys):
     def fake_run(run, *, dry_run=False):
         return _label("lab-d2-nmap_fast-bad", notes="evasive=false; exit_code=2")
@@ -223,8 +236,8 @@ def test_attack_excludes_unexpected_exit(monkeypatch, tmp_path, capsys):
     assert labels == []
 
 
-def test_attack_accepts_expected_nonzero_exits(monkeypatch, tmp_path):
-    codes = iter((1, 124))
+def test_attack_accepts_zero_and_timeout_for_any_variant(monkeypatch, tmp_path):
+    codes = iter((0, 124))
 
     def fake_run(run, *, dry_run=False):
         code = next(codes)
@@ -255,6 +268,75 @@ def test_attack_accepts_expected_nonzero_exits(monkeypatch, tmp_path):
     )
     labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
     assert sorted(item["run_id"] for item in labels) == [
-        "lab-d2-nmap_fast-1",
+        "lab-d2-nmap_fast-0",
         "lab-d2-nmap_fast-124",
     ]
+
+
+def test_attack_accepts_hydra_exit_one(monkeypatch, tmp_path):
+    def fake_run(run, *, dry_run=False):
+        return _label("lab-d3-hydra_ssh-1", notes="evasive=false; exit_code=1")
+
+    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [_hydra_run()])
+    monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
+    monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
+
+    assert (
+        cli.main(
+            [
+                "labgen",
+                "attack",
+                "--split",
+                "train",
+                "--day",
+                "2026-12-12",
+                "--seed",
+                "7",
+                "--out",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
+    assert [item["run_id"] for item in labels] == ["lab-d3-hydra_ssh-1"]
+
+
+def test_attack_rejects_exit_one_outside_hydra_and_marks_run(
+    monkeypatch, tmp_path, capsys
+):
+    attack_root = tmp_path / "attacks"
+    run_dir = attack_root / "lab-d2-nmap_fast-1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr("ndr.labgen.attacks.ATTACK_ROOT", attack_root)
+
+    def fake_run(run, *, dry_run=False):
+        return _label("lab-d2-nmap_fast-1", notes="evasive=false; exit_code=1")
+
+    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run()])
+    monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
+    monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
+
+    assert (
+        cli.main(
+            [
+                "labgen",
+                "attack",
+                "--split",
+                "train",
+                "--day",
+                "2026-12-12",
+                "--seed",
+                "7",
+                "--out",
+                str(tmp_path),
+            ]
+        )
+        == 1
+    )
+    assert "failed D2/nmap_fast" in capsys.readouterr().err
+    labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
+    assert labels == []
+    marked = json.loads((run_dir / "run.json").read_text())
+    assert "failed_exit=1" in marked["notes"]

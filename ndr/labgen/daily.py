@@ -10,7 +10,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from bisect import bisect_left
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from ndr.contracts import GroundTruthRun
@@ -109,7 +110,32 @@ def build_day_manifest(
     return runs
 
 
-def slice_benign_run(run_dir: Path, host_ip: str) -> int:
+def _keep_record(record: dict, host_ip: str, host_ips: set[str]) -> bool:
+    """Return whether a prepared record belongs to this benign host's run.
+
+    Zeek records carry ``id.orig_h``. Suricata ``eve`` records carry
+    ``src_ip``/``dest_ip``; they belong to the source host's run, and an alert
+    whose source is not a lab host belongs to the destination host's run so it
+    is still represented exactly once.
+    """
+
+    if "id.orig_h" in record:
+        return record.get("id.orig_h") == host_ip
+    source = record.get("src_ip")
+    if source is None:
+        return False
+    if source == host_ip:
+        return True
+    return (
+        record.get("event_type") == "alert"
+        and record.get("dest_ip") == host_ip
+        and source not in host_ips
+    )
+
+
+def slice_benign_run(
+    run_dir: Path, host_ip: str, *, host_ips: set[str] | None = None
+) -> int:
     """Keep only records originated by ``host_ip`` in a prepared benign run.
 
     ``prepare_lab_runs`` slices by time only, so the seven per-host windows of
@@ -120,6 +146,7 @@ def slice_benign_run(run_dir: Path, host_ip: str) -> int:
     """
 
     run_dir = Path(run_dir)
+    peers = set(host_ips or (host_ip,))
     kept_total = 0
     for path in sorted(run_dir.glob("*.jsonl")):
         kept: list[str] = []
@@ -130,7 +157,7 @@ def slice_benign_run(run_dir: Path, host_ip: str) -> int:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if record.get("id.orig_h") == host_ip:
+            if _keep_record(record, host_ip, peers):
                 kept.append(line)
         path.write_text(
             "\n".join(kept) + ("\n" if kept else ""), encoding="utf-8"
@@ -145,6 +172,11 @@ def slice_benign_runs(
     """Apply :func:`slice_benign_run` to every benign run; return counts."""
 
     by_id = {path.name: Path(path) for path in prepared}
+    host_ips = {
+        run.victim_ip
+        for run in runs
+        if run.kind == "benign" and run.victim_ip
+    }
     counts: dict[str, int] = {}
     for run in runs:
         if run.kind != "benign" or not run.victim_ip:
@@ -152,8 +184,74 @@ def slice_benign_runs(
         path = by_id.get(run.run_id)
         if path is None:
             continue
-        counts[run.run_id] = slice_benign_run(path, run.victim_ip)
+        counts[run.run_id] = slice_benign_run(
+            path, run.victim_ip, host_ips=host_ips
+        )
     return counts
+
+
+def filter_runs_with_conn(
+    runs: Sequence[GroundTruthRun], times: Sequence[float]
+) -> tuple[list[GroundTruthRun], list[str]]:
+    """Drop windows without conn events; report attack windows that are empty.
+
+    Attack runs must never be dropped silently: the caller fails the day when
+    ``missing_attacks`` is non-empty.
+    """
+
+    ordered = sorted(times)
+    kept: list[GroundTruthRun] = []
+    missing_attacks: list[str] = []
+    for run in runs:
+        start = bisect_left(ordered, run.start_ts.timestamp())
+        end = bisect_left(ordered, run.end_ts.timestamp())
+        if end > start:
+            kept.append(run)
+        elif run.kind == "attack":
+            missing_attacks.append(run.run_id)
+    return kept, missing_attacks
+
+
+def retention_candidates(
+    pcap_root: Path,
+    raw_root: Path,
+    qc_history_root: Path,
+    day: str,
+) -> list[Path]:
+    """Uncompressed captures safe to compress under R34.
+
+    Only days strictly earlier than ``day`` qualify; every captured hour of
+    that day must have a ``.complete`` replay marker and the day must have a QC
+    history entry. The day being processed is never touched.
+    """
+
+    target = date.fromisoformat(day)
+    candidates: list[Path] = []
+    by_day: dict[date, list[Path]] = {}
+    for directory in (pcap_root / "internal", pcap_root / "external"):
+        for path in sorted(directory.glob("*.pcap")):
+            try:
+                file_day = datetime.strptime(
+                    path.name[:8], "%Y%m%d"
+                ).date()
+            except ValueError:
+                continue
+            if file_day >= target:
+                continue
+            by_day.setdefault(file_day, []).append(path)
+
+    for file_day, files in sorted(by_day.items()):
+        hours = {path.name[9:11] for path in files}
+        raw_day = raw_root / file_day.isoformat()
+        if not all(
+            (raw_day / hour / ".complete").is_file() for hour in hours
+        ):
+            continue
+        history = qc_history_root / f"{file_day.isoformat()}.jsonl"
+        if not history.is_file() or history.stat().st_size == 0:
+            continue
+        candidates.extend(files)
+    return candidates
 
 
 def labels_from_file(path: Path) -> list[GroundTruthRun]:

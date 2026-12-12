@@ -532,6 +532,12 @@ def _site_commit(site_dir: Path) -> str:
     return result.stdout.strip() or "unknown"
 
 
+# hydra exits 1 when it completed the attempt list without finding a password.
+EXIT_ONE_VARIANTS = frozenset(
+    {"hydra_ssh", "hydra_ftp", "spray", "success_after_fail"}
+)
+
+
 def _label_exit_code(label: GroundTruthRun) -> int | None:
     import re
 
@@ -593,14 +599,25 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
             print(f"aborted {run.detector}/{run.variant_id}: {exc}", file=sys.stderr)
             continue
         exit_code = _label_exit_code(label)
-        # hydra returns 1 when no password was found (completed brute force);
-        # 124 is the planned timeout of long-running attacks. Anything else is
-        # an unexpected failure: keep the run log but do not label its window.
-        if exit_code is not None and exit_code not in (0, 1, 124):
+        # 124 is the planned timeout. 1 means "completed without a password"
+        # only for the hydra-based variants; every other non-zero exit is a
+        # failure: keep the run log (with a failed_exit note) but do not label
+        # its window.
+        allowed = exit_code is None or exit_code in (0, 124) or (
+            exit_code == 1 and run.variant_id in EXIT_ONE_VARIANTS
+        )
+        if not allowed:
             failed += 1
             marked = label.model_copy(
                 update={"notes": f"{label.notes}; failed_exit={exit_code}"}
             )
+            if not args.dry_run:
+                run_json = attacks._run_dir(label.run_id) / "run.json"
+                if run_json.parent.is_dir():
+                    run_json.write_text(
+                        marked.model_dump_json(indent=2) + "\n",
+                        encoding="utf-8",
+                    )
             print(
                 f"failed {run.detector}/{run.variant_id}: unexpected exit "
                 f"{exit_code}; run kept under the attack output root",

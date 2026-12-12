@@ -9,17 +9,23 @@
 #   3. prepare lab-v3 run directories, slice benign runs per host, run QC;
 #   4. compress/prune captures under the R27 retention rules.
 set -euo pipefail
+shopt -s nullglob
 
 LAB_ROOT=${NDR_LAB_ROOT:-/mnt/hdd-other/ndr-lab}
 REPO=${NDR_HOST_REPO:-/opt/ndr-lab/repo}
 UV=/usr/local/bin/uv
 
 DAY_ARG=yesterday
+DRY_RUN=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --day)
             DAY_ARG=${2:?--day needs a value}
             shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
             ;;
         *)
             echo "unknown argument: $1" >&2
@@ -73,10 +79,44 @@ compress_file() {
 #    volume can free space before deciding whether to skip new work.
 # --------------------------------------------------------------------------
 echo "==> retention sweep before new work"
-while IFS= read -r -d '' file; do
+# R34: only days strictly before $DAY, with every captured hour replayed
+# (.complete) and QC recorded, may be compressed. The day being processed is
+# never touched.
+retention_list=$(mktemp)
+if ! "$UV" run -q --project "$REPO" python - "$LAB_ROOT" "$DAY" \
+    <<'PY' > "$retention_list"
+import sys
+from pathlib import Path
+
+from ndr.labgen.daily import retention_candidates
+
+root = Path(sys.argv[1])
+for path in retention_candidates(
+    root / "pcap", root / "raw", root / "qc-history", sys.argv[2]
+):
+    print(path)
+PY
+then
+    rm -f "$retention_list"
+    echo "retention selector failed; refusing to run" >&2
+    exit 1
+fi
+mapfile -t retention_files < "$retention_list"
+rm -f "$retention_list"
+if [ "$DRY_RUN" -eq 1 ]; then
+    for file in "${retention_files[@]}"; do
+        echo "would compress $file"
+    done
+    echo "==> dry run: ${#retention_files[@]} captures would be compressed"
+    exit 0
+fi
+for file in "${retention_files[@]}"; do
+    # Extra safety for a capture that is somehow still being written.
+    if [ -n "$(find "$file" -maxdepth 0 -mmin -10 -print -quit)" ]; then
+        continue
+    fi
     compress_file "$file"
-done < <(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-    -maxdepth 1 -type f -name '*.pcap' -mmin +10 -print0)
+done
 deleted=0
 for pattern in '*.pcap.zst' '*.pcap.gz'; do
     while IFS= read -r -d '' file; do
@@ -115,24 +155,78 @@ done
 # Rotation is not clock-aligned: the previous day's last file can hold the
 # first minutes of this day, so hour 00 also merges that tail.
 prev_prefix="${PREV_COMPACT}T23"
-prev_files=("$LAB_ROOT/pcap/internal/${prev_prefix}"*.pcap \
-            "$LAB_ROOT/pcap/external/${prev_prefix}"*.pcap)
-if [ -e "${prev_files[0]}" ]; then
+prev_files=("$LAB_ROOT/pcap/internal/${prev_prefix}"*.pcap* \
+            "$LAB_ROOT/pcap/external/${prev_prefix}"*.pcap*)
+if [ "${#prev_files[@]}" -gt 0 ]; then
     hour_prefixes["${DAY_COMPACT}T00"]=1
 fi
 
-# Legacy raw dirs from before the .complete marker: mark them as replayed if
-# their hour has no open capture any more.
+last_pcap_ts() {
+    local file=$1
+    case "$file" in
+        *.pcap.zst)
+            zstd -d -q -c "$file" | tcpdump -r - -tt -n 2>/dev/null |
+                awk 'END {print $1}'
+            ;;
+        *.pcap.gz)
+            gzip -dc "$file" | tcpdump -r - -tt -n 2>/dev/null |
+                awk 'END {print $1}'
+            ;;
+        *)
+            tcpdump -r "$file" -tt -n 2>/dev/null | awk 'END {print $1}'
+            ;;
+    esac
+}
+
+# Legacy raw dirs from before the .complete marker: write a marker only when
+# the replay actually covers the capture window (last conn >= pcap last - 120
+# s); otherwise drop the raw dir so the normal replay path rebuilds it.
 for raw_hour in "$RAW"/*; do
     [ -d "$raw_hour/raw" ] || continue
     [ -s "$raw_hour/raw/conn.log" ] || continue
     [ -f "$raw_hour/.complete" ] && continue
     hour=$(basename "$raw_hour")
-    if [ -z "$(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-        -maxdepth 1 -type f -name "${DAY_COMPACT}T$hour"*.pcap -mmin -10 \
+    sources=("$LAB_ROOT/pcap/internal/${DAY_COMPACT}T$hour"*.pcap* \
+             "$LAB_ROOT/pcap/external/${DAY_COMPACT}T$hour"*.pcap*)
+    if [ "${#sources[@]}" -eq 0 ]; then
+        echo "==> legacy hour $hour has no source captures; leaving raw as is"
+        continue
+    fi
+    if [ -n "$(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
+        -maxdepth 1 -type f -name "${DAY_COMPACT}T$hour*.pcap" -mmin -10 \
         -print -quit)" ]; then
-        printf 'legacy=1\nreplayed_at=%s\n' "$(date -Is)" > "$raw_hour/.complete"
+        echo "==> legacy hour $hour capture still open; will replay"
+        rm -rf "$raw_hour"
+        continue
+    fi
+    pcap_last=0
+    for source in "${sources[@]}"; do
+        last=$(last_pcap_ts "$source")
+        if awk -v a="$last" -v b="$pcap_last" 'BEGIN {exit !(a > b)}'; then
+            pcap_last=$last
+        fi
+    done
+    conn_last=$(python3 - "$raw_hour/raw/conn.log" <<'PY'
+import json
+import sys
+
+last = 0.0
+for line in open(sys.argv[1], encoding="utf-8"):
+    try:
+        last = max(last, float(json.loads(line)["ts"]))
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        continue
+print(last)
+PY
+)
+    if [ -n "$pcap_last" ] && awk -v c="$conn_last" -v p="$pcap_last" \
+        'BEGIN {exit !(c >= p - 120)}'; then
+        printf 'legacy=1\nconn_last_ts=%s\npcap_last_ts=%s\nreplayed_at=%s\n' \
+            "$conn_last" "$pcap_last" "$(date -Is)" > "$raw_hour/.complete"
         echo "==> marked legacy replay hour $hour complete"
+    else
+        echo "==> legacy hour $hour replay does not cover the capture; will replay"
+        rm -rf "$raw_hour"
     fi
 done
 
@@ -150,13 +244,13 @@ for key in "${prefixes[@]}"; do
         continue
     fi
     merge_prefixes=("$key")
-    if [ "$hour" = "00" ] && [ -e "${prev_files[0]}" ]; then
+    if [ "$hour" = "00" ] && [ "${#prev_files[@]}" -gt 0 ]; then
         merge_prefixes+=("$prev_prefix")
     fi
     open_file=""
     for prefix in "${merge_prefixes[@]}"; do
         open_file=$(find "$LAB_ROOT/pcap/internal" "$LAB_ROOT/pcap/external" \
-            -maxdepth 1 -type f -name "${prefix}"*.pcap -mmin -10 \
+            -maxdepth 1 -type f -name "${prefix}*.pcap" -mmin -10 \
             -print -quit)
         [ -n "$open_file" ] && break
     done
@@ -223,11 +317,10 @@ echo "==> prepare lab-v3 runs"
 "$UV" run -q --project "$REPO" python - "$MANIFEST" "$RUNS" "${raw_dirs[@]}" <<'PY'
 import json
 import sys
-from bisect import bisect_left
 from pathlib import Path
 
 from ndr.lab import load_lab_manifest
-from ndr.labgen.daily import slice_benign_runs
+from ndr.labgen.daily import filter_runs_with_conn, slice_benign_runs
 from ndr.labgen.replay import prepare_lab_v3
 
 manifest = Path(sys.argv[1])
@@ -249,12 +342,11 @@ for raw in raws:
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             continue
 times.sort()
-kept = []
-for run in runs:
-    start = bisect_left(times, run.start_ts.timestamp())
-    end = bisect_left(times, run.end_ts.timestamp())
-    if end > start:
-        kept.append(run)
+kept, missing_attacks = filter_runs_with_conn(runs, times)
+if missing_attacks:
+    raise SystemExit(
+        "attack runs with no conn events: " + ", ".join(missing_attacks)
+    )
 filtered = manifest.with_name(manifest.stem + "-filtered.json")
 filtered.write_text(
     json.dumps([run.model_dump(mode="json") for run in kept], indent=2) + "\n",
@@ -292,16 +384,6 @@ if empty_benign:
     )
     print(f"dropped {len(empty_benign)} empty benign runs")
 
-empty_attacks = [
-    run.run_id
-    for run in kept
-    if run.kind == "attack"
-    and not (out / run.run_id / "conn.jsonl").stat().st_size
-]
-if empty_attacks:
-    raise SystemExit(
-        "attack runs with no conn events: " + ", ".join(empty_attacks)
-    )
 print(f"prepared {len(paths)} lab-v3 runs in {out}")
 PY
 
