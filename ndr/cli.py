@@ -76,7 +76,12 @@ from ndr.risk.engine import (
 from ndr.risk.report import build_risk_report
 from ndr.scan.score import score_scan
 from ndr.scan.train import train_scan
-from ndr.splits import ordered_split
+from ndr.splits import (
+    build_lab_v3_split,
+    ordered_split,
+    parse_day_ranges,
+    write_lab_v3_split,
+)
 from ndr.stream.worker import StreamConfig, run_worker
 from ndr.synth.beacon import generate_beacon_corpus
 from ndr.synth.brute import generate_brute_corpus
@@ -786,6 +791,19 @@ def _cmd_lab_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_split_v3(args: argparse.Namespace) -> int:
+    split = build_lab_v3_split(
+        Path(args.runs),
+        Path(args.variants),
+        train_days=parse_day_ranges(args.train_days),
+        calibration_days=parse_day_ranges(args.calibration_days),
+        report_days=parse_day_ranges(args.report_days),
+    )
+    write_lab_v3_split(split, Path(args.out))
+    print(f"wrote {len(split)} detector splits to {args.out}")
+    return 0
+
+
 def _cmd_lab_train(args: argparse.Namespace) -> int:
     manifest = train_lab_models(
         runs_root=Path(args.runs),
@@ -1490,6 +1508,22 @@ def _build_parser() -> argparse.ArgumentParser:
     lab_prep.add_argument("--manifest", required=True)
     lab_prep.add_argument("--out", default="data/lab/runs")
     lab_prep.set_defaults(func=_cmd_lab_prep)
+
+    split_v3 = subparsers.add_parser(
+        "split-v3",
+        help="build the per-detector lab-v3 run split from a corpus",
+    )
+    split_v3.add_argument("--runs", required=True, help="prepared run corpus")
+    split_v3.add_argument(
+        "--variants",
+        required=True,
+        help="variant train/report map (configs/lab-v3-splits.json)",
+    )
+    split_v3.add_argument("--out", required=True, help="output JSON path")
+    split_v3.add_argument("--train-days", default="1-2")
+    split_v3.add_argument("--calibration-days", default="3-5")
+    split_v3.add_argument("--report-days", default="6-7")
+    split_v3.set_defaults(func=_cmd_split_v3)
 
     lab_train = subparsers.add_parser(
         "lab-train", help="train lab detectors from a split manifest"

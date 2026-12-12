@@ -13,6 +13,7 @@ import json
 import threading
 import time
 from datetime import date, datetime, time as day_time, timedelta
+from zoneinfo import ZoneInfo
 
 from ndr.labgen.benign import BenignAction, plan_day, run_action
 
@@ -21,6 +22,16 @@ TIMEOUT_MARGIN = 60.0
 # The service must be inactive before the next midnight so the daily timer can
 # arm its next elapse; stop the generator one minute early.
 END_BUFFER = 60.0
+# Collection days are the lab's local +07 days, independent of the host zone:
+# a run at local 00:30 is 17:30 UTC the previous day, so UTC membership would
+# pair report attacks with the wrong day's benign runs (R63).
+LAB_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+
+
+def lab_day(ts: float) -> date:
+    """Lab-local (+07) collection date for an epoch second."""
+
+    return datetime.fromtimestamp(ts, LAB_TZ).date()
 
 
 def day_start_for(day: str, *, now: datetime | None = None) -> float:

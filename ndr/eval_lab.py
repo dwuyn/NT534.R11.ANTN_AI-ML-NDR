@@ -66,6 +66,7 @@ from ndr.lab import (
     TwoComponentFit,
     _fit_two_component,
 )
+from ndr.labgen.day import lab_day
 from ndr.risk.engine import build_alerts
 from ndr.runtime import DETECTOR_MODELS, model_dirs_from_root
 from ndr.splits import RunSplit, observed_days
@@ -244,9 +245,9 @@ def _load_variant_splits(path: Path) -> dict[str, str]:
 
 
 def _run_day(run: GroundTruthRun) -> date:
-    """UTC collection day of a run, matching the labgen schedule (R47)."""
+    """Lab-local (+07) collection day of a run (R63)."""
 
-    return run.start_ts.astimezone(UTC).date()
+    return lab_day(run.start_ts.timestamp())
 
 
 def _run_is_evasive(run: GroundTruthRun) -> bool:
