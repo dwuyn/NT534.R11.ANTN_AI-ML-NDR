@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import threading
 import time
@@ -970,3 +971,125 @@ def test_long_connection_absent_from_rebuilt_uids_is_not_skipped(
         assert '"NEWLONG"' in text
     finally:
         processor.close()
+
+
+def test_long_connection_uid_only_matters_for_conn_records(
+    tmp_path: Path,
+) -> None:
+    processor = _processor(tmp_path)
+    try:
+        ssl_session = normalize_event(
+            {
+                "ts": 805.0,
+                "uid": "CLONG",
+                "id": {"orig_h": "10.0.0.1", "resp_h": "10.0.0.2"},
+                "ja3": "deadbeef",
+                "server_name": "example.test",
+            }
+        )
+        processor.seed(
+            [normalize_event(_conn(1000.0, "C1")), ssl_session],
+            now=1000.0,
+        )
+
+        assert processor.rebuilt_uids == {"C1"}
+        long_conn = normalize_event(
+            _conn(800.0, "CLONG", duration=600.0)
+        )
+
+        assert processor.ingest(long_conn) == "feature"
+        assert processor.skipped_rebuilt == 0
+        processor.writer.flush()
+        text = (processor.writer.run_dir / "conn.jsonl").read_text(
+            encoding="utf-8"
+        )
+        assert text.count('"CLONG"') == 1
+    finally:
+        processor.close()
+
+
+class FlakyLrangeRedis(FakeRedis):
+    def __init__(self, *args, failures: int = 2, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.failures = failures
+        self.lrange_calls = 0
+
+    def lrange(self, key: str) -> list[str]:
+        self.lrange_calls += 1
+        if self.lrange_calls <= self.failures:
+            raise OSError("redis down")
+        return super().lrange(key)
+
+
+def test_processing_list_scan_retries_until_redis_answers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    monkeypatch.setattr(
+        "ndr.stream.worker.score_snapshots",
+        lambda detector, input_dir, model_dir, out_path: [],
+    )
+    monkeypatch.setattr("ndr.stream.worker._REPLAY_RETRY_SEC", 0.0)
+    moment = math.floor(time.time() / 60) * 60.0
+    seed = [normalize_event(_conn(moment - 600, "C1"))]
+    new = json.dumps(_conn(moment - 60, "NEW"))
+    stop = threading.Event()
+    client = FlakyLrangeRedis(
+        [], stop, processing=[new], failures=2
+    )
+    sink = FakeSink()
+
+    with caplog.at_level(logging.INFO, logger="ndr.stream.worker"):
+        run_worker(
+            _config(tmp_path, root),
+            stop=stop,
+            client=client,
+            sink=sink,
+            rebuild=lambda config: (seed, True),
+            max_batches=1,
+        )
+
+    assert client.lrange_calls == 3
+    assert any(
+        "attempt 3" in record.message for record in caplog.records
+    )
+    assert client.removed == [new]
+    text = (
+        tmp_path / "work" / "scoring" / "runs" / "stream" / "conn.jsonl"
+    ).read_text(encoding="utf-8")
+    assert '"NEW"' in text
+
+
+def test_rebuild_rejects_a_non_object_search_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ndr.stream.worker import _rebuild_events
+
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+    deleted: list[bytes] = []
+
+    def fake_post(config, path, payload):
+        if path.endswith("/_pit?keep_alive=1m"):
+            return json.dumps({"id": "pit-1"}).encode("utf-8")
+        return b"[]"
+
+    def fake_delete(config, path, payload):
+        deleted.append(payload)
+        return b"{}"
+
+    monkeypatch.setattr("ndr.stream.worker.post_json", fake_post)
+    monkeypatch.setattr("ndr.stream.worker.delete_json", fake_delete)
+
+    with pytest.raises(RuntimeError, match="state rebuild search returned"):
+        _rebuild_events(
+            _rebuild_config(tmp_path, root),
+            now=datetime(2026, 12, 12, 10, 5, tzinfo=UTC).timestamp(),
+        )
+
+    assert deleted == [json.dumps({"id": "pit-1"}).encode("utf-8")]

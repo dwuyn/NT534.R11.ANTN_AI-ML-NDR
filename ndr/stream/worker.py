@@ -127,6 +127,7 @@ _HEARTBEAT_SEC = 60.0
 _BLOCK_TIMEOUT_SEC = 1.0
 _SCORING_BACKOFF_SEC = 2.0
 _REBUILD_PAGE_SIZE = 10_000
+_REPLAY_RETRY_SEC = 30.0
 _BEACON_LEVEL_BY_WINDOW = {
     window_sec: level for level, window_sec in BEACON_LEVELS.items()
 }
@@ -638,10 +639,15 @@ class _StreamProcessor:
         retained = self.state.snapshot(now)
         for event in retained:
             self.writer.append(event)
+        # Only conn uids matter for the long-connection exception: a TLS or
+        # SSH log record for the same session is already in ES while the conn
+        # record only closes after the restart, so its uid must not make the
+        # late conn look like a rebuilt duplicate.
         self.rebuilt_uids = {
             event["uid"]
             for event in retained
-            if isinstance(event.get("uid"), str)
+            if log_type_of(event) == "conn"
+            and isinstance(event.get("uid"), str)
         }
         self.events += len(retained)
         self.max_ts_seen = self.state.max_ts_seen
@@ -1176,6 +1182,12 @@ def _rebuild_events(
                 logger.warning("state rebuild stopped early: %s", exc)
                 failed = True
                 break
+            if not isinstance(response, dict):
+                failed = True
+                raise RuntimeError(
+                    "state rebuild search returned "
+                    f"{type(response).__name__}: {body[:200]!r}"
+                )
             ok = True
             refreshed = response.get("pit_id")
             if isinstance(refreshed, str) and refreshed:
@@ -1318,15 +1330,41 @@ def run_worker(
         "rebuilt_events=%d rebuild_ok=%s", len(rebuilt), rebuild_ok
     )
     replay: deque[str | bytes] = deque()
-    try:
-        stored = connection.lrange(config.processing_list)
-    except (RedisError, OSError) as exc:
-        logger.warning("could not read processing_list for replay: %s", exc)
-        stored = []
-    if stored:
-        # BLMOVE pushes each entry to the left, so the oldest is rightmost.
-        replay.extend(reversed(stored))
-        logger.info("replaying_processing_entries=%d", len(stored))
+
+    def scan_processing_list() -> bool:
+        """Read crash leftovers once, retrying until Redis answers."""
+
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                stored = connection.lrange(config.processing_list)
+            except (RedisError, OSError) as exc:
+                logger.warning(
+                    "processing_list scan attempt %d failed: %s", attempt, exc
+                )
+                if stop.is_set():
+                    return False
+                stop.wait(_REPLAY_RETRY_SEC)
+                continue
+            if stored:
+                # BLMOVE pushes each entry to the left, so the oldest is
+                # rightmost; replay oldest-first.
+                replay.extend(reversed(stored))
+                logger.info(
+                    "processing_list scan succeeded on attempt %d: "
+                    "replaying_processing_entries=%d",
+                    attempt,
+                    len(stored),
+                )
+            else:
+                logger.info(
+                    "processing_list scan succeeded on attempt %d: empty",
+                    attempt,
+                )
+            return True
+
+    scan_processing_list()
 
     last_heartbeat = 0.0
     recent: deque[DetectionEvent] = deque()
