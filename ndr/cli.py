@@ -719,8 +719,15 @@ def _cmd_labgen_day_manifest(args: argparse.Namespace) -> int:
 
     labels = labels_from_file(Path(args.labels)) if args.labels else []
     hours = list(args.hour) if args.hour else None
+    attack_root = Path(attacks.ATTACK_ROOT)
+    if not attack_root.is_absolute() and not attack_root.is_dir():
+        # Timer services run with cwd=/, not the repo root; the default
+        # attack root is relative to the repo (data/lab-v3/attacks).
+        candidate = Path(__file__).resolve().parents[1] / attack_root
+        if candidate.is_dir():
+            attack_root = candidate
     failed = failed_runs_from_attack_root(
-        attacks.ATTACK_ROOT,
+        attack_root,
         day_start=day_start_for(args.day),
         labelled_ids={run.run_id for run in labels},
     )
