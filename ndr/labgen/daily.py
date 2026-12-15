@@ -61,14 +61,16 @@ def build_day_manifest(
     hosts: Mapping[str, str],
     *,
     hours: Sequence[int] | None = None,
+    failed: Sequence[GroundTruthRun] = (),
 ) -> list[GroundTruthRun]:
     """Return one-hour benign runs per host plus the day's attack runs.
 
     ``day`` is an ISO date (``today``/``yesterday`` are accepted too). Hours
     overlapping an attack window by five minutes are dropped **only for that
-    attack's attacker/victim hosts**; all other hosts keep the hour. ``hours``
-    restricts the split for partial collection days (a normal day passes all
-    0-23).
+    attack's attacker/victim hosts**; all other hosts keep the hour. Failed
+    unlabelled runs (``failed_exit=`` notes) quarantine the same hosts/window
+    but are never emitted as labelled attacks. ``hours`` restricts the split
+    for partial collection days (a normal day passes all 0-23).
     """
 
     from ndr.labgen.day import day_start_for
@@ -77,6 +79,15 @@ def build_day_manifest(
     day_date = datetime.fromtimestamp(day_start).date().isoformat()
     selected_hours = list(range(24)) if hours is None else list(hours)
     attacks = [label for label in labels if label.kind == "attack"]
+    labelled_ids = {label.run_id for label in labels}
+    exclusions = list(attacks)
+    exclusions.extend(
+        run
+        for run in failed
+        if run.kind == "attack"
+        and run.run_id not in labelled_ids
+        and "failed_exit=" in (run.notes or "")
+    )
 
     runs: list[GroundTruthRun] = []
     for name, address in hosts.items():
@@ -86,7 +97,7 @@ def build_day_manifest(
             blocked = any(
                 address in {attack.attacker_ip, attack.victim_ip}
                 and _hour_overlaps(start, end, attack)
-                for attack in attacks
+                for attack in exclusions
             )
             if blocked:
                 continue
@@ -316,3 +327,39 @@ def labels_from_file(path: Path) -> list[GroundTruthRun]:
     if not path.is_file():
         return []
     return load_lab_manifest(path)
+
+
+def failed_runs_from_attack_root(
+    attack_root: Path,
+    *,
+    day_start: float,
+    labelled_ids: set[str] | None = None,
+) -> list[GroundTruthRun]:
+    """Load unlabelled failed runs kept under the attack root for one day."""
+
+    root = Path(attack_root)
+    if not root.is_dir():
+        return []
+    labelled = labelled_ids or set()
+    day_end = day_start + DAY_SECONDS
+    failed: list[GroundTruthRun] = []
+    for path in sorted(root.glob("*/run.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        notes = payload.get("notes") or ""
+        if "failed_exit=" not in notes:
+            continue
+        run_id = payload.get("run_id") or path.parent.name
+        if run_id in labelled:
+            continue
+        payload["run_id"] = run_id
+        try:
+            run = GroundTruthRun.model_validate(payload)
+        except ValueError:
+            continue
+        start = run.start_ts.timestamp()
+        if day_start <= start < day_end:
+            failed.append(run)
+    return failed

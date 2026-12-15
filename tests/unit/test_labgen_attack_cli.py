@@ -4,6 +4,8 @@ import json
 import time as clock
 from datetime import UTC, datetime
 
+import pytest
+
 from ndr import cli
 from ndr.contracts import GroundTruthRun
 from ndr.labgen.attacks import AttackRun, LabRunAborted
@@ -277,13 +279,25 @@ def test_attack_accepts_zero_for_any_variant(monkeypatch, tmp_path):
     assert [item["run_id"] for item in labels] == ["lab-d2-nmap_fast-0"]
 
 
-def test_attack_accepts_timeout_for_loop_variants(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("detector", "variant"),
+    [
+        ("D3", "hydra_slow"),
+        ("D7", "iodine"),
+        ("D7", "dnscat2"),
+    ],
+)
+def test_attack_accepts_timeout_for_loop_variants(
+    detector, variant, monkeypatch, tmp_path, capsys
+):
+    run_id = f"lab-{detector.lower()}-{variant}-124"
+
     def fake_run(run, *, dry_run=False):
-        return _label("lab-d3-hydra_slow-124", notes="evasive=true; exit_code=124")
+        return _label(run_id, notes="evasive=false; exit_code=124")
 
     monkeypatch.setattr(
         "ndr.labgen.attacks.plan_attacks",
-        lambda **kw: [_attack_run(detector="D3", variant="hydra_slow")],
+        lambda **kw: [_attack_run(detector=detector, variant=variant)],
     )
     monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
     monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
@@ -306,14 +320,31 @@ def test_attack_accepts_timeout_for_loop_variants(monkeypatch, tmp_path):
         == 0
     )
     labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
-    assert [item["run_id"] for item in labels] == ["lab-d3-hydra_slow-124"]
+    assert [item["run_id"] for item in labels] == [run_id]
+    out = capsys.readouterr().out
+    assert "124 only for" in out
+    assert variant in out
 
 
-def test_attack_rejects_timeout_for_other_variants(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("detector", "variant"),
+    [
+        ("D2", "nmap_fast"),
+        ("D7", "dns_fast"),
+    ],
+)
+def test_attack_rejects_timeout_for_other_variants(
+    detector, variant, monkeypatch, tmp_path
+):
+    run_id = f"lab-{detector.lower()}-{variant}-124"
+
     def fake_run(run, *, dry_run=False):
-        return _label("lab-d2-nmap_fast-124", notes="evasive=false; exit_code=124")
+        return _label(run_id, notes="evasive=false; exit_code=124")
 
-    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run()])
+    monkeypatch.setattr(
+        "ndr.labgen.attacks.plan_attacks",
+        lambda **kw: [_attack_run(detector=detector, variant=variant)],
+    )
     monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
     monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
 
@@ -408,19 +439,30 @@ def test_attack_accepts_hydra_exit_one(monkeypatch, tmp_path):
     assert [item["run_id"] for item in labels] == ["lab-d3-hydra_ssh-1"]
 
 
+@pytest.mark.parametrize(
+    ("detector", "variant"),
+    [
+        ("D2", "nmap_fast"),
+        ("D7", "iodine"),
+    ],
+)
 def test_attack_rejects_exit_one_outside_hydra_and_marks_run(
-    monkeypatch, tmp_path, capsys
+    detector, variant, monkeypatch, tmp_path, capsys
 ):
     attack_root = tmp_path / "attacks"
-    run_dir = attack_root / "lab-d2-nmap_fast-1"
+    run_id = f"lab-{detector.lower()}-{variant}-1"
+    run_dir = attack_root / run_id
     run_dir.mkdir(parents=True)
     (run_dir / "run.json").write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr("ndr.labgen.attacks.ATTACK_ROOT", attack_root)
 
     def fake_run(run, *, dry_run=False):
-        return _label("lab-d2-nmap_fast-1", notes="evasive=false; exit_code=1")
+        return _label(run_id, notes="evasive=false; exit_code=1")
 
-    monkeypatch.setattr("ndr.labgen.attacks.plan_attacks", lambda **kw: [_attack_run()])
+    monkeypatch.setattr(
+        "ndr.labgen.attacks.plan_attacks",
+        lambda **kw: [_attack_run(detector=detector, variant=variant)],
+    )
     monkeypatch.setattr("ndr.labgen.attacks.run_attack", fake_run)
     monkeypatch.setattr("ndr.cli.time.sleep", lambda seconds: None)
 
@@ -441,7 +483,7 @@ def test_attack_rejects_exit_one_outside_hydra_and_marks_run(
         )
         == 1
     )
-    assert "failed D2/nmap_fast" in capsys.readouterr().err
+    assert f"failed {detector}/{variant}" in capsys.readouterr().err
     labels = json.loads((tmp_path / "labels-2026-12-12.json").read_text())
     assert labels == []
     marked = json.loads((run_dir / "run.json").read_text())

@@ -34,7 +34,12 @@ from ndr.lab import (
     run_lab_eval,
     train_lab_models,
 )
-from ndr.labgen.daily import LAN_HOSTS, build_day_manifest, labels_from_file
+from ndr.labgen.daily import (
+    LAN_HOSTS,
+    build_day_manifest,
+    failed_runs_from_attack_root,
+    labels_from_file,
+)
 from ndr.labgen.day import day_start_for, run_day
 from ndr.labgen.inventory import inventory
 from ndr.labgen.replay import (
@@ -547,8 +552,17 @@ EXIT_ONE_VARIANTS = frozenset(
 )
 # These variants loop until the runner's timeout (their command has no natural
 # end before the planned window), so exit 124 is expected for them only.
+# iodine -f and the interactive dnscat2 client also stay connected until the
+# runner's timeout kills them.
 TIMEOUT_VARIANTS = frozenset(
-    {"hydra_slow", "nmap_slow", "smb_slow", "dns_slow"}
+    {
+        "hydra_slow",
+        "nmap_slow",
+        "smb_slow",
+        "dns_slow",
+        "iodine",
+        "dnscat2",
+    }
 )
 
 
@@ -701,9 +715,25 @@ def _cmd_labgen_attack(args: argparse.Namespace) -> int:
 
 
 def _cmd_labgen_day_manifest(args: argparse.Namespace) -> int:
+    from ndr.labgen import attacks
+
     labels = labels_from_file(Path(args.labels)) if args.labels else []
     hours = list(args.hour) if args.hour else None
-    runs = build_day_manifest(args.day, labels, LAN_HOSTS, hours=hours)
+    attack_root = Path(attacks.ATTACK_ROOT)
+    if not attack_root.is_absolute() and not attack_root.is_dir():
+        # Timer services run with cwd=/, not the repo root; the default
+        # attack root is relative to the repo (data/lab-v3/attacks).
+        candidate = Path(__file__).resolve().parents[1] / attack_root
+        if candidate.is_dir():
+            attack_root = candidate
+    failed = failed_runs_from_attack_root(
+        attack_root,
+        day_start=day_start_for(args.day),
+        labelled_ids={run.run_id for run in labels},
+    )
+    runs = build_day_manifest(
+        args.day, labels, LAN_HOSTS, hours=hours, failed=failed
+    )
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
