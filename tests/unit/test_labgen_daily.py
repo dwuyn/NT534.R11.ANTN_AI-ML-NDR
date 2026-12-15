@@ -8,6 +8,7 @@ from pathlib import Path
 from ndr.contracts import GroundTruthRun
 from ndr.labgen.daily import (
     build_day_manifest,
+    failed_runs_from_attack_root,
     filter_runs_with_conn,
     pending_days,
     retention_candidates,
@@ -127,6 +128,91 @@ def test_partial_day_can_restrict_hours():
     runs = build_day_manifest(DAY, [], HOSTS, hours=[6, 7])
     assert len(runs) == 2 * len(HOSTS)
     assert {run.run_id.rsplit("-", 1)[-1] for run in runs} == {"06", "07"}
+
+
+def test_failed_run_quarantines_host_hours_without_emitting_attack():
+    failed = _attack().model_copy(
+        update={
+            "run_id": "lab-d7-iodine-1797000000",
+            "notes": "evasive=false; exit_code=1; failed_exit=1",
+        }
+    )
+    runs = build_day_manifest(DAY, [], HOSTS, failed=[failed])
+    assert all(run.kind == "benign" for run in runs)
+    assert all(run.run_id != failed.run_id for run in runs)
+    benign = _benign(runs)
+    victim_hours = {
+        run.run_id.rsplit("-", 1)[-1]
+        for run in benign
+        if run.victim_ip == HOSTS["victim"]
+    }
+    client_hours = {
+        run.run_id.rsplit("-", 1)[-1]
+        for run in benign
+        if run.victim_ip == HOSTS["client1"]
+    }
+    service_hours = {
+        run.run_id.rsplit("-", 1)[-1]
+        for run in benign
+        if run.victim_ip == HOSTS["service"]
+    }
+    assert "10" not in victim_hours
+    assert "10" not in client_hours
+    assert service_hours == {f"{hour:02d}" for hour in range(24)}
+
+
+def test_labelled_run_wins_over_stale_failed_note():
+    attack = _attack()
+    stale = attack.model_copy(
+        update={"notes": "evasive=false; exit_code=0; failed_exit=1"}
+    )
+    runs = build_day_manifest(DAY, [attack], HOSTS, failed=[stale])
+    attacks = [run for run in runs if run.kind == "attack"]
+    assert attacks == [attack]
+    assert "10" not in {
+        run.run_id.rsplit("-", 1)[-1]
+        for run in _benign(runs)
+        if run.victim_ip == HOSTS["victim"]
+    }
+
+
+def test_failed_runs_from_attack_root_selects_unlabelled_day_failures(tmp_path):
+    failed = _attack().model_copy(
+        update={
+            "run_id": "lab-d7-iodine-1797000000",
+            "notes": "evasive=false; exit_code=1; failed_exit=1",
+        }
+    )
+    labelled = failed.model_copy(update={"run_id": "lab-d7-iodine-1797000001"})
+    other_day = failed.model_copy(
+        update={
+            "run_id": "lab-d7-iodine-1797000002",
+            "start_ts": datetime.fromtimestamp(
+                day_start_for(DAY) - 3600, UTC
+            ),
+            "end_ts": datetime.fromtimestamp(
+                day_start_for(DAY) - 3300, UTC
+            ),
+        }
+    )
+    healthy = _attack().model_copy(
+        update={
+            "run_id": "lab-d2-nmap_fast-1797000003",
+            "notes": "evasive=false; exit_code=0",
+        }
+    )
+    for run in (failed, labelled, other_day, healthy):
+        directory = tmp_path / run.run_id
+        directory.mkdir()
+        (directory / "run.json").write_text(
+            run.model_dump_json(), encoding="utf-8"
+        )
+    loaded = failed_runs_from_attack_root(
+        tmp_path,
+        day_start=day_start_for(DAY),
+        labelled_ids={labelled.run_id},
+    )
+    assert [run.run_id for run in loaded] == [failed.run_id]
 
 
 def test_slice_benign_runs_puts_each_flow_in_one_host_run(tmp_path):
