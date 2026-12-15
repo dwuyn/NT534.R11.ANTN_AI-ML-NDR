@@ -547,8 +547,17 @@ EXIT_ONE_VARIANTS = frozenset(
 )
 # These variants loop until the runner's timeout (their command has no natural
 # end before the planned window), so exit 124 is expected for them only.
+# iodine -f and the interactive dnscat2 client also stay connected until the
+# runner's timeout kills them.
 TIMEOUT_VARIANTS = frozenset(
-    {"hydra_slow", "nmap_slow", "smb_slow", "dns_slow"}
+    {
+        "hydra_slow",
+        "nmap_slow",
+        "smb_slow",
+        "dns_slow",
+        "iodine",
+        "dnscat2",
+    }
 )
 
 
