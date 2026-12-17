@@ -92,6 +92,16 @@ if (-not (Test-Path $policyKey)) { New-Item -Path $policyKey -Force | Out-Null }
 New-ItemProperty -Path $policyKey -Name LocalAccountTokenFilterPolicy -Value 1 -PropertyType DWord -Force | Out-Null
 Log 'labuser admin token policy ready'
 
+# Defender flags the impacket service binaries and remote command lines
+# (psexec/wmiexec/atexec/smbexec); exclude the lab paths and stop behavior
+# monitoring so D6 attacks actually execute on the target.
+Add-MpPreference -ExclusionPath 'C:\Windows'
+Add-MpPreference -ExclusionPath 'C:\Windows\Temp'
+Add-MpPreference -ExclusionProcess 'cmd.exe'
+Add-MpPreference -ExclusionProcess 'C:\Windows\System32\wbem\WmiPrvSE.exe'
+Set-MpPreference -DisableBehaviorMonitoring $true
+Log 'Defender lab exclusions ready'
+
 # Firewall: everything the lab needs from 10.77.0.0/24, nothing else inbound.
 netsh advfirewall set allprofiles state on | Out-Null
 netsh advfirewall firewall add rule name="NDR lab LAN in" dir=in action=allow remoteip=10.77.0.0/24 | Out-Null
