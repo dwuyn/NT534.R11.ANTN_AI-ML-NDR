@@ -81,6 +81,17 @@ if (-not (Get-SmbShare -Name share -ErrorAction SilentlyContinue)) {
 icacls C:\share /grant 'labuser:(OI)(CI)M' | Out-Null
 Log 'SMB share ready'
 
+# D6 lateral movement runs impacket psexec/wmiexec/atexec/smbexec as labuser;
+# the account needs an elevated admin token (local admin plus the token filter
+# policy) or the remote service creation is denied.
+if (-not (Get-LocalGroupMember -Group Administrators -Member labuser -ErrorAction SilentlyContinue)) {
+    Add-LocalGroupMember -Group Administrators -Member labuser
+}
+$policyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+if (-not (Test-Path $policyKey)) { New-Item -Path $policyKey -Force | Out-Null }
+New-ItemProperty -Path $policyKey -Name LocalAccountTokenFilterPolicy -Value 1 -PropertyType DWord -Force | Out-Null
+Log 'labuser admin token policy ready'
+
 # Firewall: everything the lab needs from 10.77.0.0/24, nothing else inbound.
 netsh advfirewall set allprofiles state on | Out-Null
 netsh advfirewall firewall add rule name="NDR lab LAN in" dir=in action=allow remoteip=10.77.0.0/24 | Out-Null

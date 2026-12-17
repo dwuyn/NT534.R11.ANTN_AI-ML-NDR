@@ -538,10 +538,18 @@ def _brute_command(run: AttackRun) -> list[str]:
 
 def _impacket_script(tool: str, duration: float) -> list[str]:
     target = f'"LAB/{SMB_USER}:${{{SMB_PASSWORD_ENV}}}@{LAN_WINDOWS}"'
+    if tool == "smbexec":
+        # smbexec is an interactive shell with no command positional; feed one
+        # command plus exit on stdin and let it return non-zero on failure.
+        return [
+            _require_env(SMB_PASSWORD_ENV),
+            f"printf 'cmd.exe /c whoami\\nexit\\n' | "
+            f"timeout {int(duration)}s impacket-smbexec {target}",
+        ]
     return [
         _require_env(SMB_PASSWORD_ENV),
         f"timeout {int(duration)}s impacket-{tool} {target} "
-        '"cmd.exe /c whoami" || true',
+        '"cmd.exe /c whoami"',
     ]
 
 
