@@ -415,6 +415,58 @@ def test_lateral_commands_use_the_password_env(monkeypatch, tmp_path):
     assert "10.77.0.40" in script
 
 
+@pytest.mark.parametrize("variant", ["psexec", "smbexec", "wmiexec", "atexec"])
+def test_impacket_lateral_scripts_are_pinned(variant, monkeypatch, tmp_path):
+    captured: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        captured.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(attacks.subprocess, "run", fake_run)
+    monkeypatch.setattr(attacks, "ATTACK_ROOT", tmp_path)
+    run = next(
+        run
+        for run in plan_attacks(split="train", day_start=0.0, seed=5)
+        if run.variant_id == variant
+    )
+    ground_truth = run_attack(run)
+    assert ground_truth.expected_detection == ["D6"]
+    duration = int(float(run.params["duration"]))
+    argv = captured[0]
+    assert argv[:8] == [
+        "pct",
+        "exec",
+        str(run.params["guest"]),
+        "--keep-env",
+        "1",
+        "--",
+        "timeout",
+        f"{duration + 5}s",
+    ]
+    assert argv[8:10] == ["sh", "-c"]
+    target = '"LAB/labuser:${NDR_LAB_SMB_PASSWORD}@10.77.0.40"'
+    env = ': "${NDR_LAB_SMB_PASSWORD:?}"'
+    if variant == "smbexec":
+        expected = "\n".join(
+            [
+                env,
+                "printf 'cmd.exe /c whoami\\nexit\\n' | "
+                f"timeout {duration}s impacket-smbexec {target}",
+            ]
+        )
+    else:
+        expected = "\n".join(
+            [
+                env,
+                f"timeout {duration}s impacket-{variant} {target} "
+                '"cmd.exe /c whoami"',
+            ]
+        )
+    assert argv[10] == expected
+    assert "|| true" not in argv[10]
+
+
 def test_run_attack_measures_actual_window(monkeypatch, tmp_path):
     times = iter([1000.0, 1005.0])
     monkeypatch.setattr(attacks, "_execute", lambda run, out: 0)
