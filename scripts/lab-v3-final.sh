@@ -2,6 +2,7 @@
 # Run the final lab-v3 pipeline once the collection corpus is closed.
 #
 #   scripts/lab-v3-final.sh [--dry-run] [--runs DIR] [--variants FILE] [--models DIR]
+#       [--train-days R] [--calibration-days R] [--report-days R]
 #
 # Steps: split-v3 -> lab-train -> lab-eval (default budget) -> lab-eval (matched).
 # Heavy steps are expected to run under the memory guard used by the rest of the
@@ -13,7 +14,10 @@ runs=data/lab-v3
 variants=configs/lab-v3-splits.json
 models=models-lab-v3
 dry_run=0
-expected_days=(2026-12-12 2026-12-13 2026-12-14 2026-12-15 2026-12-16 2026-12-17 2026-12-18)
+expected_days=(2026-12-12 2026-12-13 2026-12-14 2026-12-15 2026-12-16 2026-12-17 2026-12-18 2026-12-19 2026-12-20)
+train_days=1-2,8
+calibration_days=3-5,9
+report_days=6-7
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -21,6 +25,9 @@ while [ $# -gt 0 ]; do
         --runs) runs=$2; shift 2 ;;
         --variants) variants=$2; shift 2 ;;
         --models) models=$2; shift 2 ;;
+        --train-days) train_days=$2; shift 2 ;;
+        --calibration-days) calibration_days=$2; shift 2 ;;
+        --report-days) report_days=$2; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -54,7 +61,8 @@ if [ "$attacks" -eq 0 ]; then
     exit 1
 fi
 
-run uv run ndr split-v3 --runs "$runs" --variants "$variants" --out "$runs/splits.json"
+run uv run ndr split-v3 --runs "$runs" --variants "$variants" --out "$runs/splits.json" \
+    --train-days "$train_days" --calibration-days "$calibration_days" --report-days "$report_days"
 run uv run ndr lab-train --runs "$runs" --splits "$runs/splits.json" --out "$models"
 run uv run ndr lab-eval --runs "$runs" --models "$models" --splits "$variants" \
     --compare --out "$runs/eval/eval.json"
