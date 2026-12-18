@@ -1,10 +1,11 @@
 #!/bin/bash
 # ndr-service (CT 202): unbound resolver with the exfil.lab forward, rsync
-# target, nmap for the inventory action, node-exporter.
+# target, nmap for the inventory action, smbclient for the nightly benign
+# backup read, node-exporter.
 set -euo pipefail
 source /tmp/ndr-common.sh
 
-apt-get install -y -qq --no-install-recommends unbound unbound-anchor nmap
+apt-get install -y -qq --no-install-recommends unbound unbound-anchor nmap smbclient
 if [ ! -s /var/lib/unbound/root.key ]; then
     unbound-anchor -a /var/lib/unbound/root.key || true
 fi

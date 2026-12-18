@@ -4,7 +4,7 @@ set -euo pipefail
 source /tmp/ndr-common.sh
 
 apt-get install -y -qq --no-install-recommends \
-    apache2 php libapache2-mod-php vsftpd
+    apache2 php libapache2-mod-php vsftpd sshpass
 
 cat > /etc/vsftpd.conf <<'EOF'
 listen=YES
