@@ -474,20 +474,20 @@ PVE của mạng đích.
 
 ### 12.2 Lab/PVE
 
-Corpus lab-v3 theo lịch 7 ngày PVE (train 2 + calibration 3 + report 2), mỗi detector hai thành phần LightGBM + Isolation Forest (D1 chỉ iforest), calibration conformal trên benign mạng đích với `F = 1` alert/ngày cho mỗi detector/mức D5. Nhánh đánh giá: Zeek script, Suricata, heuristic, iforest-only, full (và ablation `full_no_layer0`) trên cùng các run report.
+Corpus lab-v3 thực tế 9 ngày PVE (train 3 ngày: 12-12, 12-13, 12-19; calibration 4 ngày: 12-14 → 12-16, 20; report 2 ngày: 12-17, 18; 949 run = 859 benign + 90 attack), mỗi detector hai thành phần LightGBM + Isolation Forest (D1 chỉ iforest), calibration conformal trên benign mạng đích với `F = 1` alert/ngày cho mỗi detector/mức D5. Nhánh đánh giá: Zeek script, Suricata, heuristic, iforest-only, full (và ablation `full_no_layer0`) trên cùng các run report.
 
 | Detector | Model | Recall evasive (`full`, biến thể) | FP/ngày (`full`, rule) |
 |---|---|---|---|
-| D2 | scan (2 thành phần) | TBD(eval.json#arms.full.recall_by_variant.nmap_horizontal) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-SCAN-001) |
-| D3 | brute (2 thành phần) | TBD(eval.json#arms.full.recall_by_variant.success_after_fail) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-BRUTE-001) |
-| D5 | beacon `suspicion`/`confirmed` | TBD(eval.json#arms.full.recall_by_variant.beacon_https) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-BEACON-001) |
-| D6 | lateral (2 thành phần) | TBD(eval.json#arms.full.recall_by_variant.smb_valid_account) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-LATERAL-001) |
-| D7 | DNS (2 thành phần) | TBD(eval.json#arms.full.recall_by_variant.dns_slow) | TBD(eval.json#arms.full.detector_fp_per_day.NDR-ML-DNS-001) |
+| D2 | scan (2 thành phần) | 0/4 `nmap_horizontal` | 0,000 `NDR-ML-SCAN-001` |
+| D3 | brute (2 thành phần) | 2/2 `success_after_fail` | 0,000 `NDR-ML-BRUTE-001` |
+| D5 | beacon `suspicion`/`confirmed` | 4/4 `beacon_https` | 0,000 `NDR-ML-BEACON-001` |
+| D6 | lateral (2 thành phần) | 3/4 `smb_valid_account` | 0,000 `NDR-ML-LATERAL-001` (không có alert benign) |
+| D7 | DNS (2 thành phần) | 4/4 `dns_slow` | 0,268 `NDR-ML-DNS-001` |
 
-- Số authoritative nằm trong `data/lab-v3/eval/eval.json`; audit trong `docs/ai-ml-ndr/audits/lab-v3.md`. Số liệu public (`models-public/`, §12.1) chỉ để so sánh, không triển khai.
+- Số authoritative nằm trong `data/lab-v3/eval/eval.json` và `eval-matched.json`; audit trong `docs/ai-ml-ndr/audits/lab-v3.md`. Số liệu public (`models-public/`, §12.1) chỉ để so sánh, không triển khai.
 - Trên `configs/lab-splits.json` v0 (lịch sử), `ndr lab-train` skip cả 5 detector vì thiếu benign calibration window ở ngân sách production; D4/D6 chưa có split lab.
 - Synthetic test xanh, xác nhận pipeline/hợp đồng, không phải kết quả lab.
-- Tiêu chí trên VMware (recall evasive > script Zeek ở cùng FP/ngày, FP ≤ F sau recalibrate, độ trễ) chỉ báo cáo sau khi teammate chạy benign ≥ 3 ngày + ngày tấn công.
+- Tiêu chí trên VMware (recall evasive > script Zeek ở cùng FP/ngày, FP ≤ F sau recalibrate, độ trễ, probe ≤ 0,75) chỉ báo cáo sau khi teammate chạy benign ≥ 3 ngày + ngày tấn công; hiện chưa có benign VMware nên probe chưa đo. Trên PVE, D5/D6 tạm giữ LightGBM, D2/D3/D7 lùi baseline, D1 giữ `anomaly_iforest` (chi tiết §5 của audit).
 
 ## 13. Runtime và CLI
 
@@ -637,7 +637,7 @@ Test bao gồm:
 
 | Hạng mục | Trạng thái |
 |---|---|
-| D1–D7 model | Hai thành phần lab-v3 trong code; **chưa train trên corpus report**; số report điền `TBD(eval.json)` (§12.2) |
+| D1–D7 model | Đã train trên corpus lab-v3 9 ngày (6/6 detector, 949 run); eval 5 nhánh + matched trong `data/lab-v3/eval/` (§12.2); D1 iforest, D5/D6 tạm giữ LightGBM, D2/D3/D7 lùi baseline, probe VMware chưa đo |
 | Stream worker | `ndr stream` + compose/runbook; chưa chạy trên VMware |
 | Synthetic demo | Test pipeline xanh |
 | Public baseline | Chỉ feature dev/robustness |

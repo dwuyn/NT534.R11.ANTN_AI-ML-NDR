@@ -1,7 +1,7 @@
 # ML trên lab thật (lab-v3) và stream worker
 
 > Ngày: 2026-12-12. Thiết kế: [`../superpowers/specs/2026-12-12-ml-lab-streaming-design.md`](../superpowers/specs/2026-12-12-ml-lab-streaming-design.md).
-> Thay lớp ML public ([`10-public-models.md`](./10-public-models.md)) trong giai đoạn này. Số liệu report điền từ `data/lab-v3/eval/eval.json` và `models-lab-v3/*/metadata.json`; chỗ chưa có số ghi `TBD(...)`.
+> Thay lớp ML public ([`10-public-models.md`](./10-public-models.md)) trong giai đoạn này. Số liệu report lấy từ `data/lab-v3/eval/eval.json`, `data/lab-v3/eval/eval-matched.json` và `models-lab-v3/*/metadata.json`; probe benign VMware chưa đo.
 
 ## 1. Mục tiêu và phạm vi
 
@@ -82,8 +82,8 @@ Ngưỡng dưới đây là hằng số trong script teammate (`lab/pve/zeek-sit
 ### 3.3 Nhãn và split
 
 - Nhãn cửa sổ theo cặp tấn công + chồng lấn thời gian. Giờ benign của chính máy attacker/victim trùng attack bị bỏ (margin 5 phút); máy khác vẫn giữ giờ đó. Cửa sổ của cùng attacker nhưng khác đích trong lúc run chạy bị loại khỏi metric.
-- **Ranh giới ngày**: run day = `lab_day(start_ts)` — ngày theo **+07 cố định** (`Asia/Ho_Chi_Minh`), không phụ thuộc timezone host và không quy đổi sang UTC — dùng cho cả thu (`daily.sh`, tên pcap, manifest), `ndr split-v3` và `lab-train`/`lab-eval`. Vì vậy phải thu hết ngày **2026-12-19 local**: lượt `ndr-daily.timer` 01:10 ngày 19 mới xử lý ngày thu local 18 (ngày cuối của lịch 2 train + 3 calibration + 2 report).
-- Lịch 7 ngày: ngày 1–2 train (benign + attack train), ngày 3–5 calibration (chỉ benign), ngày 6–7 report (benign + biến thể giữ riêng).
+- **Ranh giới ngày**: run day = `lab_day(start_ts)` — ngày theo **+07 cố định** (`Asia/Ho_Chi_Minh`), không phụ thuộc timezone host và không quy đổi sang UTC — dùng cho cả thu (`daily.sh`, tên pcap, manifest), `ndr split-v3` và `lab-train`/`lab-eval`. Lịch thực tế có 9 ngày thu local 2026-12-12 → 2026-12-20; ngày 2026-12-20 được `ndr-daily.timer` 01:10 ngày 21 xử lý.
+- Lịch thu thực tế 9 ngày: ngày 1–2 (2026-12-12, 12-13) train, ngày 3–5 (12-14 → 12-16) calibration, ngày 6–7 (12-17, 12-18) report, bổ sung ngày 8 (12-19) train để D6 có thực thi thật sau khi cấp quyền admin và ngày 9 (12-20) calibration; split chốt bằng `--train-days 1-2,8 --calibration-days 3-5,9 --report-days 6-7`.
 - `configs/lab-v3-splits.json` là nguồn duy nhất gán biến thể → `train|report`, chốt trước khi chạy. Report không dùng cho bất kỳ lựa chọn feature/model/ngưỡng nào.
 - D5 report chỉ có biến thể né ngưỡng `beacon_https`; recall biến thể thường của D5 không đo trên ngày report (giới hạn, §10).
 - D1 chấm trên mọi run; đánh giá report của D1 dùng ngày 6–7.
@@ -147,7 +147,7 @@ Chỉ giữ thành phần có giám sát khi đạt **cả ba** (đánh giá sau
 2. Trên biến thể giữ riêng (ngày 6–7), ở **cùng FP/ngày**: recall cao hơn script Zeek và heuristic, không chỉ cao hơn nhờ volume.
 3. Ablation bỏ feature lưu lượng không làm mất lợi thế.
 
-Không đạt → detector chạy Isolation Forest + lớp 0, ghi rõ trong model card và báo cáo. Số probe ROC-AUC và ablation: xem `docs/ai-ml-ndr/audits/lab-v3.md`.
+Không đạt → detector chạy Isolation Forest + lớp 0, ghi rõ trong model card và báo cáo. Trên PVE chưa có benign VMware nên probe chưa đo; ablation hiện có trong harness là bỏ `l0_*` (chưa có ablation bỏ feature lưu lượng). Số đo và quyết định chi tiết: `docs/ai-ml-ndr/audits/lab-v3.md`.
 
 ## 6. `ndr stream`
 
@@ -227,24 +227,26 @@ Bảng tổng hợp theo nhánh, điền từ `eval.json`; recall theo run (Wils
 
 | Nhánh | Recall plain | Recall evasive | FP/ngày | MTTD |
 |---|---|---|---|---|
-| `zeek_script` | TBD(eval.json#arms.zeek_script.plain.recall) | TBD(eval.json#arms.zeek_script.evasive.recall) | TBD(eval.json#arms.zeek_script.fp_per_day) | TBD(eval.json#arms.zeek_script.mttd_sec) |
-| `suricata` | TBD(eval.json#arms.suricata.plain.recall) | TBD(eval.json#arms.suricata.evasive.recall) | TBD(eval.json#arms.suricata.fp_per_day) | TBD(eval.json#arms.suricata.mttd_sec) |
-| `heuristic` | TBD(eval.json#arms.heuristic.plain.recall) | TBD(eval.json#arms.heuristic.evasive.recall) | TBD(eval.json#arms.heuristic.fp_per_day) | TBD(eval.json#arms.heuristic.mttd_sec) |
-| `iforest_only` | TBD(eval.json#arms.iforest_only.plain.recall) | TBD(eval.json#arms.iforest_only.evasive.recall) | TBD(eval.json#arms.iforest_only.fp_per_day) | TBD(eval.json#arms.iforest_only.mttd_sec) |
-| `full` | TBD(eval.json#arms.full.plain.recall) | TBD(eval.json#arms.full.evasive.recall) | TBD(eval.json#arms.full.fp_per_day) | TBD(eval.json#arms.full.mttd_sec) |
-| `full_no_layer0` | TBD(eval.json#arms.full_no_layer0.plain.recall) | TBD(eval.json#arms.full_no_layer0.evasive.recall) | TBD(eval.json#arms.full_no_layer0.fp_per_day) | TBD(eval.json#arms.full_no_layer0.mttd_sec) |
+| `zeek_script` | 9/23 = 0,391 (CI 0,222–0,592) | 0/18 = 0,000 (CI 0,000–0,176) | 0,000 (CI 0,000–0,495) | 18,36 s |
+| `suricata` | 8/23 = 0,348 (CI 0,188–0,551) | 4/18 = 0,222 (CI 0,090–0,452) | 1976,447 (CI 1944,668–2008,615) | 1,44 s |
+| `heuristic` | 18/23 = 0,783 (CI 0,581–0,903) | 8/18 = 0,444 (CI 0,246–0,663) | 2,682 (CI 1,638–4,141) | 50,00 s |
+| `iforest_only` | 12/23 = 0,522 (CI 0,330–0,708) | 8/18 = 0,444 (CI 0,246–0,663) | 0,402 (CI 0,083–1,176) | 64,45 s |
+| `full` | 19/23 = 0,826 (CI 0,629–0,930) | 13/18 = 0,722 (CI 0,491–0,875) | 0,268 (CI 0,032–0,969) | 64,96 s |
+| `full_no_layer0` | 19/23 = 0,826 (CI 0,629–0,930) | 13/18 = 0,722 (CI 0,491–0,875) | 0,268 (CI 0,032–0,969) | 64,96 s |
 
 Recall biến thể né ngưỡng ở cùng ngân sách, từ `eval-matched.json` (mỗi ô là `{detected,total}` của biến thể đại diện):
 
 | Biến thể | Zeek | Suricata | Heuristic | IForest | Full |
 |---|---|---|---|---|---|
-| D2 `nmap_horizontal` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.nmap_horizontal) | TBD(eval-matched.json#arms.suricata.recall_by_variant.nmap_horizontal) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.nmap_horizontal) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.nmap_horizontal) | TBD(eval-matched.json#arms.full.recall_by_variant.nmap_horizontal) |
-| D3 `success_after_fail` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.success_after_fail) | TBD(eval-matched.json#arms.suricata.recall_by_variant.success_after_fail) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.success_after_fail) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.success_after_fail) | TBD(eval-matched.json#arms.full.recall_by_variant.success_after_fail) |
-| D5 `beacon_https` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.beacon_https) | TBD(eval-matched.json#arms.suricata.recall_by_variant.beacon_https) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.beacon_https) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.beacon_https) | TBD(eval-matched.json#arms.full.recall_by_variant.beacon_https) |
-| D6 `smb_valid_account` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.smb_valid_account) | TBD(eval-matched.json#arms.suricata.recall_by_variant.smb_valid_account) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.smb_valid_account) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.smb_valid_account) | TBD(eval-matched.json#arms.full.recall_by_variant.smb_valid_account) |
-| D7 `dns_slow` | TBD(eval-matched.json#arms.zeek_script.recall_by_variant.dns_slow) | TBD(eval-matched.json#arms.suricata.recall_by_variant.dns_slow) | TBD(eval-matched.json#arms.heuristic.recall_by_variant.dns_slow) | TBD(eval-matched.json#arms.iforest_only.recall_by_variant.dns_slow) | TBD(eval-matched.json#arms.full.recall_by_variant.dns_slow) |
+| D2 `nmap_horizontal` | 0/4 | 0/4 | 0/4 | 0/4 | 0/4 |
+| D3 `success_after_fail` | 0/2 | 0/2 | 2/2 | 2/2 | 2/2 |
+| D5 `beacon_https` | 0/4 | 0/4 | 1/4 | 1/4 | 4/4 |
+| D6 `smb_valid_account` | 0/4 | 4/4 | 1/4 | 1/4 | 3/4 |
+| D7 `dns_slow` | 0/4 | 0/4 | 4/4 | 4/4 | 4/4 |
 
-Bối cảnh corpus, ngân sách và ablation: `TBD(eval.json#days.benign_days)`, `TBD(eval.json#days.attack_runs)`, `TBD(eval.json#budget_applied_per_level)`, `TBD(eval.json#excluded_resolver)`, `TBD(eval.json#arms.full_no_layer0.recall_by_variant.nmap_horizontal)`. FP/ngày theo từng rule detector: `TBD(eval.json#arms.full.detector_fp_per_day)`.
+Zeek 0 FP/ngày trên 179 run benign nên lượt so khớp dùng F = 1 cho mọi detector (`match_budget_zero_fp=true`; `zero_fp` cho D2/D3/D5/D7, `no_zeek_arm` cho D6) và các nhánh mô hình cho kết quả y hệt lượt mặc định; riêng `full_no_layer0` trong `eval-matched.json` có FP/ngày 0,134 (CI 0,003–0,747) do refit ablation (recall/MTTD không đổi).
+
+Bối cảnh corpus, ngân sách và ablation: 2 ngày benign / 179 run / 7,46 ngày quan sát, 41 run attack; `budget_applied_per_level` = `{D2: 1.0, D3: 1.0, D5:suspicion: 1.0, D5:confirmed: 1.0, D6: 1.0, D7: 1.0}`; `excluded_resolver` = `{zeek_script: 3, suricata: 19, heuristic: 0, iforest_only: 0, full: 0, full_no_layer0: 0}`; ablation `full_no_layer0` cho `nmap_horizontal` 0/4 và tổng 32/41 (cùng `full`), tức bỏ `l0_*` không mất lợi thế. FP/ngày theo từng rule detector của `full`: `NDR-ML-SCAN-001` 0,000, `NDR-ML-BRUTE-001` 0,000, `NDR-ML-BEACON-001` 0,000, `NDR-ML-LATERAL-001` 0,000, `NDR-ML-DNS-001` 0,268.
 
 ### 8.3 Tiêu chí thành công (trên VMware)
 
@@ -279,10 +281,13 @@ Thứ tự: tạo ML VM `.133` → Docker + repo → `/etc/ndr` (stream.toml/env
 
 ## 10. Giới hạn
 
-- Chỉ một môi trường train (PVE); probe PVE↔VMware chỉ chạy khi có benign VMware, trước đó LightGBM là tạm.
+- Chỉ một môi trường train (PVE); chưa có benign VMware nên probe PVE↔VMware chưa đo, trước đó LightGBM là tạm. Ablation hiện có chỉ bỏ `l0_*`, chưa có ablation bỏ feature lưu lượng.
+- Cỡ mẫu report nhỏ (mỗi biến thể 2 run/ngày, thực tế 1–4 run/biến thể, tổng 41 run attack) nên CI rất rộng.
+- Ngày 17 mất 5 run lỗi pre-fix (2 `success_after_fail`, 2 `dnscat2`, 1 `masscan`) — không ghi nhãn, không tính là miss; 2 nhãn D6 cũ bị cách ly. Ngày 12 lỗi `iodine` (thiếu `/dev/net/tun`) bị loại tương tự.
+- Ngày 14–15 traffic benign từ victim/service thiếu một phần do CT outage; profile benign được làm giàu hard negative từ ngày 13/14.
 - D5 không có biến thể thường trong report (chỉ `beacon_https`), nên tiêu chí "không thấp hơn trên biến thể thường" của D5 chưa đo trên PVE.
 - D6 chỉ thấy chuỗi execution primitive/SMB, chưa chứng minh lateral thành công; teammate không có script Zeek cho D6 nên baseline D6 là heuristic/rule, không phải `detect-*`.
-- D6 phụ thuộc hoàn toàn vào SMB benign của ngày calibration 14–16; nếu vẫn dưới sàn `max(2,m)/α` (α bị chặn 0.01 nên sàn ≈ 200 cửa sổ) thì D6 được ghi là **không hiệu chuẩn được** thay vì dựng model giả.
+- D6 đã hiệu chuẩn được (5 970 cửa sổ benign trên 4 ngày calibration 14–16, 20), nhưng ngày train 12–12/12–13 `psexec`/`smb_slow` chỉ tới bước xác thực (chạy trước khi cấp quyền admin cho `labuser`); thực thi thật có ở ngày 19 (train) và ngày 17–18 (report).
 - Baseline so sánh phụ thuộc ngưỡng script teammate tại commit ghi trong manifest; teammate đổi ngưỡng thì phải replay/đánh giá lại.
 - D8 chưa có feedback analyst (chưa học trọng số); nhãn hiện chỉ từ run.json.
 - Alert DNS luôn `alert_only`; resolver VMware `192.168.85.2` đã nằm trong `WHITELIST_IPS`, chỉ lab PVE mới phải thêm `10.77.0.30` trước khi bật C2, nếu không có thể chặn nhầm resolver.
