@@ -1,5 +1,7 @@
 # Lab-v3 — huấn luyện và đánh giá trên lab PVE
 
+> Audit của pipeline lai trước khi tách lớp. Các artifact và quyết định fallback mô tả ở đây không dùng làm gói triển khai cho [thiết kế ba lớp](../../superpowers/specs/2026-12-21-ndr-three-layer-design.md).
+
 Trạng thái: **hoàn tất** (corpus đóng 9 ngày 2026-12-12 → 2026-12-20; split, train và hai lượt eval đã chạy trên máy trạm; probe benign VMware chưa đo vì chưa có dữ liệu VMware).
 Mọi con số trong tài liệu này lấy từ artefact, không chép tay:
 

@@ -2,12 +2,14 @@
 
 > Ngày: 2026-12-12. Thiết kế: [`../superpowers/specs/2026-12-12-ml-lab-streaming-design.md`](../superpowers/specs/2026-12-12-ml-lab-streaming-design.md).
 > Thay lớp ML public ([`10-public-models.md`](./10-public-models.md)) trong giai đoạn này. Số liệu report lấy từ `data/lab-v3/eval/eval.json`, `data/lab-v3/eval/eval-matched.json` và `models-lab-v3/*/metadata.json`; probe benign VMware chưa đo.
+>
+> **Báo cáo lịch sử của pipeline lai**, không phải hướng dẫn triển khai đích. [Thiết kế ba lớp](../superpowers/specs/2026-12-21-ndr-three-layer-design.md) bỏ guard và feature lớp 0 khỏi ML; không diễn giải các số bên dưới là kết quả ML độc lập.
 
 ## 1. Mục tiêu và phạm vi
 
 - Model học trên benign + attack của lab PVE, calibrate trên benign của **mạng đích** (VMware), ngưỡng theo ngân sách FP/ngày thay vì ngưỡng cố định.
 - Bắt biến thể né ngưỡng: beacon jitter/chu kỳ dài, brute force chậm, exfil chậm, scan chậm, lateral giãn cách.
-- Heuristic hiện có chỉ còn hai vai trò: **baseline** khi đánh giá và **feature** đầu vào (`l0_heuristic`, guard). Không là detector.
+- Trong pipeline lịch sử, heuristic là baseline, feature `l0_heuristic` và điều kiện guard của scorer. Nhánh `full_no_layer0` chỉ bỏ feature lớp 0, vẫn giữ guard.
 - Trong phạm vi: D1, D2, D3, D5, D6, D7, D8. Ngoài phạm vi: D4 (không có trong kịch bản teammate), học trọng số D8, IPS inline, Kafka.
 - Model public không còn được triển khai; `models-public/` chỉ giữ để so sánh/kiểm tra feature.
 

@@ -4,6 +4,8 @@
 > Cơ sở nghiên cứu: [`01-research-report.md`](./01-research-report.md). Kế hoạch thực hiện: [`03-implementation-plan.md`](./03-implementation-plan.md).
 
 > **Lớp ML đã được thiết kế lại:** §2.3–2.4 (bus/feature store), §5.4, §6, §7.2 (`base`), §10.2–10.6 được thay bởi [`09-ml-redesign.md`](./09-ml-redesign.md). Khi hai tài liệu mâu thuẫn, theo 09.
+>
+> **Thiết kế triển khai hiện hành:** [tách lớp rule, ML và LLM triage](../superpowers/specs/2026-12-21-ndr-three-layer-design.md) thay các mô tả bên dưới về fusion rule–ML, guard/fallback của ML và kết nối ML với auto-response. Đây là thiết kế đích, chưa chuyển cutover.
 
 ---
 
@@ -126,8 +128,8 @@ flowchart TB
 - ML VM nằm trong vùng MGMT, không lộ với attacker trong LAN.
 - Nếu không đủ tài nguyên, có thể chạy ML service trên ELK VM với Docker resource limit, nhưng không khuyến nghị cho production.
 - Sensor chỉ chịu trách nhiệm thu thập và gửi log; không chạy model.
-- **Luồng v3:** Filebeat#2 là instance riêng (registry + disk queue riêng) gửi log Zeek/Suricata **nguyên bản** vào Redis list `ndr:raw`; `ndr stream` trên ML VM micro-batch 60 s theo event time, giữ trạng thái 6 h, khởi động lại thì dựng lại 6 h log từ ES; ghi `ndr-ml-detections`, `ndr-ml-alerts`, `ndr-ml-health`. Filebeat#1 → ES giữ nguyên cho Kibana hiện có.
-- Kibana Detection Engine chạy rule `ndr-ml-*` trên `ndr-ml-alerts` (`ndr.risk >= 60`) → `ndr-response`; mặc định **chỉ alert-only** (Kibana + Cases, không block/isolate), blocking là opt-in có tag và allowlist (kể cả resolver `10.77.0.30`). Chi tiết: [`11-lab-ml.md`](./11-lab-ml.md) §6–§7 và §9.
+- **Gói lab-v3 cũ:** Filebeat#2 gửi log Zeek/Suricata vào Redis để worker ghi `ndr-ml-detections`, `ndr-ml-alerts`, `ndr-ml-health`; tùy chọn `ndr-ml-*` nối sang response được mô tả trong [`11-lab-ml.md`](./11-lab-ml.md) §6–§7 và §9. Không dùng cấu hình đó cho thiết kế ba lớp.
+- **Đích ba lớp:** Filebeat#1, Kibana và response hiện hữu giữ nguyên. Filebeat#2 chỉ đưa telemetry giao thức Zeek vào ML; LLM triage đọc alert ML đã lưu và ghi kết quả riêng. Alert ML dành cho analyst, không nối auto-response.
 
 ### 2.3 Các phương án tích hợp và quyết định
 

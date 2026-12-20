@@ -2,6 +2,8 @@
 
 Ngày: 2026-12-12. Trạng thái: chờ duyệt.
 
+> Đặc tả lịch sử của lab-v3. Về feature và scoring ML, fallback, fusion/response, triage và nghiệm thu triển khai, áp dụng [đặc tả ba lớp mới](./2026-12-21-ndr-three-layer-design.md).
+
 ## 1. Bối cảnh và mục tiêu
 
 NDR của teammate (repo `qth24/NDR`, lab VMware, LAN `192.168.217.0/24`) đã có lớp 0:
