@@ -124,3 +124,5 @@ Biến thể né ngưỡng theo nhánh (`eval.json`, `recall_by_variant`):
 | D7 | Lùi về heuristic (iforest cùng recall nhưng FP cao hơn) | `dns_slow`: full 4/4 = heuristic 4/4 = iforest 4/4 > Zeek 0/4 (không thắng heuristic); plain `dnscat2` 2/2 cả ba; FP D7 full 0,268 (2 alert) vs heuristic 0,536 (4) vs iforest 1,341 (10); `full_no_layer0` 4/4 | `eval.json`; `eval-matched.json`; `models-lab-v3/dns/metadata.json` |
 
 Nếu probe VMware cho ROC-AUC > 0,75 hoặc ablation volume cho thấy lợi thế mất đi, D5/D6 cũng lùi về Isolation Forest + lớp 0 (hoặc heuristic) theo §5.4.
+
+Lưu ý đóng gói: các thư mục `models-lab-v3/<detector>` hiện vẫn chứa đủ hai thành phần cho cả 5 detector (`scorer=supervised+iforest`). Quyết định lùi của D2/D3/D7 (và của D5/D6 nếu probe/ablation sau này không đạt) phải được áp dụng khi đóng gói model trước khi triển khai — bỏ/tắt thành phần supervised để detector chỉ chạy Isolation Forest + lớp 0 (hoặc heuristic) — vì worker hiện nạp theo `metadata.scorer` và sẽ dùng cả LightGBM nếu thư mục còn đủ thành phần.
