@@ -47,6 +47,8 @@ from ndr.splits import RunSplit, benign_runs, load_runs, load_splits
 from ndr.two_component import (
     COMPONENTS,
     IFOREST_MODEL_NAME,
+    IFOREST_SCORER,
+    ML_ONLY_CONTRACT,
     SUPERVISED_MODEL_NAME,
     TWO_COMPONENT_SCORER,
     calibration_guard,
@@ -58,6 +60,8 @@ from ndr.two_component import (
     fit_iforest,
     iforest_filename,
     iforest_raw_scores,
+    ml_only_features,
+    restrict_snapshot_features,
     snapshots_for_run,
     supervised_filename,
     supervised_raw_scores,
@@ -493,6 +497,367 @@ def _train_baseline(
     raise ValueError(f"detector {detector!r} has no two-component baseline trainer")
 
 
+_ML_ONLY_MODEL_NAMES = {
+    "D1": "anomaly_iforest",
+    "D2": "scan_heuristic",
+    "D3": "brute_heuristic",
+    "D5": "beaconing_heuristic_iforest",
+    "D6": "lateral_rule",
+    "D7": "dns_tunnel_lgbm",
+}
+_ML_ONLY_BASE_VERSIONS = {
+    "D1": "0.1.0",
+    "D2": "0.1.0",
+    "D3": "0.1.0",
+    "D5": "0.4.0",
+    "D6": "0.2.0",
+    "D7": "0.1.0",
+}
+_ML_ONLY_WINDOW_SECONDS = {
+    "D2": 300,
+    "D3": 300,
+    "D5": 900,
+    "D6": 600,
+    "D7": 300,
+}
+_ML_ONLY_HOP_SECONDS = {
+    "D2": 60,
+    "D3": 60,
+    "D5": 300,
+    "D6": 60,
+    "D7": 60,
+}
+
+
+def _ml_only_training_config(
+    detector: str, resolvers: Collection[str]
+) -> dict[str, Any]:
+    training: dict[str, Any] = {
+        "detector": detector,
+        "ml_contract": ML_ONLY_CONTRACT,
+        "min_events": 1,
+        "window_seconds": _ML_ONLY_WINDOW_SECONDS[detector],
+        "hop_seconds": _ML_ONLY_HOP_SECONDS[detector],
+        "resolvers": sorted(str(host) for host in resolvers),
+    }
+    if detector == "D5":
+        from ndr.features.beacon import BEACON_LEVEL_HOP_SECONDS, BEACON_LEVELS
+
+        training["levels"] = {
+            level: {
+                "window_seconds": window_sec,
+                "hop_seconds": BEACON_LEVEL_HOP_SECONDS,
+                "min_events": 1,
+            }
+            for level, window_sec in BEACON_LEVELS.items()
+        }
+    return training
+
+
+def _ml_only_metadata_stub(
+    detector: str,
+    resolvers: Collection[str],
+    *,
+    iforest_only: bool,
+) -> ModelMetadata:
+    return ModelMetadata(
+        model_name=_ML_ONLY_MODEL_NAMES[detector],
+        version=f"{_ML_ONLY_BASE_VERSIONS[detector]}+{ML_ONLY_CONTRACT}",
+        created_at=datetime.now(UTC),
+        stage="staging",
+        feature_set_version=ML_ONLY_CONTRACT,
+        features=list(ml_only_features(detector)),
+        threshold=0.95,
+        normalization={},
+        scorer=IFOREST_SCORER if iforest_only else TWO_COMPONENT_SCORER,
+        calibration_source="lab",
+        calibration={
+            "m": 1.0 if iforest_only else 2.0,
+            "alpha": 0.01,
+        },
+        training=_ml_only_training_config(detector, resolvers),
+        metrics={},
+    )
+
+
+def _fit_ml_only_reference_profiles(
+    detector: str,
+    split: RunSplit,
+    out_dir: Path,
+    resolvers: Collection[str],
+    metadata: ModelMetadata,
+) -> None:
+    """Build reference profiles from benign train runs under the new contract.
+
+    The legacy baseline trainers compute guarded calibration thresholds as a
+    side effect. The learned-only contract needs only the reference profiles,
+    fitted exclusively on benign runs, stamped with the new feature version.
+    """
+
+    benign_train = benign_runs(
+        load_runs(split.train, LAB_RUN_FILENAMES[detector]),
+        "train",
+        attacks_allowed=True,
+    )
+    features = list(metadata.features)
+
+    if detector == "D2":
+        from ndr.features.baseline import (
+            build_raw_profile,
+            finalize_profile,
+            save_profile,
+        )
+        from ndr.features.scan import build_scan_snapshots
+        from ndr.zeek import iter_conn_jsonl
+
+        records = []
+        for _, conn_path in benign_train:
+            records.extend(iter_conn_jsonl(conn_path))
+        if not records:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = build_raw_profile(records)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        del records
+        snapshots = []
+        for _, conn_path in benign_train:
+            snapshots.extend(
+                build_scan_snapshots(
+                    iter_conn_jsonl(conn_path),
+                    profile,
+                    min_events=1,
+                    window_sec=_ML_ONLY_WINDOW_SECONDS["D2"],
+                    hop_sec=_ML_ONLY_HOP_SECONDS["D2"],
+                    layer0=None,
+                )
+            )
+        snapshots = restrict_snapshot_features(snapshots, features)
+        if not snapshots:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = finalize_profile(profile, snapshots)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        save_profile(profile, out_dir / "baseline.json")
+        return
+
+    if detector == "D3":
+        from ndr.features.brute import (
+            build_brute_snapshots,
+            build_raw_brute_profile,
+            finalize_brute_profile,
+            load_auth_records,
+            save_brute_profile,
+        )
+
+        records = []
+        for _, ssh_path in benign_train:
+            records.extend(load_auth_records(ssh_path.parent))
+        if not records:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = build_raw_brute_profile(records)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        del records
+        snapshots = []
+        for _, ssh_path in benign_train:
+            snapshots.extend(
+                build_brute_snapshots(
+                    load_auth_records(ssh_path.parent),
+                    profile,
+                    min_events=1,
+                    window_sec=_ML_ONLY_WINDOW_SECONDS["D3"],
+                    hop_sec=_ML_ONLY_HOP_SECONDS["D3"],
+                    layer0=None,
+                )
+            )
+        snapshots = restrict_snapshot_features(snapshots, features)
+        if not snapshots:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = finalize_brute_profile(profile, snapshots)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        save_brute_profile(profile, out_dir / "baseline.json")
+        return
+
+    if detector == "D5":
+        from ndr.features.baseline import (
+            build_raw_profile,
+            finalize_profile,
+            save_profile,
+        )
+        from ndr.features.beacon import build_beacon_snapshots
+        from ndr.zeek import iter_conn_jsonl
+
+        records = []
+        for _, conn_path in benign_train:
+            records.extend(iter_conn_jsonl(conn_path))
+        if not records:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = build_raw_profile(records)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        popularity = build_raw_profile(records)
+        popularity.feature_set_version = ML_ONLY_CONTRACT
+        del records
+        level_info = metadata.training["levels"].get("suspicion") or next(
+            iter(metadata.training["levels"].values())
+        )
+        snapshots = []
+        for _, conn_path in benign_train:
+            snapshots.extend(
+                build_beacon_snapshots(
+                    list(iter_conn_jsonl(conn_path)),
+                    profile,
+                    min_events=1,
+                    window_sec=int(level_info["window_seconds"]),
+                    hop_sec=int(level_info["hop_seconds"]),
+                    level="suspicion",
+                    popularity_baseline=popularity,
+                    layer0=None,
+                )
+            )
+        snapshots = restrict_snapshot_features(snapshots, features)
+        if not snapshots:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = finalize_profile(profile, snapshots)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        popularity.feature_set_version = ML_ONLY_CONTRACT
+        save_profile(profile, out_dir / "baseline.json")
+        save_profile(popularity, out_dir / "popularity.json")
+        return
+
+    if detector == "D6":
+        from ndr.features.lateral import (
+            build_lateral_snapshots,
+            build_raw_lateral_profile,
+            finalize_lateral_profile,
+            load_lateral_events,
+            save_lateral_profile,
+        )
+
+        events = []
+        for _, mapping_path in benign_train:
+            events.extend(load_lateral_events(mapping_path.parent))
+        if not events:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = build_raw_lateral_profile(events)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        del events
+        snapshots = []
+        for _, mapping_path in benign_train:
+            snapshots.extend(
+                build_lateral_snapshots(
+                    load_lateral_events(mapping_path.parent),
+                    profile,
+                    min_events=1,
+                    window_sec=_ML_ONLY_WINDOW_SECONDS["D6"],
+                    hop_sec=_ML_ONLY_HOP_SECONDS["D6"],
+                    layer0=None,
+                )
+            )
+        snapshots = restrict_snapshot_features(snapshots, features)
+        if not snapshots:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = finalize_lateral_profile(profile, snapshots)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        save_lateral_profile(profile, out_dir / "lateral_baseline.json")
+        return
+
+    if detector == "D7":
+        from ndr.features.dns import build_dns_snapshots
+        from ndr.features.dns_baseline import (
+            build_raw_dns_profile,
+            finalize_dns_profile,
+            save_dns_profile,
+        )
+        from ndr.zeek import iter_dns_jsonl
+
+        excluded = {str(host) for host in resolvers}
+        records = []
+        for _, dns_path in benign_train:
+            records.extend(
+                record
+                for record in iter_dns_jsonl(dns_path)
+                if record.orig_h not in excluded
+            )
+        if not records:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = build_raw_dns_profile(records)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        del records
+        snapshots = []
+        for _, dns_path in benign_train:
+            snapshots.extend(
+                build_dns_snapshots(
+                    list(iter_dns_jsonl(dns_path)),
+                    profile,
+                    min_events=1,
+                    window_sec=_ML_ONLY_WINDOW_SECONDS["D7"],
+                    hop_sec=_ML_ONLY_HOP_SECONDS["D7"],
+                    resolvers=resolvers,
+                    layer0=None,
+                )
+            )
+        snapshots = restrict_snapshot_features(snapshots, features)
+        if not snapshots:
+            raise InsufficientBenignWindows(detector, 1, 0)
+        profile = finalize_dns_profile(profile, snapshots)
+        profile.feature_set_version = ML_ONLY_CONTRACT
+        save_dns_profile(profile, out_dir / "dns_baseline.json")
+        return
+
+    raise ValueError(f"detector {detector!r} has no ML-only baseline builder")
+
+
+def _train_ml_only_baseline(
+    detector: str,
+    split: RunSplit,
+    out_dir: Path,
+    seed: int,
+    fp_budget_per_day: float,
+    resolvers: Collection[str],
+    *,
+    iforest_only: bool,
+) -> ModelMetadata:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metadata = _ml_only_metadata_stub(
+        detector, resolvers, iforest_only=iforest_only
+    )
+    metadata.training.update(
+        {
+            "seed": seed,
+            "fp_budget_per_day": float(fp_budget_per_day),
+            "calibration_source": "lab",
+        }
+    )
+    _fit_ml_only_reference_profiles(
+        detector, split, out_dir, resolvers, metadata
+    )
+    (out_dir / "metadata.json").write_text(
+        metadata.model_dump_json(indent=2), encoding="utf-8"
+    )
+    return metadata
+
+
+def _ml_only_row_label(
+    snapshot,
+    attack_runs: Sequence[GroundTruthRun],
+) -> tuple[int, str | None]:
+    """Label a window by overlapping attack evidence on the same entity.
+
+    A window is positive only when its entity source is an attack run's
+    attacker address and its window overlaps that run's labelled interval.
+    Windows from an attack run belonging to other sources stay benign, and a
+    benign-run window that genuinely overlaps attack evidence is not leaked as
+    benign.
+    """
+
+    for run in attack_runs:
+        if run.attacker_ip is None or snapshot.entity.src_ip != run.attacker_ip:
+            continue
+        if (
+            snapshot.window.start < run.end_ts
+            and snapshot.window.end > run.start_ts
+        ):
+            return 1, run.variant
+    return 0, None
+
+
 def _lab_rows(
     detector: str,
     split: RunSplit,
@@ -500,6 +865,9 @@ def _lab_rows(
     features: Sequence[str],
     metadata: ModelMetadata,
     level: str | None = None,
+    *,
+    ml_only: bool = False,
+    require_attacks: bool = True,
 ) -> tuple[LabDataset, list[GroundTruthRun], list[GroundTruthRun]]:
     """Assemble train rows in event-time order with attack variant groups."""
 
@@ -512,7 +880,7 @@ def _lab_rows(
     ]
     if not benign:
         raise InsufficientBenignWindows(detector, 1, 0)
-    if not attacks:
+    if not attacks and (not ml_only or require_attacks):
         raise LabTrainingRefused(
             f"{detector}: train split has no labelled attack runs; "
             "the supervised component needs both classes"
@@ -521,6 +889,7 @@ def _lab_rows(
     ordered = sorted(
         benign + attacks, key=lambda item: (item[0].start_ts, item[0].run_id)
     )
+    attack_records = [run for run, _ in attacks]
     matrix_rows: list[list[float]] = []
     labels: list[int] = []
     groups: list[str] = []
@@ -533,13 +902,17 @@ def _lab_rows(
             level=level,
         )
         for snapshot in snapshots:
-            label = (
-                1
-                if run.kind == "attack"
-                and snapshot.entity.src_ip == run.attacker_ip
-                else 0
-            )
-            group = run.variant if label == 1 else BENIGN_GROUP
+            if ml_only:
+                label, variant = _ml_only_row_label(snapshot, attack_records)
+                group = variant if label == 1 and variant else BENIGN_GROUP
+            else:
+                label = (
+                    1
+                    if run.kind == "attack"
+                    and snapshot.entity.src_ip == run.attacker_ip
+                    else 0
+                )
+                group = run.variant if label == 1 else BENIGN_GROUP
             if label == 1 and group == BENIGN_GROUP:
                 raise LabTrainingRefused(
                     f"{run.run_id}: attack windows must carry a variant "
@@ -548,15 +921,15 @@ def _lab_rows(
             matrix_rows.append([snapshot.features[name] for name in features])
             labels.append(label)
             groups.append(group)
-    if not any(label == 1 for label in labels):
+    if require_attacks and not any(label == 1 for label in labels):
         raise LabTrainingRefused(
-            f"{detector}: no attack window belongs to an attack run's "
-            "attacker address; refusing a supervised model without positives"
+            f"{detector}: no attack window overlaps an attack run's "
+            "attacker entity; refusing a supervised model without positives"
         )
     if not any(label == 0 for label in labels):
         raise InsufficientBenignWindows(detector, 2, 0)
     dataset = LabDataset(
-        matrix=np.asarray(matrix_rows, dtype=float),
+        matrix=np.asarray(matrix_rows, dtype=float) if matrix_rows else np.zeros((0, len(features))),
         labels=np.asarray(labels, dtype=int),
         groups=groups,
         feature_names=list(features),
@@ -587,6 +960,8 @@ def _fit_two_component(
     features: Sequence[str] | None = None,
     baseline_dir: Path | None = None,
     persist: bool = True,
+    ml_only: bool = False,
+    iforest_only: bool = False,
 ) -> TwoComponentFit:
     """Fit the supervised/Isolation-Forest pair on an explicit feature list.
 
@@ -597,9 +972,13 @@ def _fit_two_component(
     only by its feature list, never by its training or calibration data.
     """
 
+    if iforest_only and not ml_only:
+        raise ValueError("iforest_only requires the zeek-ml-v1 contract")
     feature_names = (
         tuple(features)
         if features is not None
+        else tuple(ml_only_features(detector))
+        if ml_only
         else tuple(detector_features(detector))
     )
     baseline = Path(out_dir) if baseline_dir is None else Path(baseline_dir)
@@ -610,8 +989,13 @@ def _fit_two_component(
         load_runs(split.calibration, LAB_RUN_FILENAMES[detector]),
         "calibration",
     )
-    guard = calibration_guard(
-        detector, min_events=metadata.training.get("min_events")
+    components = 1 if (ml_only and iforest_only) else COMPONENTS
+    guard = (
+        None
+        if ml_only
+        else calibration_guard(
+            detector, min_events=metadata.training.get("min_events")
+        )
     )
     levels = component_levels(detector)
     calibration_levels: dict[str, dict] = {}
@@ -627,12 +1011,21 @@ def _fit_two_component(
 
     for level in levels or (None,):
         dataset, benign_train, attack_train = _lab_rows(
-            detector, split, baseline, feature_names, metadata, level=level
+            detector,
+            split,
+            baseline,
+            feature_names,
+            metadata,
+            level=level,
+            ml_only=ml_only,
+            require_attacks=not (ml_only and iforest_only),
         )
         benign_mask = dataset.labels == 0
         iforest = fit_iforest(dataset.matrix[benign_mask])
-        supervised, metrics = train_supervised(dataset)
-        total_supervised_metrics.append(metrics["pr_auc"])
+        supervised: Any = None
+        if not (ml_only and iforest_only):
+            supervised, metrics = train_supervised(dataset)
+            total_supervised_metrics.append(metrics["pr_auc"])
 
         calibration_snapshots = []
         for _, data_path in calibration_runs:
@@ -658,56 +1051,99 @@ def _fit_two_component(
         if not eligible:
             raise InsufficientBenignWindows(
                 detector,
-                zero_window_floor(COMPONENTS),
+                zero_window_floor(components),
                 len(calibration_snapshots),
             )
         matrix = feature_matrix(eligible, feature_names)
         run_records = [run for run, _ in calibration_runs]
-        calibrator_supervised, threshold = calibrate_benign(
-            supervised_raw_scores(supervised, matrix),
-            run_records,
-            f"{detector}{_level_label(level)}-{SUPERVISED_MODEL_NAME}",
-            fp_budget_per_day,
-            components=COMPONENTS,
-        )
-        calibrator_iforest, _ = calibrate_benign(
-            iforest_raw_scores(iforest, matrix),
-            run_records,
-            f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
-            fp_budget_per_day,
-            components=COMPONENTS,
-        )
+        calibrator_supervised: BenignCalibrator | None = None
+        if ml_only:
+            if iforest_only:
+                calibrator_iforest, threshold = calibrate_benign(
+                    iforest_raw_scores(iforest, matrix),
+                    run_records,
+                    f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
+                    fp_budget_per_day,
+                    components=1,
+                )
+            else:
+                calibrator_supervised, threshold = calibrate_benign(
+                    supervised_raw_scores(supervised, matrix),
+                    run_records,
+                    f"{detector}{_level_label(level)}-{SUPERVISED_MODEL_NAME}",
+                    fp_budget_per_day,
+                    components=COMPONENTS,
+                )
+                calibrator_iforest, _ = calibrate_benign(
+                    iforest_raw_scores(iforest, matrix),
+                    run_records,
+                    f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
+                    fp_budget_per_day,
+                    components=COMPONENTS,
+                )
+        else:
+            calibrator_supervised, threshold = calibrate_benign(
+                supervised_raw_scores(supervised, matrix),
+                run_records,
+                f"{detector}{_level_label(level)}-{SUPERVISED_MODEL_NAME}",
+                fp_budget_per_day,
+                components=COMPONENTS,
+            )
+            calibrator_iforest, _ = calibrate_benign(
+                iforest_raw_scores(iforest, matrix),
+                run_records,
+                f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
+                fp_budget_per_day,
+                components=COMPONENTS,
+            )
 
         if persist:
-            joblib.dump(supervised, out_dir / supervised_filename(level))
+            if supervised is not None:
+                joblib.dump(supervised, out_dir / supervised_filename(level))
             joblib.dump(iforest, out_dir / iforest_filename(level))
-            calibrator_supervised.save(
-                out_dir / calibration_supervised_filename(level)
-            )
+            if calibrator_supervised is not None:
+                calibrator_supervised.save(
+                    out_dir / calibration_supervised_filename(level)
+                )
             calibrator_iforest.save(
                 out_dir / calibration_iforest_filename(level)
             )
+            if iforest_only:
+                (out_dir / supervised_filename(level)).unlink(missing_ok=True)
+                (
+                    out_dir / calibration_supervised_filename(level)
+                ).unlink(missing_ok=True)
         supervised_models[level] = supervised
         iforest_models[level] = iforest
-        calibrated_supervised[level] = calibrator_supervised
+        calibrated_supervised[level] = calibrator_supervised  # type: ignore[assignment]
         calibrated_iforest[level] = calibrator_iforest
         thresholds[level] = float(threshold)
+        primary_calibrator = (
+            calibrator_supervised
+            if calibrator_supervised is not None
+            else calibrator_iforest
+        )
         level_calibration = {
             "alpha": float(
-                calibrator_supervised.summary(fp_budget_per_day)["alpha"]
+                primary_calibrator.summary(fp_budget_per_day)["alpha"]
             ),
             "benign_windows": float(len(calibration_snapshots)),
         }
+        if ml_only:
+            level_calibration["components"] = components
         if guard is not None:
             level_calibration["guard_eligible_windows"] = float(len(eligible))
         calibration_levels[str(level)] = level_calibration
 
     if levels:
-        calibration: dict = {"m": float(COMPONENTS), "levels": calibration_levels}
+        calibration: dict = {
+            "m": float(components),
+            "levels": calibration_levels,
+        }
         threshold = thresholds[levels[-1]]
     else:
         calibration = {
-            "m": float(COMPONENTS),
+            "m": float(components),
             **calibration_levels["None"],
         }
         threshold = thresholds[None]
@@ -716,7 +1152,7 @@ def _fit_two_component(
     training.update(
         {
             "detector": detector,
-            "components": COMPONENTS,
+            "components": components,
             "calibration_source": "lab",
             "runs": [run.run_id for run in benign_train],
             "attack_runs": [run.run_id for run in attack_train],
@@ -730,6 +1166,23 @@ def _fit_two_component(
             "component_windows": level_windows,
         }
     )
+    if ml_only:
+        training.update(
+            {
+                "detector": detector,
+                "ml_contract": ML_ONLY_CONTRACT,
+                "calibration_source": "lab",
+                "components": components,
+                "iforest_only": bool(iforest_only),
+                "supervised_supported": not iforest_only,
+                "fallback_reason": (
+                    "iforest_only fallback requested"
+                    if iforest_only
+                    else None
+                ),
+                "min_events": 1,
+            }
+        )
     if guard is not None:
         training["calibration_guard_windows"] = sum(
             int(level["guard_eligible_windows"])
@@ -739,16 +1192,30 @@ def _fit_two_component(
         update={
             "created_at": datetime.now(UTC),
             "features": list(feature_names),
-            "scorer": TWO_COMPONENT_SCORER,
+            "feature_set_version": (
+                ML_ONLY_CONTRACT if ml_only else metadata.feature_set_version
+            ),
+            "scorer": (
+                IFOREST_SCORER if (ml_only and iforest_only)
+                else TWO_COMPONENT_SCORER
+            ),
             "calibration_source": "lab",
             "threshold": float(threshold),
             "calibration": calibration,
             "training": training,
-            "metrics": {
-                **metadata.metrics,
-                "supervised_pr_auc": sum(total_supervised_metrics)
-                / len(total_supervised_metrics),
-            },
+            "metrics": (
+                {
+                    **metadata.metrics,
+                    **(
+                        {
+                            "supervised_pr_auc": sum(total_supervised_metrics)
+                            / len(total_supervised_metrics)
+                        }
+                        if total_supervised_metrics
+                        else {}
+                    ),
+                }
+            ),
         }
     )
     if persist:
@@ -770,6 +1237,46 @@ def _level_label(level: str | None) -> str:
     return "" if level is None else f"-{level}"
 
 
+def _stamp_ml_only_d1(
+    out_dir: Path, metadata: ModelMetadata, resolvers: Collection[str]
+) -> ModelMetadata:
+    from ndr.features.baseline import load_profile, save_profile
+
+    profile_path = out_dir / "baseline.json"
+    profile = load_profile(profile_path)
+    profile.feature_set_version = ML_ONLY_CONTRACT
+    save_profile(profile, profile_path)
+    calibration = dict(metadata.calibration)
+    calibration.update({"m": 1.0, "components": 1.0})
+    training = dict(metadata.training)
+    training.update(
+        {
+            "detector": "D1",
+            "ml_contract": ML_ONLY_CONTRACT,
+            "min_events": 1,
+            "calibration_source": "lab",
+            "corroboration_only": True,
+            "resolvers": sorted(str(host) for host in resolvers),
+        }
+    )
+    updated = metadata.model_copy(
+        update={
+            "feature_set_version": ML_ONLY_CONTRACT,
+            "features": list(ml_only_features("D1")),
+            "version": f"{metadata.version}+{ML_ONLY_CONTRACT}",
+            "scorer": IFOREST_SCORER,
+            "calibration_source": "lab",
+            "calibration": calibration,
+            "training": training,
+            "created_at": datetime.now(UTC),
+        }
+    )
+    (out_dir / "metadata.json").write_text(
+        updated.model_dump_json(indent=2), encoding="utf-8"
+    )
+    return updated
+
+
 def train_lab_detector(
     detector: str,
     split: RunSplit,
@@ -777,6 +1284,8 @@ def train_lab_detector(
     seed: int = 42,
     fp_budget_per_day: float = LAB_FP_BUDGET_PER_DAY,
     resolvers: Collection[str] = LAB_RESOLVERS,
+    ml_only: bool = False,
+    iforest_only: bool = False,
 ) -> ModelMetadata:
     """Train one lab detector, including its two components for D2–D7.
 
@@ -785,13 +1294,96 @@ def train_lab_detector(
     LightGBM supervised component and an Isolation Forest on the same full
     feature vector and calibrates both on held-out benign windows (guard
     eligible only for D5/D7).
+
+    ``ml_only=True`` selects the versioned rule-free ``zeek-ml-v1`` contract:
+    behavior-only features, all mathematically valid windows, no event or
+    calibration guards, and benign-only reference profiles. ``iforest_only``
+    packages the independently calibrated ``m = 1`` Isolation Forest fallback.
     """
 
+    if iforest_only and not ml_only:
+        raise ValueError("iforest_only requires ml_only=True")
     out_dir = Path(out_dir)
     if detector == "D1":
+        if ml_only:
+            metadata = train(split, out_dir, seed=seed)
+            return _stamp_ml_only_d1(out_dir, metadata, resolvers)
         return train(split, out_dir, seed=seed)
     if detector not in LAB_TWO_COMPONENT_DETECTORS:
         raise ValueError(f"unsupported lab detector {detector!r}")
+    if ml_only:
+        if iforest_only:
+            _train_ml_only_baseline(
+                detector,
+                split,
+                out_dir,
+                seed,
+                fp_budget_per_day,
+                tuple(resolvers),
+                iforest_only=True,
+            )
+            return _fit_two_component(
+                detector,
+                split,
+                out_dir,
+                seed,
+                fp_budget_per_day,
+                ml_only=True,
+                iforest_only=True,
+            ).metadata
+        _train_ml_only_baseline(
+            detector,
+            split,
+            out_dir,
+            seed,
+            fp_budget_per_day,
+            tuple(resolvers),
+            iforest_only=False,
+        )
+        try:
+            return _fit_two_component(
+                detector,
+                split,
+                out_dir,
+                seed,
+                fp_budget_per_day,
+                ml_only=True,
+            ).metadata
+        except LabTrainingRefused as exc:
+            # No matched positive windows on this archived train split:
+            # package the independently calibrated m=1 Isolation Forest
+            # fallback instead of weakening label matching or dropping the
+            # detector. The metadata records that supervised is unsupported.
+            for level in component_levels(detector) or (None,):
+                for name in (
+                    supervised_filename(level),
+                    iforest_filename(level),
+                    calibration_supervised_filename(level),
+                    calibration_iforest_filename(level),
+                ):
+                    (out_dir / name).unlink(missing_ok=True)
+            fitted = _fit_two_component(
+                detector,
+                split,
+                out_dir,
+                seed,
+                fp_budget_per_day,
+                ml_only=True,
+                iforest_only=True,
+            )
+            training = dict(fitted.metadata.training)
+            training["supervised_supported"] = False
+            training["fallback_reason"] = (
+                f"supervised candidate unavailable: {exc}"
+            )
+            training["iforest_only"] = True
+            updated = fitted.metadata.model_copy(
+                update={"training": training}
+            )
+            (out_dir / "metadata.json").write_text(
+                updated.model_dump_json(indent=2), encoding="utf-8"
+            )
+            return updated
     _train_baseline(
         detector,
         split,
@@ -812,6 +1404,8 @@ def train_lab_models(
     out_dir: Path,
     seed: int = 42,
     resolvers: Collection[str] = LAB_RESOLVERS,
+    ml_only: bool = False,
+    iforest_only: bool = False,
 ) -> dict:
     """Train the lab detectors present in an explicit split manifest.
 
@@ -821,6 +1415,8 @@ def train_lab_models(
     production FP budget are recorded as skipped and produce no model dir.
     """
 
+    if iforest_only and not ml_only:
+        raise ValueError("iforest_only requires ml_only=True")
     runs_root = Path(runs_root)
     splits_path = Path(splits_path)
     out_dir = Path(out_dir)
@@ -830,6 +1426,7 @@ def train_lab_models(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     commit = _git_commit()
+    splits_sha256 = _sha256_file(splits_path)
     models: dict[str, dict] = {}
     for detector, model_name in LAB_MODEL_DIRS.items():
         if detector not in splits:
@@ -841,10 +1438,19 @@ def train_lab_models(
             partial(train_lab_detector, detector),
             seed=seed,
             resolvers=tuple(resolvers),
+            ml_only=ml_only,
+            iforest_only=iforest_only,
         )
         if model is None:
             models[model_name] = {"detector": detector, **entry}
             continue
+        if ml_only:
+            training = dict(model.training)
+            training["splits_sha256"] = splits_sha256
+            model = model.model_copy(update={"training": training})
+            (model_dir / "metadata.json").write_text(
+                model.model_dump_json(indent=2), encoding="utf-8"
+            )
         models[model_name] = {
             "detector": detector,
             "model": model.model_name,
@@ -853,12 +1459,22 @@ def train_lab_models(
             "calibration": model.calibration,
             "metrics": model.metrics,
         }
+        if ml_only:
+            models[model_name]["ml_contract"] = model.training.get(
+                "ml_contract"
+            )
+            models[model_name]["iforest_only"] = bool(
+                model.training.get("iforest_only")
+            )
+            models[model_name]["supervised_supported"] = model.training.get(
+                "supervised_supported"
+            )
         write_model_card(model_dir, out_dir / "cards" / f"{model_name}.md")
 
     manifest = {
         "commit": commit,
         "created_at": datetime.now(UTC).isoformat(),
-        "splits_sha256": _sha256_file(splits_path),
+        "splits_sha256": splits_sha256,
         "models": models,
     }
     (out_dir / "MANIFEST.json").write_text(

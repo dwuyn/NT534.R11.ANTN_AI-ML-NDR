@@ -40,8 +40,11 @@ from ndr.splits import observed_days
 from ndr.two_component import (
     COMPONENTS,
     IFOREST_MODEL_NAME,
+    IFOREST_SCORER,
+    ML_ONLY_CONTRACT,
     MODEL_NAMES,
     SUPERVISED_MODEL_NAME,
+    TWO_COMPONENT_SCORER,
     calibration_guard,
     calibration_iforest_filename,
     calibration_supervised_filename,
@@ -53,9 +56,11 @@ from ndr.two_component import (
     has_two_component,
     iforest_filename,
     iforest_raw_scores,
+    ml_only_features,
     snapshots_for_run,
     supervised_filename,
     supervised_raw_scores,
+    validate_ml_only,
 )
 
 SUPPORTED = ", ".join(f"{name} ({detector})" for name, detector in MODEL_NAMES.items())
@@ -254,6 +259,10 @@ def _write_metadata(
             }
         ).model_dump()
     )
+    if training.get("ml_contract") == ML_ONLY_CONTRACT:
+        calibration = dict(updated.calibration)
+        calibration.setdefault("m", float(metadata.calibration.get("m", 1.0)))
+        updated = updated.model_copy(update={"calibration": calibration})
     (out_dir / "metadata.json").write_text(
         updated.model_dump_json(indent=2), encoding="utf-8"
     )
@@ -936,6 +945,199 @@ def _drop_legacy_calibrators(out_dir: Path) -> None:
         (out_dir / name).unlink(missing_ok=True)
 
 
+def _recalibrate_ml_only(
+    out_dir: Path,
+    runs: Sequence[tuple[GroundTruthRun, Path]],
+    metadata: ModelMetadata,
+    budget: float,
+) -> tuple[ModelMetadata, int]:
+    """Recalibrate a ``zeek-ml-v1`` detector on disjoint target benign slices.
+
+    The first third fits the target Isolation Forest; the remaining runs
+    calibrate the conformal p-values. m=2 keeps the supervised component
+    unchanged and recalibrates both calibrators; an m=1 fallback package is
+    handled separately as its own calibrated scorer (only the Isolation
+    Forest is written and calibrated). No event or calibration guard is used.
+    """
+
+    if len(runs) < 2:
+        raise ValueError(
+            "two-component recalibration needs >= 2 target benign runs: "
+            "the first third refits the Isolation Forest and the rest "
+            "calibrates the p-values"
+        )
+    detector = _detector(metadata)
+    if detector not in ("D2", "D3", "D5", "D6", "D7"):
+        raise ValueError(f"{detector}: not a two-component detector")
+    features = list(ml_only_features(detector))
+    calibration = metadata.calibration
+    raw_m = calibration.get("m")
+    if raw_m not in (1, 1.0, 2, 2.0) or isinstance(raw_m, bool):
+        raise ValueError(f"{detector}: invalid ML-only calibration m={raw_m!r}")
+    m = int(raw_m)
+    iforest_only = m == 1
+    if metadata.scorer not in (
+        (IFOREST_SCORER, TWO_COMPONENT_SCORER)
+        if iforest_only
+        else (TWO_COMPONENT_SCORER,)
+    ):
+        raise ValueError(
+            f"{detector}: scorer {metadata.scorer!r} does not match m={m}"
+        )
+    components = 1 if iforest_only else COMPONENTS
+    split_at = max(1, len(runs) // 3)
+    iforest_runs = list(runs[:split_at])
+    calibration_runs = list(runs[split_at:])
+    if not calibration_runs:
+        raise ValueError(
+            "target benign runs must split into a fit and calibration slice"
+        )
+
+    popularity = None
+    if detector == "D5":
+        from ndr.features.baseline import build_raw_profile, save_profile
+        from ndr.zeek import iter_conn_jsonl
+
+        popularity = build_raw_profile(
+            record
+            for _, run_dir in iforest_runs
+            for record in iter_conn_jsonl(run_dir / "conn.jsonl")
+        )
+        popularity.feature_set_version = ML_ONLY_CONTRACT
+        save_profile(popularity, out_dir / "popularity.json")
+
+    levels = component_levels(detector)
+    calibration_levels: dict[str, dict] = {}
+    thresholds: dict[str, float] = {}
+    total_windows = 0
+    total_iforest_windows = 0
+    for level in levels or (None,):
+        forest_snapshots = []
+        for _, run_dir in iforest_runs:
+            forest_snapshots.extend(
+                snapshots_for_run(
+                    detector,
+                    out_dir,
+                    run_dir,
+                    metadata,
+                    level=level,
+                    popularity_baseline=popularity,
+                )
+            )
+        if not forest_snapshots:
+            raise InsufficientBenignWindows(
+                detector, zero_window_floor(components), 0
+            )
+        calibration_snapshots = []
+        for _, run_dir in calibration_runs:
+            calibration_snapshots.extend(
+                snapshots_for_run(
+                    detector,
+                    out_dir,
+                    run_dir,
+                    metadata,
+                    level=level,
+                    popularity_baseline=popularity,
+                )
+            )
+        if not calibration_snapshots:
+            raise InsufficientBenignWindows(
+                detector,
+                zero_window_floor(components),
+                len(calibration_snapshots),
+            )
+        iforest = fit_iforest(feature_matrix(forest_snapshots, features))
+        joblib.dump(iforest, out_dir / iforest_filename(level))
+        matrix = feature_matrix(calibration_snapshots, features)
+        run_records = [run for run, _ in calibration_runs]
+        if iforest_only:
+            calibrator_iforest, threshold = calibrate_benign(
+                iforest_raw_scores(iforest, matrix),
+                run_records,
+                f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
+                budget,
+                components=1,
+            )
+            calibrator_iforest.save(
+                out_dir / calibration_iforest_filename(level)
+            )
+            (out_dir / supervised_filename(level)).unlink(missing_ok=True)
+            (
+                out_dir / calibration_supervised_filename(level)
+            ).unlink(missing_ok=True)
+            primary = calibrator_iforest
+        else:
+            supervised = joblib.load(out_dir / supervised_filename(level))
+            calibrator_supervised, threshold = calibrate_benign(
+                supervised_raw_scores(supervised, matrix),
+                run_records,
+                f"{detector}{_level_label(level)}-{SUPERVISED_MODEL_NAME}",
+                budget,
+                components=COMPONENTS,
+            )
+            calibrator_iforest, _ = calibrate_benign(
+                iforest_raw_scores(iforest, matrix),
+                run_records,
+                f"{detector}{_level_label(level)}-{IFOREST_MODEL_NAME}",
+                budget,
+                components=COMPONENTS,
+            )
+            calibrator_supervised.save(
+                out_dir / calibration_supervised_filename(level)
+            )
+            calibrator_iforest.save(
+                out_dir / calibration_iforest_filename(level)
+            )
+            primary = calibrator_supervised
+        thresholds[str(level)] = float(threshold)
+        calibration_levels[str(level)] = {
+            "alpha": float(primary.summary(budget)["alpha"]),
+            "benign_windows": float(len(calibration_snapshots)),
+            "components": components,
+        }
+        total_windows += len(calibration_snapshots)
+        total_iforest_windows += len(forest_snapshots)
+
+    if levels:
+        updated_calibration: dict = {
+            "m": float(components),
+            "levels": calibration_levels,
+        }
+        threshold = thresholds[levels[-1]]
+    else:
+        updated_calibration = {
+            "m": float(components),
+            **calibration_levels["None"],
+        }
+        threshold = thresholds["None"]
+
+    training = dict(metadata.training)
+    training.update(
+        {
+            "iforest_runs": [run.run_id for run, _ in iforest_runs],
+            "iforest_windows": total_iforest_windows,
+            "calibration_windows": total_windows,
+            "fp_budget_per_day": float(budget),
+            "components": components,
+            "iforest_only": bool(iforest_only),
+            "calibration_source": "target",
+            "ml_contract": ML_ONLY_CONTRACT,
+        }
+    )
+    if popularity is not None:
+        training["popularity_runs"] = [
+            run.run_id for run, _ in iforest_runs
+        ]
+    updated = metadata.model_copy(
+        update={
+            "threshold": float(threshold),
+            "calibration": updated_calibration,
+            "training": training,
+        }
+    )
+    return updated, total_windows
+
+
 _REFIT = {
     "D1": _recalibrate_d1,
     "D2": _recalibrate_d2,
@@ -964,11 +1166,16 @@ def recalibrate_model(
         metadata_path.read_text(encoding="utf-8")
     )
     detector = _detector(metadata)
-    two_component = has_two_component(model)
-    if two_component:
-        _check_two_component_contract(metadata, detector)
+    ml_only = metadata.training.get("ml_contract") == ML_ONLY_CONTRACT
+    if ml_only:
+        validate_ml_only(model, metadata)
+        two_component = detector != "D1"
     else:
-        _check_contract(metadata, detector)
+        two_component = has_two_component(model)
+        if two_component:
+            _check_two_component_contract(metadata, detector)
+        else:
+            _check_contract(metadata, detector)
 
     runs = _load_target_runs(run_dirs)
     budget = float(
@@ -991,9 +1198,14 @@ def recalibrate_model(
     shutil.copytree(model, out)
     try:
         if two_component:
-            updated, windows = _recalibrate_two_component(
-                out, runs, metadata, budget
-            )
+            if ml_only:
+                updated, windows = _recalibrate_ml_only(
+                    out, runs, metadata, budget
+                )
+            else:
+                updated, windows = _recalibrate_two_component(
+                    out, runs, metadata, budget
+                )
             split_at = max(1, len(runs) // 3)
             written = _write_metadata(
                 out,

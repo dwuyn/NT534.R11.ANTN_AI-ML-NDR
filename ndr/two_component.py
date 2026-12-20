@@ -41,7 +41,30 @@ from ndr.features.calibration import (
 )
 
 TWO_COMPONENT_SCORER = "supervised+iforest"
+IFOREST_SCORER = "iforest"
 COMPONENTS = 2
+#: Version string stamped into rule-free ML artifacts. Legacy lab heuristics
+#: and guarded calibration never carry this marker.
+ML_ONLY_CONTRACT = "zeek-ml-v1"
+ML_ONLY_DETECTORS = ("D1", "D2", "D3", "D5", "D6", "D7")
+#: Feature names that copied a heuristic/rule predicate instead of measuring
+#: behaviour. They are excluded from the learned-only contract together with
+#: every ``l0_*`` rule-log column.
+_ML_ONLY_EXCLUDED_FEATURES = {
+    "D2": frozenset({"scan_trw_alert"}),
+    "D3": frozenset({"auth_success_after_burst"}),
+    "D5": frozenset(),
+    "D6": frozenset(
+        {
+            "admin_connect",
+            "dcom_activate",
+            "psexec_pipe",
+            "psexec_chain",
+            "exec_without_write",
+        }
+    ),
+    "D7": frozenset({"tunnel_score"}),
+}
 IFOREST_TREES = 200
 IFOREST_SEED = 13
 
@@ -138,6 +161,245 @@ def detector_features(detector: str) -> tuple[str, ...]:
 
         return DNS_FEATURE_NAMES
     raise ValueError(f"detector {detector!r} has no two-component feature list")
+
+
+def ml_only_features(detector: str) -> tuple[str, ...]:
+    """Behavior-only feature list of the rule-free ``zeek-ml-v1`` contract.
+
+    ``l0_*`` (Zeek notices/Suricata alerts/heuristic score) and features that
+    copied fixed rule predicates are excluded: only behaviour counters/ratios,
+    long-window aggregates and the detector's entity window remain.
+    """
+
+    if detector == "D1":
+        from ndr.features.conn import FEATURE_NAMES
+
+        return tuple(FEATURE_NAMES)
+    if detector not in _ML_ONLY_EXCLUDED_FEATURES:
+        raise ValueError(
+            f"detector {detector!r} has no {ML_ONLY_CONTRACT} feature contract"
+        )
+    excluded = _ML_ONLY_EXCLUDED_FEATURES[detector]
+    return tuple(
+        name
+        for name in detector_features(detector)
+        if not name.startswith("l0_") and name not in excluded
+    )
+
+
+def restrict_snapshot_features(
+    snapshots: Sequence[FeatureSnapshot], features: Sequence[str]
+) -> list[FeatureSnapshot]:
+    """Return snapshots carrying only the contract's declared features."""
+
+    names = list(features)
+    restricted: list[FeatureSnapshot] = []
+    for snapshot in snapshots:
+        missing = [name for name in names if name not in snapshot.features]
+        if missing:
+            raise ValueError(
+                f"snapshot {snapshot.snapshot_id} is missing feature(s) "
+                f"{missing} required by the {ML_ONLY_CONTRACT} contract"
+            )
+        restricted.append(
+            snapshot.model_copy(
+                update={
+                    "features": {
+                        name: float(snapshot.features[name]) for name in names
+                    }
+                }
+            )
+        )
+    return restricted
+
+
+def _require_ml_profile_version(profile, path: Path) -> None:
+    version = getattr(profile, "feature_set_version", None)
+    if version != ML_ONLY_CONTRACT:
+        raise ValueError(
+            f"{path}: reference profile feature_set_version {version!r} "
+            f"!= {ML_ONLY_CONTRACT!r}; refusing a profile from another contract"
+        )
+
+
+def _require_calibration_files(
+    model_dir: Path,
+    detector: str,
+    m: int,
+    levels: Sequence[str | None],
+) -> None:
+    for level in levels:
+        required = [iforest_filename(level), calibration_iforest_filename(level)]
+        if m == 2:
+            required.extend(
+                [
+                    supervised_filename(level),
+                    calibration_supervised_filename(level),
+                ]
+            )
+        for name in required:
+            path = model_dir / name
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(
+                    f"{model_dir}: missing or empty component artifact "
+                    f"{name} required for {detector} m={m}"
+                )
+
+
+def _ml_only_levels(metadata: ModelMetadata, detector: str) -> tuple[int, tuple[str | None, ...]]:
+    calibration = metadata.calibration
+    levels = component_levels(detector) or (None,)
+    raw_m = calibration.get("m")
+    if isinstance(raw_m, bool) or not isinstance(raw_m, (int, float)):
+        raise ValueError(
+            f"{detector}: {ML_ONLY_CONTRACT} calibration has no numeric m"
+        )
+    m = int(raw_m)
+    if m not in (1, 2) or float(raw_m) != float(m):
+        raise ValueError(f"{detector}: calibration m must be 1 or 2, got {raw_m!r}")
+    if detector == "D5":
+        level_info = calibration.get("levels")
+        if not isinstance(level_info, dict) or set(level_info) != set(levels):
+            raise ValueError(
+                f"D5 calibration levels must be {list(levels)}, got "
+                f"{sorted(level_info) if isinstance(level_info, dict) else level_info!r}"
+            )
+        for level in levels:
+            info = level_info[level]
+            if not isinstance(info, dict) or "alpha" not in info:
+                raise ValueError(f"D5 level {level!r} calibration has no alpha")
+    elif not isinstance(calibration.get("alpha"), (int, float)):
+        raise ValueError(f"{detector}: calibration has no alpha")
+    return m, levels
+
+
+def validate_ml_only(model_dir: Path, metadata: ModelMetadata) -> None:
+    """Validate a versioned, rule-free ``zeek-ml-v1`` model bundle.
+
+    Rejects unmarked legacy artifacts even when a caller stamped the marker:
+    the feature-contract version, exact feature list, scorer, per-level
+    calibration metadata, reference profile versions and the actual component
+    files must all agree with the new contract.
+    """
+
+    model_dir = Path(model_dir)
+    if metadata.training.get("ml_contract") != ML_ONLY_CONTRACT:
+        raise ValueError(
+            f"{model_dir}: training.ml_contract="
+            f"{metadata.training.get('ml_contract')!r} != {ML_ONLY_CONTRACT!r}"
+        )
+    try:
+        detector = detector_from_metadata(metadata)
+    except ValueError as exc:
+        raise ValueError(f"{model_dir}: {exc}") from exc
+    if detector not in ML_ONLY_DETECTORS:
+        raise ValueError(
+            f"{model_dir}: detector {detector!r} is not in {ML_ONLY_CONTRACT}"
+        )
+    recorded = metadata.training.get("detector")
+    if recorded is not None and recorded != detector:
+        raise ValueError(
+            f"{model_dir}: training.detector {recorded!r} != model_name's "
+            f"{detector!r}"
+        )
+    try:
+        model_detector = detector_for_model_name(metadata.model_name)
+    except ValueError:
+        model_detector = None
+    if model_detector is not None and model_detector != detector:
+        raise ValueError(
+            f"{model_dir}: model_name {metadata.model_name!r} is NOT "
+            f"{detector} ({model_detector})"
+        )
+    if metadata.feature_set_version != ML_ONLY_CONTRACT:
+        raise ValueError(
+            f"{model_dir}: feature_set_version "
+            f"{metadata.feature_set_version!r} != {ML_ONLY_CONTRACT!r}"
+        )
+    expected = list(ml_only_features(detector))
+    if list(metadata.features) != expected:
+        raise ValueError(
+            f"{model_dir}: feature list differs from the {ML_ONLY_CONTRACT} "
+            f"contract for {detector}"
+        )
+    if any(name.startswith("l0_") for name in metadata.features):
+        raise ValueError(f"{model_dir}: rule-log features are not allowed")
+
+    if detector == "D1":
+        if metadata.scorer != IFOREST_SCORER:
+            raise ValueError(
+                f"{model_dir}: D1 scorer {metadata.scorer!r} must be "
+                f"{IFOREST_SCORER!r}"
+            )
+        raw_m = metadata.calibration.get("m", 1.0)
+        if raw_m != 1 and raw_m != 1.0:
+            raise ValueError(f"{model_dir}: D1 calibration m must be 1")
+        for name in ("model.joblib", "baseline.json", "calibration.npz"):
+            path = model_dir / name
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f"{model_dir}: missing or empty artifact {name}")
+        from ndr.features.baseline import load_profile
+
+        _require_ml_profile_version(
+            load_profile(model_dir / "baseline.json"),
+            model_dir / "baseline.json",
+        )
+        return
+
+    m, levels = _ml_only_levels(metadata, detector)
+    valid_scorers = (TWO_COMPONENT_SCORER,) if m == 2 else (
+        TWO_COMPONENT_SCORER,
+        IFOREST_SCORER,
+    )
+    if metadata.scorer not in valid_scorers:
+        raise ValueError(
+            f"{model_dir}: scorer {metadata.scorer!r} does not match "
+            f"calibration m={m}; expected one of {list(valid_scorers)}"
+        )
+    _require_calibration_files(model_dir, detector, m, levels)
+    if not (0.0 < float(metadata.threshold) <= 1.0):
+        raise ValueError(f"{model_dir}: threshold must be in (0, 1]")
+
+    if detector in ("D2", "D3", "D5"):
+        profile_path = model_dir / "baseline.json"
+        if not profile_path.is_file():
+            raise ValueError(f"{model_dir}: missing baseline.json")
+        if detector == "D3":
+            from ndr.features.brute import load_brute_profile
+
+            _require_ml_profile_version(
+                load_brute_profile(profile_path), profile_path
+            )
+        else:
+            from ndr.features.baseline import load_profile
+
+            _require_ml_profile_version(
+                load_profile(profile_path), profile_path
+            )
+        if detector == "D5":
+            from ndr.features.baseline import load_profile
+
+            popular_path = model_dir / "popularity.json"
+            if popular_path.is_file():
+                _require_ml_profile_version(
+                    load_profile(popular_path), popular_path
+                )
+    elif detector == "D6":
+        from ndr.features.lateral import load_lateral_profile
+
+        profile_path = model_dir / "lateral_baseline.json"
+        if not profile_path.is_file():
+            raise ValueError(f"{model_dir}: missing lateral_baseline.json")
+        _require_ml_profile_version(
+            load_lateral_profile(profile_path), profile_path
+        )
+    elif detector == "D7":
+        from ndr.features.dns_baseline import load_dns_profile
+
+        profile_path = model_dir / "dns_baseline.json"
+        if not profile_path.is_file():
+            raise ValueError(f"{model_dir}: missing dns_baseline.json")
+        _require_ml_profile_version(load_dns_profile(profile_path), profile_path)
 
 
 def calibration_guard(detector: str, *, min_events: int | None = None):
@@ -268,7 +530,25 @@ def has_two_component(model_dir: Path) -> bool:
         model_dir / IFOREST_FILE
     ).is_file():
         return True
-    return any(model_dir.glob("supervised_*.joblib"))
+    if any(model_dir.glob("supervised_*.joblib")):
+        return True
+    # A rule-free m=1 Isolation-Forest fallback is owned by this scorer too.
+    metadata_path = model_dir / "metadata.json"
+    if metadata_path.is_file() and (
+        (model_dir / IFOREST_FILE).is_file()
+        or any(model_dir.glob("iforest_*.joblib"))
+    ):
+        try:
+            metadata = ModelMetadata.model_validate_json(
+                metadata_path.read_text(encoding="utf-8")
+            )
+        except Exception:
+            return False
+        if metadata.training.get("ml_contract") == ML_ONLY_CONTRACT and (
+            metadata.calibration.get("m") == 1
+        ):
+            return True
+    return False
 
 
 def refuse_two_component(
@@ -339,25 +619,44 @@ def score_two_component(
     *,
     level: str | None = None,
     budget: float | None = None,
+    iforest_only: bool = False,
 ) -> list[DetectionEvent]:
     """Score snapshots with one component pair of a persisted model dir.
 
     ``budget`` re-derives the level threshold from the stored benign
     calibrator at a different FP/day budget (the evaluation's matched-budget
     arm); the trained threshold is used when it is ``None``.
+
+    ``iforest_only`` scores the Isolation Forest component alone with an
+    independent ``m = 1`` conformal threshold. It is a diagnostic for
+    ``zeek-ml-v1`` bundles; a packaged deployment fallback selects m=1 through
+    its metadata (``calibration.m == 1``), never through a runtime heuristic.
     """
 
     model_dir = Path(model_dir)
     metadata = ModelMetadata.model_validate_json(
         (model_dir / "metadata.json").read_text(encoding="utf-8")
     )
-    if metadata.scorer != TWO_COMPONENT_SCORER:
-        raise ValueError(
-            f"{model_dir}: scorer {metadata.scorer!r} is not "
-            f"{TWO_COMPONENT_SCORER!r}"
-        )
-    detector = detector_from_metadata(metadata)
-    expected = list(detector_features(detector))
+    ml_only = metadata.training.get("ml_contract") == ML_ONLY_CONTRACT
+    if ml_only:
+        validate_ml_only(model_dir, metadata)
+        detector = detector_from_metadata(metadata)
+        expected = list(ml_only_features(detector))
+        m, _ = _ml_only_levels(metadata, detector)
+    else:
+        if iforest_only:
+            raise ValueError(
+                f"{model_dir}: iforest_only is only supported for "
+                f"{ML_ONLY_CONTRACT} bundles"
+            )
+        if metadata.scorer != TWO_COMPONENT_SCORER:
+            raise ValueError(
+                f"{model_dir}: scorer {metadata.scorer!r} is not "
+                f"{TWO_COMPONENT_SCORER!r}"
+            )
+        detector = detector_from_metadata(metadata)
+        expected = list(detector_features(detector))
+        m = COMPONENTS
     if list(metadata.features) != expected:
         raise ValueError(
             f"{model_dir}: feature list differs from {detector} "
@@ -376,39 +675,123 @@ def score_two_component(
     if not snapshots:
         return []
 
-    supervised = joblib.load(model_dir / supervised_filename(level))
-    iforest = joblib.load(model_dir / iforest_filename(level))
-    calibrator_supervised = BenignCalibrator.load(
-        model_dir / calibration_supervised_filename(level)
-    )
-    calibrator_iforest = BenignCalibrator.load(
-        model_dir / calibration_iforest_filename(level)
-    )
-
-    matrix = feature_matrix(snapshots, expected)
-    ids = [snapshot.snapshot_id for snapshot in snapshots]
-    p_combined, beyond = two_component_p_values(
-        calibrator_supervised,
-        calibrator_iforest,
-        supervised_raw_scores(supervised, matrix),
-        iforest_raw_scores(iforest, matrix),
-        ids,
-    )
-    threshold = (
-        _level_threshold(metadata, level)
-        if budget is None
-        else calibrator_supervised.threshold(
-            budget, components=COMPONENTS
+    if ml_only:
+        use_iforest_only = iforest_only or m == 1
+        if use_iforest_only:
+            iforest = joblib.load(model_dir / iforest_filename(level))
+            calibrator_iforest = BenignCalibrator.load(
+                model_dir / calibration_iforest_filename(level)
+            )
+            matrix = feature_matrix(snapshots, expected)
+            ids = [snapshot.snapshot_id for snapshot in snapshots]
+            p_values = calibrator_iforest.p_values(
+                iforest_raw_scores(iforest, matrix), ids
+            )
+            threshold = _level_threshold(metadata, level)
+            if budget is not None:
+                threshold = calibrator_iforest.threshold(
+                    budget, components=1
+                )
+            elif iforest_only and m == 2:
+                stored_budget = metadata.training.get("fp_budget_per_day")
+                if (
+                    isinstance(stored_budget, (int, float))
+                    and not isinstance(stored_budget, bool)
+                    and np.isfinite(stored_budget)
+                    and stored_budget > 0
+                ):
+                    threshold = calibrator_iforest.threshold(
+                        float(stored_budget), components=1
+                    )
+            rows = score_rows(
+                calibrator_iforest,
+                p_values,
+                threshold,
+                [True] * len(snapshots),
+            )
+            supervised = None
+            model_type = (
+                "anomaly"
+                if iforest_only and m == 2
+                else "classification"
+            )
+            model_name = (
+                f"{metadata.model_name}-iforest"
+                if iforest_only and m == 2
+                else metadata.model_name
+            )
+        else:
+            supervised = joblib.load(model_dir / supervised_filename(level))
+            iforest = joblib.load(model_dir / iforest_filename(level))
+            calibrator_supervised = BenignCalibrator.load(
+                model_dir / calibration_supervised_filename(level)
+            )
+            calibrator_iforest = BenignCalibrator.load(
+                model_dir / calibration_iforest_filename(level)
+            )
+            matrix = feature_matrix(snapshots, expected)
+            ids = [snapshot.snapshot_id for snapshot in snapshots]
+            p_combined, beyond = two_component_p_values(
+                calibrator_supervised,
+                calibrator_iforest,
+                supervised_raw_scores(supervised, matrix),
+                iforest_raw_scores(iforest, matrix),
+                ids,
+            )
+            threshold = (
+                _level_threshold(metadata, level)
+                if budget is None
+                else calibrator_supervised.threshold(
+                    budget, components=COMPONENTS
+                )
+            )
+            rows = score_rows(
+                calibrator_supervised,
+                p_combined,
+                threshold,
+                [True] * len(snapshots),
+                beyond,
+            )
+            model_type = "classification"
+            model_name = metadata.model_name
+    else:
+        supervised = joblib.load(model_dir / supervised_filename(level))
+        iforest = joblib.load(model_dir / iforest_filename(level))
+        calibrator_supervised = BenignCalibrator.load(
+            model_dir / calibration_supervised_filename(level)
         )
-    )
-    guard = event_guard(detector, min_events=metadata.training.get("min_events"))
-    rows = score_rows(
-        calibrator_supervised,
-        p_combined,
-        threshold,
-        [guard(snapshot.features) for snapshot in snapshots],
-        beyond,
-    )
+        calibrator_iforest = BenignCalibrator.load(
+            model_dir / calibration_iforest_filename(level)
+        )
+
+        matrix = feature_matrix(snapshots, expected)
+        ids = [snapshot.snapshot_id for snapshot in snapshots]
+        p_combined, beyond = two_component_p_values(
+            calibrator_supervised,
+            calibrator_iforest,
+            supervised_raw_scores(supervised, matrix),
+            iforest_raw_scores(iforest, matrix),
+            ids,
+        )
+        threshold = (
+            _level_threshold(metadata, level)
+            if budget is None
+            else calibrator_supervised.threshold(
+                budget, components=COMPONENTS
+            )
+        )
+        guard = event_guard(
+            detector, min_events=metadata.training.get("min_events")
+        )
+        rows = score_rows(
+            calibrator_supervised,
+            p_combined,
+            threshold,
+            [guard(snapshot.features) for snapshot in snapshots],
+            beyond,
+        )
+        model_type = "classification"
+        model_name = metadata.model_name
 
     rule_id, rule_name = _MODEL_RULES[detector]
     events: list[DetectionEvent] = []
@@ -420,14 +803,18 @@ def score_two_component(
                     id=rule_id, name=rule_name, version=metadata.version
                 ),
                 model=ModelInfo(
-                    name=metadata.model_name,
+                    name=model_name,
                     version=metadata.version,
-                    type="classification",
+                    type=model_type,
                 ),
                 score=row.score,
                 threshold=threshold,
                 is_alert=row.is_alert,
-                top_features=_top_features(supervised, snapshot, expected),
+                top_features=(
+                    _top_features(supervised, snapshot, expected)
+                    if supervised is not None
+                    else []
+                ),
                 entity=snapshot.entity,
                 window=snapshot.window,
                 uids=list(snapshot.context.get("uids", [])),
@@ -475,10 +862,54 @@ def snapshots_for_run(
         metadata = ModelMetadata.model_validate_json(
             (model_dir / "metadata.json").read_text(encoding="utf-8")
         )
+    ml_only = metadata.training.get("ml_contract") == ML_ONLY_CONTRACT
+    if ml_only:
+        if detector not in ML_ONLY_DETECTORS or detector == "D1":
+            raise ValueError(
+                f"detector {detector!r} has no {ML_ONLY_CONTRACT} snapshot builder"
+            )
+        if metadata.feature_set_version != ML_ONLY_CONTRACT:
+            raise ValueError(
+                f"{model_dir}: feature_set_version "
+                f"{metadata.feature_set_version!r} != {ML_ONLY_CONTRACT!r}"
+            )
+        expected_features = list(ml_only_features(detector))
+        if list(metadata.features) != expected_features:
+            raise ValueError(
+                f"{model_dir}: feature list differs from the {ML_ONLY_CONTRACT} "
+                f"contract for {detector}"
+            )
+        metadata = metadata.model_copy(
+            update={
+                "training": {
+                    **metadata.training,
+                    "min_events": 1,
+                    "window_seconds": int(
+                        metadata.training.get("window_seconds", 300)
+                    ),
+                    "levels": {
+                        level: {
+                            **info,
+                            "min_events": 1,
+                        }
+                        for level, info in (
+                            metadata.training.get("levels") or {}
+                        ).items()
+                        if isinstance(info, dict)
+                    }
+                    or metadata.training.get("levels"),
+                }
+            }
+        )
     from ndr.features.layer0 import Layer0Index
 
-    layer0 = Layer0Index.from_run_dir(run_dir)
+    layer0 = None if ml_only else Layer0Index.from_run_dir(run_dir)
     training = metadata.training
+
+    def _finish(snapshots: list[FeatureSnapshot]) -> list[FeatureSnapshot]:
+        if not ml_only:
+            return snapshots
+        return restrict_snapshot_features(snapshots, metadata.features)
 
     if detector == "D2":
         from ndr.features.baseline import load_profile
@@ -489,12 +920,19 @@ def snapshots_for_run(
         )
         from ndr.zeek import iter_conn_jsonl
 
-        return build_scan_snapshots(
-            iter_conn_jsonl(run_dir / "conn.jsonl"),
-            load_profile(model_dir / "baseline.json"),
-            min_events=int(training.get("min_events", SCAN_MIN_EVENTS)),
-            window_sec=int(training.get("window_seconds", SCAN_WINDOW_SECONDS)),
-            layer0=layer0,
+        profile = load_profile(model_dir / "baseline.json")
+        if ml_only:
+            _require_ml_profile_version(profile, model_dir / "baseline.json")
+        return _finish(
+            build_scan_snapshots(
+                iter_conn_jsonl(run_dir / "conn.jsonl"),
+                profile,
+                min_events=int(training.get("min_events", SCAN_MIN_EVENTS)),
+                window_sec=int(
+                    training.get("window_seconds", SCAN_WINDOW_SECONDS)
+                ),
+                layer0=layer0,
+            )
         )
 
     if detector == "D3":
@@ -506,12 +944,19 @@ def snapshots_for_run(
             load_brute_profile,
         )
 
-        return build_brute_snapshots(
-            load_auth_records(run_dir),
-            load_brute_profile(model_dir / "baseline.json"),
-            min_events=int(training.get("min_events", BRUTE_MIN_EVENTS)),
-            window_sec=int(training.get("window_seconds", BRUTE_WINDOW_SECONDS)),
-            layer0=layer0,
+        profile = load_brute_profile(model_dir / "baseline.json")
+        if ml_only:
+            _require_ml_profile_version(profile, model_dir / "baseline.json")
+        return _finish(
+            build_brute_snapshots(
+                load_auth_records(run_dir),
+                profile,
+                min_events=int(training.get("min_events", BRUTE_MIN_EVENTS)),
+                window_sec=int(
+                    training.get("window_seconds", BRUTE_WINDOW_SECONDS)
+                ),
+                layer0=layer0,
+            )
         )
 
     if detector == "D5":
@@ -534,20 +979,31 @@ def snapshots_for_run(
                 if popularity_path.is_file()
                 else None
             )
+        if ml_only:
+            _require_ml_profile_version(
+                load_profile(model_dir / "baseline.json"),
+                model_dir / "baseline.json",
+            )
+            if popularity_baseline is not None:
+                _require_ml_profile_version(
+                    popularity_baseline, model_dir / "popularity.json"
+                )
         level_info = training.get("levels", {}).get(level)
         if not isinstance(level_info, dict):
             raise ValueError(
                 f"{model_dir}: metadata has no D5 level {level!r}"
             )
-        return build_beacon_snapshots(
-            list(iter_conn_jsonl(run_dir / "conn.jsonl")),
-            load_profile(model_dir / "baseline.json"),
-            min_events=int(level_info.get("min_events", 8)),
-            window_sec=int(level_info["window_seconds"]),
-            hop_sec=int(level_info["hop_seconds"]),
-            level=level,
-            popularity_baseline=popularity_baseline,
-            layer0=layer0,
+        return _finish(
+            build_beacon_snapshots(
+                list(iter_conn_jsonl(run_dir / "conn.jsonl")),
+                load_profile(model_dir / "baseline.json"),
+                min_events=int(level_info.get("min_events", 8)),
+                window_sec=int(level_info["window_seconds"]),
+                hop_sec=int(level_info["hop_seconds"]),
+                level=level,
+                popularity_baseline=popularity_baseline,
+                layer0=layer0,
+            )
         )
 
     if detector == "D6":
@@ -559,14 +1015,21 @@ def snapshots_for_run(
             load_lateral_profile,
         )
 
-        return build_lateral_snapshots(
-            load_lateral_events(run_dir),
-            load_lateral_profile(model_dir / "lateral_baseline.json"),
-            min_events=int(training.get("min_events", LATERAL_MIN_EVENTS)),
-            window_sec=int(
-                training.get("window_seconds", LATERAL_WINDOW_SECONDS)
-            ),
-            layer0=layer0,
+        profile = load_lateral_profile(model_dir / "lateral_baseline.json")
+        if ml_only:
+            _require_ml_profile_version(
+                profile, model_dir / "lateral_baseline.json"
+            )
+        return _finish(
+            build_lateral_snapshots(
+                load_lateral_events(run_dir),
+                profile,
+                min_events=int(training.get("min_events", LATERAL_MIN_EVENTS)),
+                window_sec=int(
+                    training.get("window_seconds", LATERAL_WINDOW_SECONDS)
+                ),
+                layer0=layer0,
+            )
         )
 
     if detector == "D7":
@@ -578,16 +1041,25 @@ def snapshots_for_run(
         from ndr.features.dns_baseline import load_dns_profile
         from ndr.zeek import iter_dns_jsonl
 
+        profile = load_dns_profile(model_dir / "dns_baseline.json")
+        if ml_only:
+            _require_ml_profile_version(
+                profile, model_dir / "dns_baseline.json"
+            )
         resolvers: Collection[str] = tuple(
             str(host) for host in (training.get("resolvers") or ())
         )
-        return build_dns_snapshots(
-            list(iter_dns_jsonl(run_dir / "dns.jsonl")),
-            load_dns_profile(model_dir / "dns_baseline.json"),
-            min_events=int(training.get("min_events", DNS_MIN_EVENTS)),
-            window_sec=int(training.get("window_seconds", DNS_WINDOW_SECONDS)),
-            resolvers=resolvers,
-            layer0=layer0,
+        return _finish(
+            build_dns_snapshots(
+                list(iter_dns_jsonl(run_dir / "dns.jsonl")),
+                profile,
+                min_events=int(training.get("min_events", DNS_MIN_EVENTS)),
+                window_sec=int(
+                    training.get("window_seconds", DNS_WINDOW_SECONDS)
+                ),
+                resolvers=resolvers,
+                layer0=layer0,
+            )
         )
 
     raise ValueError(f"detector {detector!r} has no two-component snapshot builder")

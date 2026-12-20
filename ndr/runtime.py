@@ -79,6 +79,33 @@ def model_dirs_from_root(root: Path) -> dict[str, Path]:
     return dirs
 
 
+def _score_ml_only_d1(
+    input_dir: Path, model_dir: Path, metadata: ModelMetadata
+) -> list[DetectionEvent]:
+    import joblib
+
+    from ndr.anomaly.score import score_snapshots as score_d1_snapshots
+    from ndr.features.baseline import load_profile
+    from ndr.features.calibration import BenignCalibrator
+    from ndr.features.conn import build_snapshots
+    from ndr.zeek import iter_conn_jsonl
+
+    profile = load_profile(model_dir / "baseline.json")
+    pipeline = joblib.load(model_dir / "model.joblib")
+    calibrator = BenignCalibrator.load(model_dir / "calibration.npz")
+    events: list[DetectionEvent] = []
+    for _, conn_path in discover_runs(input_dir):
+        snapshots = build_snapshots(
+            iter_conn_jsonl(conn_path), profile, min_events=1
+        )
+        events.extend(
+            score_d1_snapshots(
+                snapshots, pipeline, metadata, profile, calibrator
+            )
+        )
+    return events
+
+
 def score_snapshots(
     detector: str,
     input_dir: Path,
@@ -91,14 +118,18 @@ def score_snapshots(
     levels); legacy dirs through the detector's ``score_*`` function. A dir
     whose metadata claims the two-component scorer without the component
     artifacts is refused instead of falling back to a stale lab threshold.
+    ``zeek-ml-v1`` bundles are validated through
+    :func:`ndr.two_component.validate_ml_only` and never touch rule logs.
     """
 
     from ndr.two_component import (
+        ML_ONLY_CONTRACT,
         TWO_COMPONENT_SCORER,
         detector_from_metadata,
         has_two_component,
         score_two_component,
         snapshots_for_run,
+        validate_ml_only,
     )
 
     input_dir = Path(input_dir)
@@ -106,6 +137,61 @@ def score_snapshots(
     metadata = ModelMetadata.model_validate_json(
         (model_dir / "metadata.json").read_text(encoding="utf-8")
     )
+    contract = metadata.training.get("ml_contract")
+    if contract is not None and contract != ML_ONLY_CONTRACT:
+        raise ValueError(
+            f"{model_dir}: unknown ml_contract {contract!r}; expected "
+            f"{ML_ONLY_CONTRACT!r}"
+        )
+    if contract == ML_ONLY_CONTRACT:
+        validate_ml_only(model_dir, metadata)
+        if detector_from_metadata(metadata) != detector:
+            raise ValueError(
+                f"{model_dir}: model {metadata.model_name!r} is not {detector}"
+            )
+        if detector == "D1":
+            events = _score_ml_only_d1(input_dir, model_dir, metadata)
+        else:
+            runs = discover_runs(input_dir, LAB_RUN_FILENAMES[detector])
+            events = []
+            if detector == "D5":
+                levels = metadata.calibration.get("levels", {})
+                if not isinstance(levels, dict) or not levels:
+                    raise ValueError(
+                        f"{model_dir}: D5 metadata has no level calibrators"
+                    )
+                for level in levels:
+                    snapshots = []
+                    for _, path in runs:
+                        snapshots.extend(
+                            snapshots_for_run(
+                                detector,
+                                model_dir,
+                                path.parent,
+                                metadata,
+                                level=level,
+                            )
+                        )
+                    events.extend(
+                        score_two_component(
+                            model_dir, snapshots, level=level
+                        )
+                    )
+            else:
+                snapshots = []
+                for _, path in runs:
+                    snapshots.extend(
+                        snapshots_for_run(
+                            detector, model_dir, path.parent, metadata
+                        )
+                    )
+                events = score_two_component(model_dir, snapshots)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as handle:
+            for event in events:
+                handle.write(event.model_dump_json() + "\n")
+        return events
+
     if not has_two_component(model_dir):
         if metadata.scorer == TWO_COMPONENT_SCORER:
             raise ValueError(
@@ -252,6 +338,33 @@ def run_infer(
     if emit_start is not None and emit_start >= emit_end:
         raise ValueError("emit_start must be before emit_end")
 
+    from ndr.two_component import ML_ONLY_CONTRACT
+
+    root_contracts: list[bool] = []
+    for key in model_dirs:
+        metadata_path = Path(model_dirs[key]) / "metadata.json"
+        if not metadata_path.is_file():
+            raise FileNotFoundError(metadata_path)
+        metadata = ModelMetadata.model_validate_json(
+            metadata_path.read_text(encoding="utf-8")
+        )
+        contract = metadata.training.get("ml_contract")
+        if contract is not None and contract != ML_ONLY_CONTRACT:
+            raise ValueError(
+                f"{metadata_path}: unknown ml_contract {contract!r}"
+            )
+        root_contracts.append(contract == ML_ONLY_CONTRACT)
+    if any(root_contracts) and not all(root_contracts):
+        raise ValueError(
+            "refusing a mixed legacy and zeek-ml-v1 model root"
+        )
+    ml_only = bool(root_contracts) and all(root_contracts)
+    if ml_only and export_elk:
+        raise ValueError(
+            "--export-elk is not supported for standalone zeek-ml-v1 batch "
+            "inference; ML alerts are analyst-only in the streaming sink"
+        )
+
     runs_dir = Path(runs_dir)
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -280,13 +393,20 @@ def run_infer(
             _write_detections(out_path, kept)
             events[detector] = kept
 
-    enrichment = load_enrichment(enrichment_path)
-    alerts = build_alerts(load_detections(detections_dir), enrichment)
-    write_alerts(alerts, workdir / "alerts.jsonl")
+    if ml_only:
+        from ndr.stream.ml_alerts import build_ml_alerts
 
-    exported = 0
-    if export_elk:
-        exported = export_alerts(alerts, ElkConfig.from_env())
+        alerts = build_ml_alerts(load_detections(detections_dir))
+        write_alerts(alerts, workdir / "alerts.jsonl")
+        exported = 0
+    else:
+        enrichment = load_enrichment(enrichment_path)
+        alerts = build_alerts(load_detections(detections_dir), enrichment)
+        write_alerts(alerts, workdir / "alerts.jsonl")
+
+        exported = 0
+        if export_elk:
+            exported = export_alerts(alerts, ElkConfig.from_env())
 
     counts = {detector: len(events[detector]) for detector in events}
     summary = {
@@ -300,6 +420,8 @@ def run_infer(
         "total_alerts": len(alerts),
         "exported_alerts": exported,
     }
+    if ml_only:
+        summary["ml_contract"] = ML_ONLY_CONTRACT
     (workdir / "summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
     )
