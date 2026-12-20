@@ -5,8 +5,7 @@
 #     -c /etc/filebeat/filebeat-ndr-ml.yml \
 #     --path.data /var/lib/filebeat-ndr-ml \
 #     --path.logs /var/log/filebeat-ndr-ml
-# Không dùng modules.d và không chạy ECS processor: worker cần trường Zeek gốc
-# (`ts`, `id.orig_h`, `note`, ...) và Suricata gốc để kết quả trùng với replay.
+# Giữ nguyên telemetry Zeek gốc, không gửi notice/intel hoặc Suricata.
 filebeat:
   # Registry riêng để không đụng pipeline Filebeat -> ES đang chạy.
   registry.path: /var/lib/filebeat-ndr-ml/registry
@@ -15,15 +14,15 @@ filebeat:
       id: ndr-zeek-raw
       enabled: true
       paths:
-        - /opt/zeek/logs/current/*.log
-      parsers:
-        - ndjson:
-            target: ""
-    - type: filestream
-      id: ndr-suricata-eve
-      enabled: true
-      paths:
-        - /var/log/suricata/eve.json
+        - /opt/zeek/logs/current/conn.log
+        - /opt/zeek/logs/current/dns.log
+        - /opt/zeek/logs/current/http.log
+        - /opt/zeek/logs/current/ssl.log
+        - /opt/zeek/logs/current/ssh.log
+        - /opt/zeek/logs/current/ftp.log
+        - /opt/zeek/logs/current/smb_mapping.log
+        - /opt/zeek/logs/current/smb_files.log
+        - /opt/zeek/logs/current/dce_rpc.log
       parsers:
         - ndjson:
             target: ""
@@ -31,16 +30,6 @@ filebeat:
 queue.disk:
   max_size: 2GB
   path: /var/lib/filebeat-ndr-ml/queue
-
-# Suricata ghi một dòng `stats` mỗi 8 s; worker không dùng và sẽ đếm nhầm.
-processors:
-  - drop_event:
-      when:
-        or:
-          - equals:
-              event_type: stats
-          - equals:
-              event.type: stats
 
 output:
   redis:

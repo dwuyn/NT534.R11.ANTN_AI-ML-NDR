@@ -576,6 +576,7 @@ def _config(model_root: Path, workdir: Path) -> StreamConfig:
         lateness_sec=120,
         horizon_sec=21600,
         workdir=workdir,
+        ml_only=False,
     )
 
 

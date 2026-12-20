@@ -7,12 +7,14 @@ import math
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from ndr.contracts import DetectionEvent, Entity, ModelInfo, Rarity, RuleInfo, Window
+from ndr.risk.engine import ANOMALY_RULE_ID
 from ndr.elk import ElkConfig
 from ndr.features.scan import SCAN_FEATURE_SET_VERSION
 from ndr.risk.engine import build_alerts
@@ -103,6 +105,38 @@ def test_load_models_accepts_a_target_root(tmp_path: Path) -> None:
     _write_checksums(root)
 
     assert load_models(root) == {"scan": root / "scan"}
+
+
+def test_ml_only_loader_rejects_legacy_target_bundle(tmp_path: Path) -> None:
+    root = tmp_path / "models"
+    _write_model(root)
+    _write_checksums(root)
+
+    with pytest.raises(ValueError, match="ML-only"):
+        load_models(root, ml_only=True)
+
+
+def test_ml_alerts_require_a_learned_crossing_and_group_replay() -> None:
+    from ndr.stream.ml_alerts import build_ml_alerts
+    from ndr.stream.sink import alert_doc
+
+    learned = _detection(1020).model_copy(
+        update={"model": ModelInfo(name="scan_learned", version="1.0", type="classification")}
+    )
+    # Neither an anomaly without a detector alert nor a legacy scorecard
+    # can create the analyst alert.
+    anomaly = learned.model_copy(
+        update={"rule": RuleInfo(id=ANOMALY_RULE_ID, name="Anomaly", version="1.0")}
+    )
+    assert build_ml_alerts([_detection(1020), anomaly]) == []
+    alert, = build_ml_alerts([learned, learned])
+    assert alert.count == 1
+    assert alert.evidence["detections"] == ["fs-1020"]
+    assert alert.alert_id == build_ml_alerts([learned])[0].alert_id
+    document = alert_doc(alert, ml_only=True)
+    assert document["event"]["module"] == "ndr-ml"
+    assert "ndr.risk" not in document
+    assert "response" not in document
 
 
 def test_stream_config_reads_toml_and_env_overrides(
@@ -232,6 +266,8 @@ class FakeSink:
         self.alerts: list = []
         self.heartbeats: list[dict] = []
         self.spool_pending = 0
+        self.history: list[dict] = []
+        self.history_failures = 0
         self.dead_letters = 0
         self.timeline = timeline
 
@@ -255,6 +291,15 @@ class FakeSink:
             self.timeline.append(("alert", [a.alert_id for a in alerts]))
         return len(alerts)
 
+    def index_history(self, events) -> bool:
+        if self.history_failures:
+            self.history_failures -= 1
+            return False
+        self.history.extend(events)
+        if self.timeline is not None:
+            self.timeline.append(("raw", [event["uid"] for event in events]))
+        return True
+
     def heartbeat(self, payload: dict) -> None:
         self.calls.append("heartbeat")
         self.heartbeats.append(payload)
@@ -271,6 +316,7 @@ def _config(tmp_path: Path, root: Path) -> StreamConfig:
         lateness_sec=120,
         horizon_sec=21600,
         workdir=tmp_path / "work",
+        ml_only=False,
     )
 
 
@@ -289,6 +335,50 @@ def _conn(ts: float, uid: str = "C1", *, duration: float | None = None) -> dict:
     if duration is not None:
         event["duration"] = duration
     return event
+
+
+def test_ml_restart_keeps_evidence_and_never_warms_up_from_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "models"
+    model = _write_model(root)
+    monkeypatch.setattr("ndr.stream.worker.load_models", lambda *a, **kw: {"scan": model})
+    monkeypatch.setattr("ndr.stream.worker._SCORING_BACKOFF_SEC", 0)
+    config = replace(_config(tmp_path, root), ml_only=True)
+    base = math.floor(time.time() / 900) * 900
+    model_info = ModelInfo(name="scan_learned", version="1.0", type="classification")
+
+    def stream(end: float, tag: str, *, inject_rule: bool) -> FakeSink:
+        event = _detection(end).model_copy(update={"model": model_info})
+        monkeypatch.setattr("ndr.stream.worker.score_snapshots", lambda *a: [event])
+        records = [_conn(end - 1, tag)]
+        if inject_rule:
+            records.append({"ts": end + 3600, "note": "NDR::Port_Scan", "src": "10.0.0.1"})
+        records.append(_conn(end + 181, f"{tag}-later"))
+        timeline: list = []
+        stop = threading.Event()
+        fake = FakeSink(timeline)
+        fake.history_failures = 1
+        client = FakeRedis([json.dumps(record) for record in records], stop, timeline)
+        run_worker(config, stop=stop, client=client, sink=fake, rebuild=lambda _: ([], True, 0))
+        assert {record["uid"] for record in fake.history} == {tag, f"{tag}-later"}
+        assert next(
+            i for i, item in enumerate(timeline) if item[0] == "raw" and tag in item[1]
+        ) < next(
+            i for i, item in enumerate(timeline)
+            if item[0] == "lrem" and json.loads(item[1]).get("uid") == tag
+        )
+        return fake
+
+    before = stream(base + 60, "first", inject_rule=True).alerts[-1]
+    after = stream(base + 240, "second", inject_rule=False).alerts[-1]
+    assert after.alert_id == before.alert_id
+    assert after.first_seen == before.first_seen
+    assert after.count == 2
+    assert set(after.evidence["detections"]) == {
+        f"fs-{int(base + 60)}",
+        f"fs-{int(base + 240)}",
+    }
 
 
 def test_worker_consumes_batches_and_acknowledges_entries(

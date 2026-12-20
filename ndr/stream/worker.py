@@ -68,10 +68,12 @@ from ndr.runtime import (
     model_dirs_from_root,
     score_snapshots,
 )
+from ndr.stream.ml_alerts import ALERT_BUCKET_SECONDS, build_ml_alerts
 from ndr.stream.sink import (
     ALERTS_INDEX,
     DETECTIONS_INDEX,
     HEALTH_INDEX,
+    RAW_HISTORY_INDEX,
     ElasticSink,
 )
 from ndr.stream.window import RollingState, batch_events, rebuild_from_events
@@ -136,6 +138,8 @@ LOG_FILES: tuple[str, ...] = (
     "other",
 )
 
+_ML_FAMILIES = frozenset(LOG_FILES) - {"files", "notice", "eve", "intel", "other"}
+
 _ALERT_RETENTION_SEC = 2 * RISK_WINDOW_SECONDS
 _HEARTBEAT_SEC = 60.0
 _BLOCK_TIMEOUT_SEC = 1.0
@@ -173,6 +177,7 @@ class StreamConfig:
     detections_index: str = DETECTIONS_INDEX
     alerts_index: str = ALERTS_INDEX
     health_index: str = HEALTH_INDEX
+    ml_only: bool = True
 
     @classmethod
     def load(cls, path: Path) -> StreamConfig:
@@ -293,7 +298,7 @@ def _calibration_source(metadata: ModelMetadata) -> str | None:
     return str(source) if source is not None else None
 
 
-def load_models(model_root: Path) -> dict[str, Path]:
+def load_models(model_root: Path, *, ml_only: bool = False) -> dict[str, Path]:
     """Validate a deployment model root and return its detector directories.
 
     The verification order is fixed by the deployment contract: the root must
@@ -328,17 +333,27 @@ def load_models(model_root: Path) -> dict[str, Path]:
             )
         except Exception as exc:
             raise ValueError(f"{key}: cannot read metadata.json: {exc}") from exc
-        expected = DETECTOR_FEATURE_VERSIONS[key]
-        if metadata.feature_set_version != expected:
+        if ml_only:
+            from ndr.two_component import detector_from_metadata, validate_ml_only
+
+            try:
+                validate_ml_only(directory, metadata)
+            except ValueError as exc:
+                raise ValueError(f"{key}: ML-only bundle rejected: {exc}") from exc
+            if DETECTOR_MODELS.get(detector_from_metadata(metadata)) != key:
+                raise ValueError(f"{key}: ML-only detector does not match directory")
+        elif metadata.feature_set_version != DETECTOR_FEATURE_VERSIONS[key]:
             raise ValueError(
                 f"{key}: feature_set_version {metadata.feature_set_version} "
-                f"!= {expected}"
+                f"!= {DETECTOR_FEATURE_VERSIONS[key]}"
             )
         source = _calibration_source(metadata)
         if source != "target":
             raise ValueError(
                 f"{key}: calibration_source {source!r} != 'target'"
             )
+        if ml_only and metadata.stage != "production":
+            raise ValueError(f"{key}: ML-only candidate has not been promoted")
     return dirs
 
 
@@ -659,7 +674,7 @@ class _StreamProcessor:
         self._detector_scored: dict[str, float | None] = {
             detector: None for detector in DETECTOR_KEYS
         }
-        self.model_versions = _model_versions(self.model_dirs)
+        self.model_metadata = _model_metadata(self.model_dirs)
 
     # -- counters -------------------------------------------------------
 
@@ -686,7 +701,7 @@ class _StreamProcessor:
         """
 
         self.state = rebuild_from_events(
-            events,
+            (event for event in events if self._accepts_family(event)),
             now=now,
             horizon_sec=self.config.horizon_sec,
             lateness_sec=self.config.lateness_sec,
@@ -719,8 +734,15 @@ class _StreamProcessor:
             detector: boundary for detector in DETECTOR_KEYS
         }
 
+    def _accepts_family(self, event: Mapping[str, Any]) -> bool:
+        return not self.config.ml_only or log_type_of(event) in _ML_FAMILIES
+
     def ingest(self, event: dict[str, Any]) -> str:
         """Batch one normalised arrival and return what happened to it."""
+
+        if not self._accepts_family(event):
+            self.skipped_unconsumed += 1
+            return _INGEST_SKIPPED
 
         ts = float(event["ts"])
         duration = _conn_duration(event)
@@ -793,6 +815,8 @@ class _StreamProcessor:
 
         scored: list[DetectionEvent] = []
         for raw in events:
+            if not self._accepts_family(raw):
+                continue
             self.ingest(normalize_event(dict(raw)))
             while self.has_pending_scores:
                 scored.extend(self.drain_one())
@@ -914,8 +938,8 @@ def detection_level(event: DetectionEvent) -> str | None:
     return _BEACON_LEVEL_BY_WINDOW.get(event.window.size_sec)
 
 
-def _model_versions(model_dirs: Mapping[str, Path]) -> dict[str, str]:
-    versions: dict[str, str] = {}
+def _model_metadata(model_dirs: Mapping[str, Path]) -> dict[str, ModelMetadata]:
+    models: dict[str, ModelMetadata] = {}
     for key, directory in model_dirs.items():
         try:
             metadata = ModelMetadata.model_validate_json(
@@ -923,8 +947,8 @@ def _model_versions(model_dirs: Mapping[str, Path]) -> dict[str, str]:
             )
         except Exception:
             continue
-        versions[key] = metadata.version
-    return versions
+        models[key] = metadata
+    return models
 
 
 def score_stream(
@@ -942,7 +966,7 @@ def score_stream(
     """
 
     models = (
-        load_models(config.model_root)
+        load_models(config.model_root, ml_only=config.ml_only)
         if model_dirs is None
         else dict(model_dirs)
     )
@@ -1329,7 +1353,8 @@ def _rebuild_events(
     try:
         body = post_json(
             config.es,
-            "filebeat-*,logs-zeek.*/_pit?keep_alive=1m",
+            f"{RAW_HISTORY_INDEX}/_pit?keep_alive=1m"
+            if config.ml_only else "filebeat-*,logs-zeek.*/_pit?keep_alive=1m",
             b"",
         )
         pit = json.loads(body).get("id")
@@ -1411,11 +1436,14 @@ def _rebuild_events(
                     skipped_shape += 1
                     continue
                 try:
-                    event = normalize_event(dict(source))
-                except ValueError:
+                    raw = json.loads(source["record"]) if config.ml_only else dict(source)
+                    event = normalize_event(raw)
+                except (KeyError, TypeError, ValueError):
                     page_failed += 1
                     page_consumed += 1
                     skipped_shape += 1
+                    continue
+                if config.ml_only and log_type_of(event) not in _ML_FAMILIES:
                     continue
                 shape = _classify_shape(event)
                 if shape == _SHAPE_MALFORMED:
@@ -1500,7 +1528,16 @@ def _heartbeat(
         "detections": processor.detections,
         "spool_pending": sink.spool_pending,
         "dead_letters": sink.dead_letters,
-        "model_versions": dict(processor.model_versions),
+        "model_versions": {
+            key: metadata.version for key, metadata in processor.model_metadata.items()
+        },
+        "model_contract": "zeek-ml-v1" if processor.config.ml_only else "legacy",
+        "missing_detectors": [
+            detector
+            for detector in DETECTOR_KEYS
+            if (not processor.config.ml_only or detector != "D4")
+            and DETECTOR_MODELS[detector] not in processor.model_dirs
+        ],
         "rebuilt_events": rebuilt_events,
         "rebuild_ok": rebuild_ok,
         "rebuild_skipped_shape": rebuild_skipped_shape,
@@ -1511,8 +1548,26 @@ def _heartbeat(
         logger.warning("heartbeat failed: %s", exc)
 
 
+def _load_recent_alerts(path: Path) -> deque[DetectionEvent]:
+    if not path.is_file():
+        return deque()
+    with path.open(encoding="utf-8") as handle:
+        return deque(DetectionEvent.model_validate_json(line) for line in handle)
+
+
+def _save_recent_alerts(path: Path, recent: deque[DetectionEvent]) -> None:
+    temp = path.with_suffix(".tmp")
+    unique = {(event.rule.id, event.snapshot_id): event for event in recent}
+    with temp.open("w", encoding="utf-8") as handle:
+        for event in unique.values():
+            handle.write(event.model_dump_json() + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    temp.replace(path)
+
+
 def _trim_alerts(
-    recent: deque[DetectionEvent], *, latest: float | None
+    recent: deque[DetectionEvent], *, latest: float | None, whole_buckets: bool = False
 ) -> None:
     """Drop detections and rule seeds too old to join a future group.
 
@@ -1523,6 +1578,8 @@ def _trim_alerts(
     if latest is None or not recent:
         return
     cutoff = latest - _ALERT_RETENTION_SEC
+    if whole_buckets:
+        cutoff = math.floor(cutoff / ALERT_BUCKET_SECONDS) * ALERT_BUCKET_SECONDS
     kept = [
         event
         for event in recent
@@ -1553,19 +1610,32 @@ def run_worker(
     and back off; an Elasticsearch failure spools and ingestion continues.
     """
 
+    if config.ml_only:
+        indexes = {config.detections_index, config.alerts_index, config.health_index}
+        if len(indexes) != 3 or any(
+            not index.startswith("ndr-ml-")
+            or index in {"ndr-ml-triage", RAW_HISTORY_INDEX}
+            for index in indexes
+        ):
+            raise ValueError("ML-only worker requires distinct analyst-only ndr-ml-* indexes")
     stop = stop or threading.Event()
     started = time.time()
-    model_dirs = load_models(config.model_root)
+    model_dirs = load_models(config.model_root, ml_only=config.ml_only)
     workdir = Path(config.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
+    processor = _StreamProcessor(config, model_dirs)
     sink = sink or ElasticSink(
         config.es,
         workdir / "spool",
         detections_index=config.detections_index,
         alerts_index=config.alerts_index,
         health_index=config.health_index,
+        ml_only=config.ml_only,
+        feature_versions={
+            model.model_name: model.feature_set_version
+            for model in processor.model_metadata.values()
+        } if config.ml_only else None,
     )
-    processor = _StreamProcessor(config, model_dirs)
     owned_client = client is None
     connection = client if client is not None else _redis_from_url(config.redis_url)
 
@@ -1617,12 +1687,19 @@ def run_worker(
             return True
 
     last_heartbeat = 0.0
-    recent: deque[DetectionEvent] = deque()
+    alert_history_path = workdir / "ml-alert-history.json"
+    recent: deque[DetectionEvent] = (
+        _load_recent_alerts(alert_history_path) if config.ml_only else deque()
+    )
     rule_seeds: deque[DetectionEvent] = deque()
     identity = _AlertIdentity()
     acks: list[tuple[float, str | bytes]] = []
+    history: list[tuple[float, dict[str, Any]]] = []
+    history_blocked = False
 
     def remember_rule(event: Mapping[str, Any]) -> None:
+        if config.ml_only:
+            return
         seed = _rule_seed_from_event(event)
         if seed is not None:
             rule_seeds.append(seed)
@@ -1659,9 +1736,19 @@ def run_worker(
         except (RedisError, OSError) as exc:
             logger.warning("LREM failed for a processed entry: %s", exc)
 
-    def ack_through(limit: float) -> None:
+    def ack_through(limit: float | None) -> bool:
+        nonlocal history_blocked
         if limit is None:
-            return
+            return True
+        if history:
+            ready = [event for close, event in history if close <= limit]
+            if ready and not sink.index_history(ready):
+                # Keep the raw entries in Redis, not in an unbounded ES spool.
+                history_blocked = True
+                return False
+            if ready:
+                history[:] = [(close, event) for close, event in history if close > limit]
+        history_blocked = False
         remaining: list[tuple[float, str | bytes]] = []
         for entry_end, value in acks:
             if entry_end <= limit:
@@ -1673,6 +1760,7 @@ def run_worker(
             else:
                 remaining.append((entry_end, value))
         acks[:] = remaining
+        return True
 
     def write(detections: Sequence[DetectionEvent]) -> None:
         if not detections:
@@ -1683,19 +1771,32 @@ def run_worker(
             by_level.setdefault(detection_level(event), []).append(event)
         for level, events in by_level.items():
             sink.index_detections(events, level=level)
-        recent.extend(detections)
-        _trim_alerts(recent, latest=processor.max_ts_seen)
-        _trim_alerts(rule_seeds, latest=processor.max_ts_seen)
-        alerts = identity.stabilize(
-            build_alerts(list(recent), rule_alerts=list(rule_seeds)),
-            now=processor.max_ts_seen,
+        new_alerts = [event for event in detections if event.is_alert]
+        if config.ml_only and not new_alerts:
+            return
+        recent.extend(new_alerts)
+        _trim_alerts(
+            recent, latest=processor.max_ts_seen, whole_buckets=config.ml_only
         )
+        if config.ml_only:
+            # Persist evidence before publishing so the deterministic id
+            # cannot be replaced by only post-restart hits.
+            _save_recent_alerts(alert_history_path, recent)
+            alerts = build_ml_alerts(list(recent))
+        else:
+            _trim_alerts(rule_seeds, latest=processor.max_ts_seen)
+            alerts = identity.stabilize(
+                build_alerts(list(recent), rule_alerts=list(rule_seeds)),
+                now=processor.max_ts_seen,
+            )
         if alerts:
             sink.index_alerts(alerts)
 
     def pump() -> bool:
         """Score and write every queued batch; ``False`` means retry later."""
 
+        if history_blocked and not ack_through(processor.scored_through):
+            return False
         while processor.has_pending_scores:
             try:
                 detections = processor.drain_one()
@@ -1707,7 +1808,8 @@ def run_worker(
                 )
                 return False
             write(detections)
-            ack_through(processor.scored_through)
+            if not ack_through(processor.scored_through):
+                return False
         return True
 
     def consume(value: str | bytes) -> None:
@@ -1720,7 +1822,10 @@ def run_worker(
             logger.warning("dropping invalid queue entry: %s", exc)
             discard(value)
             return
-        shape = _classify_shape(event)
+        shape = (
+            _classify_shape(event)
+            if processor._accepts_family(event) else _SHAPE_UNCONSUMED
+        )
         if shape != _SHAPE_VALID:
             # Unconsumed logs (other Zeek families, non-alert eve flows) are
             # ordinary traffic: drop them quietly, counting them for health.
@@ -1740,7 +1845,10 @@ def run_worker(
         if status != _INGEST_LATE and status != _INGEST_SKIPPED:
             remember_rule(event)
         if status == _INGEST_BATCH:
-            acks.append((bucket_end(event["ts"]), value))
+            close = bucket_end(event["ts"])
+            if config.ml_only:
+                history.append((close, event))
+            acks.append((close, value))
             if not pump():
                 stop.wait(_SCORING_BACKOFF_SEC)
         elif status == _INGEST_LATE:
@@ -1748,10 +1856,19 @@ def run_worker(
             # already includes it.
             discard(value)
         else:
+            if config.ml_only and status == _INGEST_FEATURE:
+                close = bucket_end(processor.max_ts_seen or float(event["ts"]))
+                history.append((close, event))
+                acks.append((close, value))
+                return
             # Rebuilt duplicate or a long-connection feature-only arrival:
             # handled, no future batch depends on it.
             discard(value)
 
+    if config.ml_only and recent:
+        _trim_alerts(recent, latest=time.time(), whole_buckets=True)
+        if recent:
+            sink.index_alerts(build_ml_alerts(list(recent)))
     heartbeat(time.time(), force=True)
     scan_processing_list()
 
@@ -1759,7 +1876,7 @@ def run_worker(
         while not stop.is_set():
             if max_batches is not None and processor.batches >= max_batches:
                 break
-            if processor.has_pending_scores and not pump():
+            if (processor.has_pending_scores or history_blocked) and not pump():
                 heartbeat(time.time())
                 stop.wait(_SCORING_BACKOFF_SEC)
                 continue

@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 DETECTIONS_INDEX = "ndr-ml-detections"
 ALERTS_INDEX = "ndr-ml-alerts"
 HEALTH_INDEX = "ndr-ml-health"
+RAW_HISTORY_INDEX = "ndr-ml-raw"
 
 _BULK_PATH = "_bulk?refresh=true"
 
@@ -61,7 +62,7 @@ def _json_timestamp(value: datetime) -> str:
 
 
 def alert_doc(
-    alert: AlertEvent, *, ingested: str | None = None
+    alert: AlertEvent, *, ingested: str | None = None, ml_only: bool = False
 ) -> dict[str, Any]:
     """Map a fused alert to the ECS-ish document ``ndr-response`` consumes.
 
@@ -85,7 +86,7 @@ def alert_doc(
         "event": {
             "kind": "alert",
             "dataset": "ndr.alerts",
-            "module": "ndr-risk",
+            "module": "ndr-ml" if ml_only else "ndr-risk",
             "category": ["network", "intrusion_detection"],
             # Ingestion time, not event time: a spool replay or a backlog
             # window inserted long after ``@timestamp`` must still be seen by
@@ -116,6 +117,10 @@ def alert_doc(
             "approval_required": alert.response.approval_required,
         },
     }
+    if ml_only:
+        # No score/response fields used by the old Kibana auto-response rule.
+        del document["ndr.risk"], document["response"]
+        document["ndr.confidence"] = alert.confidence
     if alert.scenario is not None:
         document["ndr.scenario"] = alert.scenario
 
@@ -239,12 +244,16 @@ class ElasticSink:
         detections_index: str = DETECTIONS_INDEX,
         alerts_index: str = ALERTS_INDEX,
         health_index: str = HEALTH_INDEX,
+        ml_only: bool = False,
+        feature_versions: Mapping[str, str] | None = None,
     ) -> None:
         self.config = config
         self.spool_dir = Path(spool_dir)
         self.detections_index = detections_index
         self.alerts_index = alerts_index
         self.health_index = health_index
+        self.ml_only = ml_only
+        self.feature_versions = feature_versions or {}
         self._alert_state_path = (
             self.spool_dir.parent / _ALERT_STATE_FILE
         )
@@ -270,6 +279,9 @@ class ElasticSink:
             document = _document(event)
             if level is not None:
                 document["ndr.level"] = level
+            feature_version = self.feature_versions.get(event.model.name)
+            if feature_version is not None:
+                document["ndr.feature_set_version"] = feature_version
             entries.append(
                 (
                     self._action(
@@ -279,6 +291,27 @@ class ElasticSink:
                 )
             )
         return self._index(entries)
+
+    def index_history(self, events: Sequence[Mapping[str, Any]]) -> bool:
+        """Persist warm-up records; Redis retains their backlog on any failure."""
+        entries: list[Entry] = []
+        for event in events:
+            record = json.dumps(event, sort_keys=True, separators=(",", ":"))
+            document = {
+                "@timestamp": _json_timestamp(
+                    datetime.fromtimestamp(float(event["ts"]), tz=timezone.utc)
+                ),
+                "record": record,
+            }
+            entries.append((
+                self._action(RAW_HISTORY_INDEX, hashlib.sha256(record.encode()).hexdigest()),
+                document,
+            ))
+        accepted, _, permanent = self._post_bulk(entries)
+        if permanent:
+            logger.error("%s rejected %d raw records; leaving entries in Redis",
+                         RAW_HISTORY_INDEX, len(permanent))
+        return accepted == len(entries)
 
     def index_alerts(self, alerts: Sequence[AlertEvent]) -> int:
         """Write changed alerts, pinning ``event.ingested`` against rewrite churn.
@@ -311,11 +344,13 @@ class ElasticSink:
                     "level": None,
                 }
             fingerprint = _alert_fingerprint(alert)
+            if self.ml_only:
+                fingerprint += json.dumps(alert.evidence, sort_keys=True)
             if record.get("fingerprint") == fingerprint:
                 continue
             ingested = record["ingested"]
             ingested_ts = record.get("ingested_ts")
-            if _alert_escalates(record, alert):
+            if self.ml_only or _alert_escalates(record, alert):
                 ingested = stamp
                 ingested_ts = time.time()
             updates[alert.alert_id] = {
@@ -328,7 +363,7 @@ class ElasticSink:
             entries.append(
                 (
                     self._action(self.alerts_index, alert.alert_id),
-                    alert_doc(alert, ingested=ingested),
+                    alert_doc(alert, ingested=ingested, ml_only=self.ml_only),
                 )
             )
         accepted = self._index(entries)
@@ -413,6 +448,11 @@ class ElasticSink:
             if not entries:
                 path.unlink(missing_ok=True)
                 continue
+            if self.ml_only:
+                stamp = _json_timestamp(datetime.now(timezone.utc))
+                for action, document in entries:
+                    if action["index"]["_index"] == self.alerts_index:
+                        document["event"]["ingested"] = stamp
             accepted, retryable, permanent = self._post_bulk(entries)
             accepted_total += accepted
             if permanent:
@@ -428,6 +468,10 @@ class ElasticSink:
 
     def _index(self, entries: Sequence[Entry]) -> int:
         if not entries:
+            return 0
+        if self.ml_only and next(self.spool_dir.glob("*.jsonl"), None) is not None:
+            # Preserve evidence revisions and send older writes before newer ones.
+            self._spool(entries)
             return 0
         accepted, retryable, permanent = self._post_bulk(entries)
         if permanent:

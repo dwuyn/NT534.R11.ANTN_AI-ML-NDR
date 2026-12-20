@@ -1,6 +1,6 @@
 # Runbook: NDR ML tren VMware (ML VM 192.168.230.133)
 
-> **Goi lab-v3 cu.** Cac buoc ben duoi khong trien khai [thiet ke ba lop](../../docs/superpowers/specs/2026-12-21-ndr-three-layer-design.md). Khong dung model, rule Kibana hay policy response cua goi nay de cutover sang kien truc moi.
+> **Goi lab-v3 cu.** Cac buoc ben duoi khong trien khai [thiet ke ba lop](../../docs/superpowers/specs/2026-12-21-ndr-three-layer-design.md). Dung [handoff ML-only](./ml-only-handoff.md) thay vi model, rule Kibana va response policy cua goi nay.
 
 Tai lieu nay huong dan trien khai goi `deploy/vmware/` cho phia teammate:
 Filebeat thu hai -> Redis `ndr:raw` -> worker `ndr stream` -> Elasticsearch,

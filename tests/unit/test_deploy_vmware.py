@@ -54,9 +54,6 @@ def test_filebeat_second_instance_targets_redis():
     # Default topology: Filebeat runs on the ML VM beside Redis.
     assert config["output"]["redis"]["hosts"] == ["127.0.0.1:6379"]
     assert config["filebeat"]["registry.path"].startswith("/var/lib/filebeat-ndr-ml")
-    assert set(config["filebeat"]["inputs"][0]["paths"]) == {
-        "/opt/zeek/logs/current/*.log"
-    }
 
 
 def test_filebeat_is_an_isolated_raw_instance():
@@ -69,12 +66,14 @@ def test_filebeat_is_an_isolated_raw_instance():
     assert config["logging.files"]["path"] == "/var/log/filebeat-ndr-ml"
 
     inputs = config["filebeat"]["inputs"]
-    # Raw Zeek/Suricata fields stay at the document root so the worker's
-    # normalizer sees what replay sees.
+    # Only the protocol logs used by the scorer are eligible for the queue.
     assert all(i["parsers"] == [{"ndjson": {"target": ""}}] for i in inputs)
     assert {p for i in inputs for p in i["paths"]} == {
-        "/opt/zeek/logs/current/*.log",
-        "/var/log/suricata/eve.json",
+        f"/opt/zeek/logs/current/{family}.log"
+        for family in (
+            "conn", "dns", "http", "ssl", "ssh", "ftp", "smb_mapping",
+            "smb_files", "dce_rpc",
+        )
     }
 
 

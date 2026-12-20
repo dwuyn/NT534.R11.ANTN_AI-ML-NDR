@@ -803,6 +803,19 @@ def _cmd_labgen_replay(args: argparse.Namespace) -> int:
 
 
 def _cmd_lab_eval(args: argparse.Namespace) -> int:
+    if args.ml_only:
+        from ndr.eval_ml_only import evaluate_ml_only
+
+        if args.compare or args.match_budget or args.enrichment is not None:
+            raise ValueError("--ml-only uses its own diagnostic comparison")
+        if args.splits is None:
+            raise ValueError("--ml-only requires an explicit --splits manifest")
+        out = Path(args.out) if args.out else Path(args.workdir) / "ml-only-eval.json"
+        result = evaluate_ml_only(
+            Path(args.runs), Path(args.splits), Path(args.models), out
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
     if args.compare:
         out = Path(args.out) if args.out else Path(args.workdir) / "eval.json"
         result = evaluate_lab(
@@ -846,6 +859,7 @@ def _cmd_lab_train(args: argparse.Namespace) -> int:
         out_dir=Path(args.out),
         seed=args.seed,
         resolvers=tuple(args.resolvers),
+        ml_only=args.ml_only,
     )
     print(json.dumps(manifest, indent=2, sort_keys=True))
     return 0
@@ -1568,6 +1582,10 @@ def _build_parser() -> argparse.ArgumentParser:
     lab_train.add_argument("--out", default="models-lab")
     lab_train.add_argument("--seed", type=int, default=42)
     lab_train.add_argument(
+        "--ml-only", action="store_true",
+        help="train rule-independent, versioned Zeek-only ML candidates",
+    )
+    lab_train.add_argument(
         "--resolvers",
         nargs="*",
         default=sorted(LAB_RESOLVERS),
@@ -1593,6 +1611,10 @@ def _build_parser() -> argparse.ArgumentParser:
     lab_eval.add_argument("--models", default="models-lab")
     lab_eval.add_argument("--workdir", default="data/lab/eval")
     lab_eval.add_argument("--enrichment", default=None)
+    lab_eval.add_argument(
+        "--ml-only", action="store_true",
+        help="diagnostic replay of Zeek-only ML against archived rules",
+    )
     lab_eval.add_argument(
         "--compare",
         action="store_true",

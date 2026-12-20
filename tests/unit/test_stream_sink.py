@@ -27,6 +27,7 @@ from ndr.stream.sink import (
     ALERTS_INDEX,
     DETECTIONS_INDEX,
     HEALTH_INDEX,
+    RAW_HISTORY_INDEX,
     ElasticSink,
     detection_doc_id,
 )
@@ -203,6 +204,43 @@ def test_index_detections_uses_bulk_ids(
     assert doc["snapshot_id"] == "fs-0"
     assert "ndr.level" not in doc
     assert list(fake_es.documents(DETECTIONS_INDEX)) == [doc_id]
+
+
+def test_ml_warmup_history_retries_without_spooling_raw_records(
+    tmp_path: Path, fake_es: FakeES,
+) -> None:
+    spool = tmp_path / "spool"
+    sink = ElasticSink(fake_es.down_config(), spool, ml_only=True)
+    event = {"ts": MOMENT.timestamp(), "uid": "C7", "_ndr_log_type": "conn",
+             "id.orig_h": "192.0.2.1", "id.resp_h": "192.0.2.2"}
+    assert not sink.index_history([event])
+    assert sink.spool_pending == 0
+    fake_es.up()
+    restarted = ElasticSink(fake_es.config(), spool, ml_only=True)
+    assert restarted.index_history([event])
+    assert restarted.index_history([event])
+    stored, = fake_es.documents(RAW_HISTORY_INDEX).values()
+    assert stored["@timestamp"] == "2026-12-12T10:00:00Z"
+    assert json.loads(stored["record"]) == event
+
+
+def test_ml_alert_spool_preserves_update_order_and_stamps_late_delivery(
+    tmp_path: Path, fake_es: FakeES,
+) -> None:
+    spool = tmp_path / "spool"
+    sink = ElasticSink(fake_es.down_config(), spool, ml_only=True)
+    alert = _alert()
+    assert sink.index_alerts([alert]) == 0
+    saved = next(spool.glob("*.jsonl")).read_text(encoding="utf-8")
+    first_stamp = json.loads(saved)["doc"]["event"]["ingested"]
+    fake_es.up()
+    updated = alert.model_copy(update={"count": 2})
+    assert sink.index_alerts([updated]) == 0
+    assert sink.flush_spool() == 2
+    doc = fake_es.documents(ALERTS_INDEX)[alert.alert_id]
+    assert doc["alert"]["count"] == 2
+    assert doc["event"]["ingested"] > first_stamp
+    assert "ndr.risk" not in doc
 
 
 def test_level_is_part_of_the_detection_doc_id(
