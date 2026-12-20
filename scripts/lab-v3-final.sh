@@ -46,15 +46,27 @@ run() {
 [ -f "$variants" ] || { echo "missing variant map: $variants" >&2; exit 1; }
 [ -d "$runs" ] || { echo "missing corpus: $runs" >&2; exit 1; }
 missing=0
+# Corpus layouts: flat (runs/<run-id>/run.json) or nested by day
+# (runs/<day>/<run-id>/run.json). Every command below scans recursively.
 for day in "${expected_days[@]}"; do
-    n=$(find "$runs" -maxdepth 1 -name "*-$day-*" -type d | wc -l)
+    n=0
+    if [ -d "$runs/$day" ]; then
+        n=$(find "$runs/$day" -name run.json -type f | wc -l)
+    fi
+    # Flat layout: runs/<run-id>/run.json with the day in the run dir name.
+    flat=$(find "$runs" -mindepth 2 -maxdepth 2 -name run.json -type f -printf '%h\n' | awk -v d="$day" '
+        { dir = $0; sub(/^.*\//, "", dir); if (index(dir, "-" d "-") > 0) count++ }
+        END { print count + 0 }
+    ')
+    n=$((n + flat))
     echo "corpus day $day: $n runs"
     if [ "$n" -eq 0 ]; then
         echo "  WARNING: no runs for $day (daily job not finished?)" >&2
         missing=1
     fi
 done
-attacks=$(find "$runs" -maxdepth 1 -name 'lab-d*' -type d | wc -l)
+# Attack runs are the run dirs whose manifest kind is "attack".
+attacks=$(find "$runs" -name run.json -type f -exec grep -lE '"kind"[[:space:]]*:[[:space:]]*"attack"' {} + 2>/dev/null | wc -l)
 echo "attack runs: $attacks"
 if [ "$attacks" -eq 0 ]; then
     echo "no attack runs in corpus; refusing to build a split" >&2
