@@ -13,6 +13,22 @@ ndr lab-eval --ml-only --runs data/lab-v3 --splits data/lab-v3/splits.json \
 
 Report PVE này chỉ dùng để chẩn đoán; quyết định `hold` không phải lỗi train. Cần benign VMware tách riêng để hiệu chỉnh và kiểm tra FP, và holdout độc lập theo đặc tả trước khi phê duyệt. `ndr stream` từ chối artifact legacy, chưa hiệu chỉnh mạng đích hoặc chưa promote. Không sửa metadata hay checksum để vượt điều kiện này.
 
+### Quyết định trên corpus lưu: `hold` cho cả 6 model
+
+Đã train 6 bundle `zeek-ml-v1`. Replay PVE dùng 41 run có nhãn và 179 run benign (7,46 ngày quan sát quy đổi); artifact `data/lab-v3/eval/ml-only-v1.json`. D1 chỉ bổ trợ, không phát incident độc lập.
+
+| Detector | LightGBM + Isolation Forest | FP benign | Isolation Forest riêng | FP benign |
+|---|---:|---:|---:|---:|
+| D2 Scan | 7/7 | 0 | 3/7 | 0 |
+| D3 Xác thực | 10/10 | 2 | 7/10 | 3 |
+| D5 Beacon | 2/4 | 22 | 0/4 | 8 |
+| D6 Lateral | 0/14 | 3 | 4/14 | 0 |
+| D7 DNS | 2/6 | 0 | 2/6 | 1 |
+
+Toàn pipeline ML kết hợp có alert khớp 24/41 run và 27 FP benign (3,62/ngày); rule lưu sẵn khớp 21/41. Có 10 run cả hai bắt được, 14 chỉ ML, 11 chỉ rule. Số toàn pipeline ghép theo entity/thời gian với bất kỳ detector đủ điều kiện, không phải tổng các hàng trong bảng; số FP không ở cùng mức. Không dùng các số này để phê duyệt LightGBM hay Isolation Forest cho VMware.
+
+Ưu tiên D2/D3 khi có tập độc lập. D2 ngang 4/4 so với 0/4 ở baseline lai, nhưng nhiều thành phần đã đổi nên không quy chênh lệch cho riêng guard. D5 sinh 22/27 FP của model kết hợp; D6 không giữ model kết hợp theo chẩn đoán và chỉ giữ Isolation Forest làm ứng viên đánh giá tiếp. Thiếu benign VMware, holdout độc lập, probe môi trường và ablation volume; giữ `deploy=false` và không đổi NDR live.
+
 ## Ranh giới khi được phép triển khai
 
 - Filebeat thứ hai chỉ gửi giao thức Zeek vào Redis của sidecar. Không cho instance đó thay thế Filebeat hiện hữu. Đặt registry/queue riêng; giới hạn đường Redis trong MGMT.
