@@ -56,7 +56,7 @@ class BatchStream(Iterator[Batch]):
     The other attributes must be threaded into the next call at the caller
     level: ``last_emitted_end`` is the end of the last emitted window,
     ``max_ts_seen`` the high-water mark shared with the state, and ``pending``
-    the events of the still-open trailing window.
+    the events of the still-open windows.
     """
 
     __slots__ = (
@@ -100,6 +100,7 @@ def batch_events(
     *,
     batch_sec: int = DEFAULT_BATCH_SEC,
     lateness_sec: int = DEFAULT_LATENESS_SEC,
+    hold_sec: float = 0.0,
     flush: bool = False,
     pending: Iterable[dict[str, Any]] = (),
     last_emitted_end: float | None = None,
@@ -115,9 +116,11 @@ def batch_events(
     Held ``pending`` events are never dropped by lateness.
 
     Every accepted event is placed in the aligned ``[start, end)`` window
-    containing its ``ts``.  A window is emitted once its end is at or before
-    the high-water mark; the still-open trailing window is returned in
-    ``pending`` unless ``flush=True`` (tests and batch mode).  A live caller
+    containing its ``ts``.  A window is emitted once the high-water mark is
+    ``hold_sec`` past its end; the still-open windows are returned in
+    ``pending`` unless ``flush=True`` (tests and batch mode).  Log families
+    reach a live caller out of order, so it must hold windows for its whole
+    lateness allowance or stragglers inside that allowance are lost.  It
     threads the returned state between calls::
 
         stream = batch_events(buffer)
@@ -171,15 +174,15 @@ def batch_events(
         groups[-1][1].append(event)
 
     batches: list[Batch] = []
-    open_events: tuple[dict[str, Any], ...] = ()
+    open_events: list[dict[str, Any]] = []
     emitted_end = last_emitted_end
     for start, group in groups:
         end = start + batch_sec
         if emitted_end is not None and end <= emitted_end:
             dropped_late += len(group)
             continue
-        if not flush and end > seen:
-            open_events = tuple(group)
+        if not flush and end > seen - hold_sec:
+            open_events.extend(group)
             continue
         batches.append(Batch(start, end, tuple(group)))
         emitted_end = end

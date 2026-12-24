@@ -1170,7 +1170,7 @@ def test_late_arrival_past_the_emitted_end_is_not_stored_and_counted_once(
             processor.ingest(normalize_event(_conn(float(ts), f"C{ts}")))
         dns = normalize_event(
             {
-                "ts": 1500.0,
+                "ts": 1400.0,
                 "uid": "DNS-LATE",
                 "id": {"orig_h": "10.0.0.1", "resp_h": "10.0.0.30"},
                 "query": "late.example",
@@ -1186,6 +1186,26 @@ def test_late_arrival_past_the_emitted_end_is_not_stored_and_counted_once(
             encoding="utf-8"
         )
         assert "DNS-LATE" not in text
+    finally:
+        processor.close()
+
+
+def test_window_waits_for_logs_that_arrive_within_the_lateness(
+    tmp_path: Path,
+) -> None:
+    # Zeek logs an unanswered UDP probe about a minute after it was sent, long
+    # after another flow opened a later minute. Its window must still hold it.
+    processor = _processor(tmp_path)
+    try:
+        processor.ingest(normalize_event(_conn(1000.0, "OPEN")))
+        processor.ingest(normalize_event(_conn(1085.0, "NEXT")))
+
+        assert not processor.has_pending_scores
+        assert processor.ingest(normalize_event(_conn(1010.0, "UDP"))) == "batch"
+        assert processor.dropped_late == 0
+
+        processor.ingest(normalize_event(_conn(1140.0, "CLOSES")))
+        assert list(processor._pending_ends) == [1020.0]
     finally:
         processor.close()
 

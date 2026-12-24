@@ -62,7 +62,11 @@ def _json_timestamp(value: datetime) -> str:
 
 
 def alert_doc(
-    alert: AlertEvent, *, ingested: str | None = None, ml_only: bool = False
+    alert: AlertEvent,
+    *,
+    ingested: str | None = None,
+    created: str | None = None,
+    ml_only: bool = False,
 ) -> dict[str, Any]:
     """Map a fused alert to the ECS-ish document ``ndr-response`` consumes.
 
@@ -73,11 +77,14 @@ def alert_doc(
     ``rule_dst_ports`` and fill the ECS fields deterministically.
     ``ingested`` lets the sink reuse the first time this alert id was written;
     a fresh stamp on every re-index would make a Kibana rule keyed on
-    ``event.ingested`` re-fire the same incident.
+    ``event.ingested`` re-fire the same incident.  ``created`` is the first
+    write of this alert id and never moves, so it dates the first notice an
+    analyst could have seen.
     """
 
     entities = alert.entities
     evidence = alert.evidence
+    ingested = ingested or _json_timestamp(datetime.now(timezone.utc))
     first_seen = alert.first_seen or alert.timestamp
     last_seen = alert.last_seen or alert.timestamp
     rules = evidence.get("rules") or []
@@ -92,8 +99,8 @@ def alert_doc(
             # window inserted long after ``@timestamp`` must still be seen by
             # a Kibana rule that looks back from now.  The sink pins this to
             # the first write of the alert id.
-            "ingested": ingested
-            or _json_timestamp(datetime.now(timezone.utc)),
+            "ingested": ingested,
+            "created": created or ingested,
         },
         "alert": {
             "id": alert.alert_id,
@@ -337,6 +344,7 @@ class ElasticSink:
                 record.get("ingested"), str
             ):
                 record = {
+                    "created": stamp,
                     "ingested": stamp,
                     "ingested_ts": time.time(),
                     "fingerprint": None,
@@ -349,11 +357,13 @@ class ElasticSink:
             if record.get("fingerprint") == fingerprint:
                 continue
             ingested = record["ingested"]
+            created = record.get("created") or ingested
             ingested_ts = record.get("ingested_ts")
             if self.ml_only or _alert_escalates(record, alert):
                 ingested = stamp
                 ingested_ts = time.time()
             updates[alert.alert_id] = {
+                "created": created,
                 "ingested": ingested,
                 "ingested_ts": ingested_ts,
                 "fingerprint": fingerprint,
@@ -363,7 +373,12 @@ class ElasticSink:
             entries.append(
                 (
                     self._action(self.alerts_index, alert.alert_id),
-                    alert_doc(alert, ingested=ingested, ml_only=self.ml_only),
+                    alert_doc(
+                        alert,
+                        ingested=ingested,
+                        created=created,
+                        ml_only=self.ml_only,
+                    ),
                 )
             )
         accepted = self._index(entries)

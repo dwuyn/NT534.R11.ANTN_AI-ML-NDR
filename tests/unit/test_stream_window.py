@@ -64,6 +64,23 @@ def test_open_bucket_is_buffered_without_flush() -> None:
     assert stream.dropped_late == 0
 
 
+def test_hold_keeps_every_bucket_open_until_stragglers_are_due() -> None:
+    first = batch_events(
+        [{"ts": 1000.0}, {"ts": 1050.0}, {"ts": 1130.0}], hold_sec=120
+    )
+    assert list(first) == []
+    second = batch_events(
+        [{"ts": 1015.0}, {"ts": 1140.0}],
+        hold_sec=120,
+        pending=first.pending,
+        last_emitted_end=first.last_emitted_end,
+        max_ts_seen=first.max_ts_seen,
+    )
+    assert [[e["ts"] for e in b.events] for b in second] == [[1000.0, 1015.0]]
+    assert [e["ts"] for e in second.pending] == [1050.0, 1130.0, 1140.0]
+    assert second.dropped_late == 0
+
+
 def test_closed_bucket_is_emitted_without_flush() -> None:
     events = [{"ts": 1000.0}, {"ts": 1020.0}]
     stream = batch_events(events, batch_sec=60, lateness_sec=120)

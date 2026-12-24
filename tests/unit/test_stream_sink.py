@@ -240,6 +240,7 @@ def test_ml_alert_spool_preserves_update_order_and_stamps_late_delivery(
     doc = fake_es.documents(ALERTS_INDEX)[alert.alert_id]
     assert doc["alert"]["count"] == 2
     assert doc["event"]["ingested"] > first_stamp
+    assert doc["event"]["created"] == first_stamp
     assert "ndr.risk" not in doc
 
 

@@ -769,6 +769,7 @@ class _StreamProcessor:
             [event],
             batch_sec=self.config.batch_sec,
             lateness_sec=effective_lateness,
+            hold_sec=self.config.lateness_sec,
             pending=self.pending,
             last_emitted_end=self.last_emitted_end,
             max_ts_seen=self.max_ts_seen,
