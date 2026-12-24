@@ -1,0 +1,25 @@
+# Telemetry Zeek -> Redis cho lớp ML. Không thêm eve, notice hay intel ở đây.
+filebeat.inputs:
+  - type: filestream
+    id: zeek-ml
+    # D2/D3 chỉ đọc ba log này.
+    paths: [/logs/zeek/conn.log, /logs/zeek/ssh.log, /logs/zeek/ftp.log]
+    # Mặc định fingerprint bỏ qua file < 1 KB; ftp.log/ssh.log ở lab rất nhỏ.
+    file_identity.native: ~
+    prospector.scanner.fingerprint.enabled: false
+    prospector.scanner.check_interval: 5s
+    parsers:
+      - ndjson:
+          target: ""
+    processors:
+      # D3 chỉ cần lệnh và mã trả lời, không cần danh tính hay mật khẩu FTP.
+      - drop_fields:
+          fields: [user, password, arg]
+          ignore_missing: true
+
+output.redis:
+  hosts: ["redis:6379"]
+  key: ndr:raw
+  datatype: list
+
+logging.level: warning

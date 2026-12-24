@@ -1,0 +1,10 @@
+redis_url = "redis://redis:6379/0"
+model_root = "/models"
+workdir = "/var/lib/ndr-stream"
+batch_sec = 60
+lateness_sec = 120
+horizon_sec = 21600
+
+[es]
+# NDR_ES_API_KEY nằm trong .env.worker do setup.sh tạo.
+url = "http://elasticsearch:9200"

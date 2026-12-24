@@ -1,0 +1,11 @@
+[Unit]
+Description=Mirror in-scope lab traffic to the NDR sensor
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/ndr-span watch
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

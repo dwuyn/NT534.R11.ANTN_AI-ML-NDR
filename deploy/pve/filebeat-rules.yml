@@ -1,0 +1,45 @@
+# Alert Suricata -> index riêng cho analyst và để LLM triage tham chiếu.
+filebeat.inputs:
+  - type: filestream
+    id: suricata-alerts
+    paths: [/logs/suricata/eve.json]
+    file_identity.native: ~
+    prospector.scanner.fingerprint.enabled: false
+    prospector.scanner.check_interval: 5s
+    parsers:
+      - ndjson:
+          target: ""
+          overwrite_keys: true
+    processors:
+      - drop_event.when.not.equals.event_type: alert
+      - timestamp:
+          field: timestamp
+          layouts: ["2006-01-02T15:04:05.999999-0700"]
+          test: ["2026-12-24T10:00:00.123456+0000"]
+      - rename:
+          fields:
+            - {from: src_ip, to: source.ip}
+            - {from: src_port, to: source.port}
+            - {from: dest_ip, to: destination.ip}
+            - {from: dest_port, to: destination.port}
+            - {from: alert.signature, to: rule.name}
+            - {from: alert.signature_id, to: rule.id}
+            - {from: alert.category, to: rule.category}
+          ignore_missing: true
+          fail_on_error: false
+      - convert:
+          fields: [{from: rule.id, type: string}]
+          ignore_missing: true
+          fail_on_error: false
+      - drop_fields:
+          fields: [payload, payload_printable, packet, stream, agent, input, log, ecs]
+          ignore_missing: true
+
+setup.template.enabled: false
+setup.ilm.enabled: false
+output.elasticsearch:
+  hosts: ["http://elasticsearch:9200"]
+  api_key: ${ES_API_KEY}
+  index: ndr-rule-suricata
+
+logging.level: warning

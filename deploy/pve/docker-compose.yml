@@ -1,0 +1,157 @@
+# NDR ba lớp trên một container PVE (CT 220). Chạy `./setup.sh`, không `up` trực tiếp:
+# setup sinh mật khẩu, tạo API key quyền tối thiểu rồi mới bật các dịch vụ.
+name: ndr-pve
+
+services:
+  elasticsearch:
+    image: elasticsearch:9.5.8
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "true"
+      # Chỉ dịch vụ trong mạng compose gọi được; cổng 9200 không publish.
+      xpack.security.http.ssl.enabled: "false"
+      xpack.ml.enabled: "false"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?run setup.sh}
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -u elastic:$$ELASTIC_PASSWORD 'localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s'"]
+      interval: 10s
+      timeout: 10s
+      retries: 60
+    restart: unless-stopped
+    mem_limit: 2g
+
+  kibana:
+    image: kibana:9.5.8
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      ELASTICSEARCH_USERNAME: kibana_system
+      ELASTICSEARCH_PASSWORD: ${KIBANA_PASSWORD:?run setup.sh}
+      XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY: ${KIBANA_KEY:?run setup.sh}
+      NODE_OPTIONS: --max-old-space-size=900
+    ports:
+      - "${KIBANA_BIND:-0.0.0.0}:5601:5601"
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+    restart: unless-stopped
+    mem_limit: 1400m
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  # Policy mặc định + JSON, đúng như lúc replay dữ liệu hiệu chỉnh.
+  zeek:
+    image: zeek/zeek:9.0.1
+    network_mode: host
+    cap_add: [NET_RAW, NET_ADMIN]
+    working_dir: /logs
+    command: ["zeek", "-C", "-i", "${SENSOR_IFACE:-span0}", "LogAscii::use_json=T"]
+    volumes:
+      - zeek-logs:/logs
+    restart: unless-stopped
+    mem_limit: 1g
+
+  suricata:
+    image: jasonish/suricata:8.0
+    network_mode: host
+    cap_add: [NET_RAW, NET_ADMIN, SYS_NICE]
+    command: ["-i", "${SENSOR_IFACE:-span0}", "-c", "/site/suricata.yaml", "-l", "/var/log/suricata", "--set", "default-rule-path=/rules"]
+    volumes:
+      - ${SURICATA_SITE:?run setup.sh}:/site:ro
+      - ${SURICATA_RULES:?run setup.sh}:/rules:ro
+      # Entrypoint chỉ chown thư mục log mặc định; chỗ khác Suricata không ghi được.
+      - suricata-logs:/var/log/suricata
+    healthcheck:
+      test: ["CMD", "test", "-f", "/var/log/suricata/eve.json"]
+      interval: 30s
+      start_period: 90s
+    restart: unless-stopped
+    mem_limit: 1500m
+
+  # Lớp ML: chỉ telemetry giao thức Zeek đi vào Redis.
+  filebeat-ml:
+    image: elastic/filebeat:9.5.8
+    user: root
+    command: ["-e", "--strict.perms=false"]
+    volumes:
+      - ./filebeat-ml.yml:/usr/share/filebeat/filebeat.yml:ro
+      - zeek-logs:/logs/zeek:ro
+      - filebeat-ml-data:/usr/share/filebeat/data
+    depends_on: [redis]
+    restart: unless-stopped
+    mem_limit: 300m
+
+  # Lớp rule: alert Suricata đi thẳng vào index riêng, ML không đọc.
+  filebeat-rules:
+    image: elastic/filebeat:9.5.8
+    user: root
+    command: ["-e", "--strict.perms=false"]
+    env_file: [{path: .env.rules, required: false}]
+    volumes:
+      - ./filebeat-rules.yml:/usr/share/filebeat/filebeat.yml:ro
+      - suricata-logs:/logs/suricata:ro
+      - filebeat-rules-data:/usr/share/filebeat/data
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+    restart: unless-stopped
+    mem_limit: 300m
+
+  worker:
+    build:
+      context: ../..
+    image: ndr-ml:pve
+    command: ["stream", "--config", "/etc/ndr/stream.toml"]
+    env_file: [{path: .env.worker, required: false}]
+    volumes:
+      - ./stream.toml:/etc/ndr/stream.toml:ro
+      - ${MODEL_ROOT:?run setup.sh}:/models:ro
+      - worker-state:/var/lib/ndr-stream
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+      redis: {condition: service_started}
+    restart: unless-stopped
+    mem_limit: 1500m
+
+  # Chỉ nghe loopback; triage dùng chung network namespace nên không cần mở cổng.
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: ["-m", "/models/${LLM_FILE:?run setup.sh}", "--alias", "${LLM_NAME:?run setup.sh}", "--host", "127.0.0.1", "--port", "8000", "-c", "8192", "-np", "1", "-t", "${LLM_THREADS:-3}", "--reasoning-budget", "0"]
+    volumes:
+      - ${LLM_DIR:?run setup.sh}:/models:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+    restart: unless-stopped
+    mem_limit: 4g
+
+  triage:
+    image: ndr-ml:pve
+    entrypoint: ["python", "-m", "ndr.llm.worker"]
+    command: ["--provider", "local", "--base-url", "http://127.0.0.1:8000/v1", "--model", "${LLM_NAME:?run setup.sh}", "--timeout", "900", "--rule-index", "ndr-rule-suricata", "--state-dir", "/state", "--poll-sec", "30"]
+    env_file: [{path: .env.triage, required: false}]
+    network_mode: "service:llm"
+    volumes:
+      - triage-state:/state
+    depends_on:
+      llm: {condition: service_healthy}
+      worker: {condition: service_started}
+    restart: unless-stopped
+    mem_limit: 300m
+
+volumes:
+  es-data:
+  redis-data:
+  zeek-logs:
+  suricata-logs:
+  filebeat-ml-data:
+  filebeat-rules-data:
+  worker-state:
+  triage-state:

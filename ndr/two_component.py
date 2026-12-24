@@ -80,6 +80,9 @@ MODEL_NAMES = {
     "anomaly_iforest": "D1",
     "scan_heuristic": "D2",
     "brute_heuristic": "D3",
+    # Names given to promoted ML bundles; the ones above predate the ML scorer.
+    "scan_ml": "D2",
+    "brute_ml": "D3",
     "malware_heuristic": "D4",
     "beaconing_heuristic_iforest": "D5",
     "lateral_rule": "D6",
