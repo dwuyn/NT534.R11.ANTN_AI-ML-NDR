@@ -48,6 +48,20 @@ MAX_OUTPUT_ITEM_LEN = 1000
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
+#: Completed containment. Triage has no response tools, so any such claim is
+#: invented; "should be blocked" or "not isolated yet" is fine.
+_RESPONSE_DONE_RE = re.compile(
+    r"\b(?:rate[- ]limited|isolated|blocked|locked|quarantined|sinkholed|"
+    r"disabled|contained|mitigated)\b",
+    re.IGNORECASE,
+)
+_NOT_DONE_RE = re.compile(
+    r"\b(?:should|must|could|can|cannot|may|might|to|if|whether|not|no|never|"
+    r"before|until|unless|recommend\w*|consider)\b",
+    re.IGNORECASE,
+)
+
+
 class ProviderOutputError(ValueError):
     """Raised when provider output fails the stricter triage checks."""
 
@@ -230,6 +244,17 @@ def _validate_ips(output: TriageOutput, alert: AlertEvent | MinimalAlert) -> Non
         )
 
 
+def _validate_no_claimed_response(output: TriageOutput) -> None:
+    for text in (output.summary, *output.hypotheses, *output.caveats):
+        for match in _RESPONSE_DONE_RE.finditer(text):
+            clause = re.split(r"[.;]", text[: match.start()])[-1]
+            if not _NOT_DONE_RE.search(clause):
+                raise ProviderOutputError(
+                    "provider claims a response that never happened: "
+                    f"{text[max(0, match.start() - 60) : match.end()]!r}"
+                )
+
+
 def validate_triage_output(
     raw: str,
     alert: AlertEvent | MinimalAlert,
@@ -248,6 +273,7 @@ def validate_triage_output(
     _validate_evidence_ids(output, alert)
     _validate_actions(output, alert.scenario)
     _validate_ips(output, alert)
+    _validate_no_claimed_response(output)
 
     ai = AiSummary(
         summary=_clean_text(output.summary, limit=MAX_OUTPUT_TEXT_LEN),

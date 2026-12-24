@@ -11,6 +11,7 @@ import pytest
 
 from ndr.cli import _build_parser
 from ndr.contracts import AlertEvent, Mitre, ResponseRecommendation
+from ndr.llm.contracts import TriageOutput
 from ndr.llm.provider import (
     MockProvider,
     OpenAICompatibleProvider,
@@ -111,9 +112,17 @@ def test_provider_posts_openai_chat_request(monkeypatch: pytest.MonkeyPatch) -> 
 
     payload = json.loads(sent.data)
     assert payload["model"] == "Qwen/Qwen2.5-7B-Instruct"
-    assert payload["temperature"] == 0.0
+    assert payload["temperature"] > 0.0
     assert payload["max_tokens"] == 700
-    assert payload["response_format"] == {"type": "json_object"}
+    schema = payload["response_format"]["json_schema"]["schema"]
+    assert set(schema["required"]) == set(TriageOutput.model_fields)
+    allowed = schema["properties"]
+    evidence = request.alert.evidence
+    assert set(allowed["evidence"]["items"]["enum"]) == {
+        *evidence.get("detections", []),
+        *evidence.get("uids", []),
+    }
+    assert allowed["mitre"]["const"] == request.alert.mitre.model_dump(mode="json")
     assert payload["messages"][0]["role"] == "system"
     assert "TriageOutput" in payload["messages"][0]["content"]
     assert payload["messages"][1]["role"] == "user"

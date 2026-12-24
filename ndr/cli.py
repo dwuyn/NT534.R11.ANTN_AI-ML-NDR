@@ -1188,7 +1188,7 @@ def _add_llm_provider_args(parser: argparse.ArgumentParser) -> None:
         "--json-mode",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="send response_format=json_object (disable if the server rejects it)",
+        help="constrain output with response_format=json_schema (disable if the server rejects it)",
     )
 
 
