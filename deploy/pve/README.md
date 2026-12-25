@@ -22,7 +22,9 @@ Chỉ làm khi không có đợt thu benign nào đang chạy: cài đặt gây 
    ifup vmbr9
    pct set 220 --memory 9216 --cores 4 --net1 name=span0,bridge=vmbr9,type=veth
    pct resize 220 rootfs +16G
-   pct reboot 220 && pct exec 220 -- ip link set span0 up
+   pct reboot 220
+   # PVE không tự bật card không có IP.
+   pct exec 220 -- sh -c 'printf "[Unit]\nBefore=docker.service\n[Service]\nType=oneshot\nExecStart=/sbin/ip link set span0 up promisc on\n[Install]\nWantedBy=multi-user.target\n" > /etc/systemd/system/span0-up.service && systemctl enable --now span0-up'
    install -m 0755 span.sh /usr/local/sbin/ndr-span
    install -m 0644 ndr-span.service /etc/systemd/system/
    systemctl enable --now ndr-span
@@ -42,6 +44,13 @@ Chỉ làm khi không có đợt thu benign nào đang chạy: cài đặt gây 
 
    Kibana ở cổng 5601, tài khoản `elastic`, mật khẩu trong `.env`. Có sẵn data view cho `ndr-ml-alerts`, `ndr-ml-triage`, `ndr-rule-suricata`.
 
+4. Host PVE, bật traffic bình thường của lab (repo chép vào `/opt/ndr-live`):
+
+   ```sh
+   install -m 0644 ndr-benign-live.service /etc/systemd/system/
+   systemctl enable --now ndr-benign-live
+   ```
+
 ## Kiểm tra
 
 - `docker compose ps`: `suricata`, `llm`, `elasticsearch` phải `healthy`.
@@ -60,10 +69,10 @@ Bỏ `--dry-run` để chạy thật. Chấm điểm bằng `scripts/eval_live.p
 
 ## Giới hạn
 
-- D2/D3 nhìn lại 6 giờ: máy vừa tấn công có thể tiếp tục bị báo tới 6 giờ sau khi dừng.
+- D2/D3 chỉ xét cửa sổ 5 phút. Quét chậm hơn vài kết nối mỗi 5 phút, hoặc kiểu quét khác hẳn tập train, có thể lọt.
 - LLM chỉ mô tả cho analyst. Bộ kiểm tra chặn ID, IP, hành động ngoài danh sách và câu khẳng định đã chặn/cô lập, nhưng không phát hiện được mọi chi tiết sai; luôn đối chiếu với alert.
 - Tham chiếu rule trong triage thường trống ở D2/D3 vì alert không gắn một đích duy nhất.
 
 ## Gỡ bỏ
 
-`docker compose down -v` trong CT 220, rồi `systemctl disable --now ndr-span` trên host. Không ảnh hưởng máy lab.
+`docker compose down -v` trong CT 220, rồi `systemctl disable --now ndr-span ndr-benign-live` trên host. Không ảnh hưởng máy lab.

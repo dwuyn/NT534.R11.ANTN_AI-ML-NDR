@@ -1,0 +1,14 @@
+[Unit]
+Description=Benign lab traffic for the live NDR stack
+After=network-online.target pve-guests.service
+
+[Service]
+EnvironmentFile=/etc/ndr-lab/secrets.env
+Environment=PYTHONPATH=/opt/ndr-live PYTHONUNBUFFERED=1
+ExecStart=/opt/ndr-lab/repo/.venv/bin/python /opt/ndr-live/lab/pve/benign_campaign.py --workload-only
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

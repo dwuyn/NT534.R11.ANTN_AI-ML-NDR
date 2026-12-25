@@ -51,7 +51,7 @@ services:
     network_mode: host
     cap_add: [NET_RAW, NET_ADMIN]
     working_dir: /logs
-    command: ["zeek", "-C", "-i", "${SENSOR_IFACE:-span0}", "LogAscii::use_json=T"]
+    command: ["zeek", "-C", "-i", "${SENSOR_IFACE:-span0}", "LogAscii::use_json=T", "Pcap::snaplen=262144"]
     volumes:
       - zeek-logs:/logs
     restart: unless-stopped
