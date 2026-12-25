@@ -42,6 +42,38 @@ Báo cáo gồm: số run bắt được theo biến thể với khoảng Wilson
 
 Triage: tỷ lệ alert có bản triage hợp lệ theo schema và thời gian xử lý. Triage không tính vào recall/FP.
 
-## 4. Kết quả
+## 4. Kết quả vòng 1: không đạt
+
+Đợt thu xong ngày 2026-12-25: 30 block 6 giờ, đủ QC. Hiệu chỉnh 1 FP/ngày, đo trên 12 block cuối (3 ngày).
+
+| Ứng viên cố định ở §1 | FP / 3 ngày | Tập PVE đã lưu | Isolation Forest riêng |
+|---|---:|---:|---:|
+| D2 `public_only` | 0 (≤ 1,23/ngày, 95%) | **3/7** | 0/7 |
+| D3 `public_plus_pve` | 0 (≤ 1,23/ngày, 95%) | **7/10** | 0/10 |
+
+FP khi nối lịch sử từ block trước cũng bằng 0. Cả hai trượt điều kiện không hồi quy, nên **giữ `hold` và không chạy thật**.
+
+**Nguyên nhân.** Tấn công trong tập train bị cắt sát, chỉ có vài phút lịch sử, còn benign có lịch sử dài hơn. Model học độ dài lịch sử qua nhóm `lw_*` thay cho hành vi. Khi ghép chính các tấn công đã lưu vào giữa 6 giờ benign, D3 còn 0/10 và D2 còn 3/7. Vì vậy số 7/7 và 10/10 báo trước ngày này là cao giả tạo.
+
+## 5. Vòng 2: ứng viên mới
+
+Mở sau khi đã xem kết quả vòng 1. Giới hạn FP, recall, phạm vi (§2) và đợt tấn công (§3) giữ nguyên; chỉ đổi cách train và ứng viên.
+
+- Bỏ mọi đặc trưng `lw_*` khỏi D2/D3, chỉ dùng hành vi trong cửa sổ 5 phút.
+- Train bằng public + toàn bộ tấn công PVE đã lưu, cả bản gốc lẫn bản trộn vào traffic bình thường của cùng máy, thêm 6 block fit làm benign.
+- Cả hai dùng bản kết hợp `m=2`, vì Isolation Forest riêng không bắt được run nào.
+
+| Kiểm tra trên dữ liệu phát triển | D2 | D3 |
+|---|---:|---:|
+| Giấu từng kiểu khỏi train rồi thử bắt (tấn công trộn trong benign) | 22/34 | 40/40 |
+| Kiểu yếu nhất khi bị giấu | quét ngang 0/8, quét chậm 6/10 | không có |
+| Train đủ mọi kiểu (đã thấy khi train) | 34/34 | 40/40 |
+| FP trên 12 block cuối | 1 / 3 ngày | 0 / 3 ngày |
+
+**Các số này không phải kiểm chứng độc lập.** 12 block FP đã được xem nhiều lần khi so sánh cách train, và toàn bộ tấn công PVE đã nằm trong tập train. Kết luận chỉ dựa trên phần chạy thật: benign mới sau khi khóa model và 24 đợt tấn công ở §3.
+
+Model D2 không dùng được ngoài lab: trên IoT-23 còn 1/2 và 18,5 FP/ngày.
+
+## 6. Kết quả chạy thật
 
 Chưa có.

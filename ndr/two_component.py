@@ -65,6 +65,10 @@ _ML_ONLY_EXCLUDED_FEATURES = {
     ),
     "D7": frozenset({"tunnel_score"}),
 }
+#: D2/D3 do not use the 30 min - 6 h look-back. Attack captures are cut to a few
+#: minutes, so the models learned "short history" instead of the attack and
+#: missed every one that ran inside normal traffic.
+_NO_LOOK_BACK = frozenset({"D2", "D3"})
 IFOREST_TREES = 200
 IFOREST_SEED = 13
 
@@ -186,7 +190,9 @@ def ml_only_features(detector: str) -> tuple[str, ...]:
     return tuple(
         name
         for name in detector_features(detector)
-        if not name.startswith("l0_") and name not in excluded
+        if not name.startswith("l0_")
+        and name not in excluded
+        and not (detector in _NO_LOOK_BACK and name.startswith("lw"))
     )
 
 
