@@ -2,6 +2,9 @@
 # setup sinh mật khẩu, tạo API key quyền tối thiểu rồi mới bật các dịch vụ.
 name: ndr-pve
 
+# Phạm vi đã hiệu chỉnh. Thiếu bộ lọc này, ML chấm cả gói IPv6 của chính card sensor.
+x-scope: &scope "(src host 10.77.0.10 or src host 10.77.0.11 or src host 10.77.0.12 or src host 10.77.0.13 or src host 10.77.0.30) and (dst host 10.77.0.10 or dst host 10.77.0.11 or dst host 10.77.0.12 or dst host 10.77.0.13 or dst host 10.77.0.30)"
+
 services:
   elasticsearch:
     image: elasticsearch:9.5.8
@@ -51,7 +54,7 @@ services:
     network_mode: host
     cap_add: [NET_RAW, NET_ADMIN]
     working_dir: /logs
-    command: ["zeek", "-C", "-i", "${SENSOR_IFACE:-span0}", "LogAscii::use_json=T", "Pcap::snaplen=262144"]
+    command: ["zeek", "-C", "-f", *scope, "-i", "${SENSOR_IFACE:-span0}", "LogAscii::use_json=T", "Pcap::snaplen=262144"]
     volumes:
       - zeek-logs:/logs
     restart: unless-stopped
@@ -61,7 +64,7 @@ services:
     image: jasonish/suricata:8.0
     network_mode: host
     cap_add: [NET_RAW, NET_ADMIN, SYS_NICE]
-    command: ["-i", "${SENSOR_IFACE:-span0}", "-c", "/site/suricata.yaml", "-l", "/var/log/suricata", "--set", "default-rule-path=/rules"]
+    command: ["-i", "${SENSOR_IFACE:-span0}", "-c", "/site/suricata.yaml", "-l", "/var/log/suricata", "--set", "default-rule-path=/rules", *scope]
     volumes:
       - ${SURICATA_SITE:?run setup.sh}:/site:ro
       - ${SURICATA_RULES:?run setup.sh}:/rules:ro

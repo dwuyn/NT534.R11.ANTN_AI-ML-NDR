@@ -33,6 +33,8 @@ apply_span() {
                 src_ip "$src" dst_ip "$dst" action mirred egress mirror dev "$SENSOR"
         done
     done
+    # Guests hand over frames larger than the MTU; Suricata would truncate them.
+    ethtool -K "$SENSOR" tso off gso off 2>/dev/null || true
     applied=$want
     echo "span $SOURCE -> $SENSOR (ifindex $want)"
 }
