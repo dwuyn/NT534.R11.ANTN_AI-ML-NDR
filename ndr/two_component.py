@@ -447,6 +447,41 @@ def calibration_guard(detector: str, *, min_events: int | None = None):
     return None
 
 
+def _live_emission_guard(detector: str, metadata: ModelMetadata):
+    """Optional lab emission gate enabled by ``live_emission_guard`` metadata.
+
+    The ml-only contract normally scores every window without guards.  The
+    deployed D5-D7 bundles opt in to the detector's low-cost emission gate so
+    cold-start windows with a single DNS query or connection cannot alert
+    before enough behaviour exists; D2/D3 and ml-only fixtures stay unguarded.
+    """
+
+    if (
+        not metadata.training.get("live_emission_guard")
+        or detector not in ("D5", "D6", "D7")
+    ):
+        return None
+    if detector == "D5":
+        from ndr.features.heuristics import beacon_guard
+
+        return beacon_guard
+    if detector == "D7":
+        from ndr.features.heuristics import dns_guard
+
+        return dns_guard
+    fields = (
+        "service_binary_write_count",
+        "svc_creation_count",
+        "task_creation_count",
+        "wmi_exec_count",
+        "wmi_event_count",
+        "atsvc_count",
+    )
+    return lambda features: any(
+        float(features.get(name, 0.0)) > 0.0 for name in fields
+    )
+
+
 def event_guard(detector: str, *, min_events: int | None = None):
     if detector == "D2":
         from ndr.features.heuristics import scan_guard
@@ -698,6 +733,12 @@ def score_two_component(
         return []
 
     if ml_only:
+        live_guard = _live_emission_guard(detector, metadata)
+        eligible = (
+            [True] * len(snapshots)
+            if live_guard is None
+            else [live_guard(snapshot.features) for snapshot in snapshots]
+        )
         use_iforest_only = iforest_only or m == 1
         if use_iforest_only:
             iforest = joblib.load(model_dir / iforest_filename(level))
@@ -729,7 +770,7 @@ def score_two_component(
                 calibrator_iforest,
                 p_values,
                 threshold,
-                [True] * len(snapshots),
+                eligible,
             )
             supervised = None
             model_type = (
@@ -771,7 +812,7 @@ def score_two_component(
                 calibrator_supervised,
                 p_combined,
                 threshold,
-                [True] * len(snapshots),
+                eligible,
                 beyond,
             )
             model_type = "classification"

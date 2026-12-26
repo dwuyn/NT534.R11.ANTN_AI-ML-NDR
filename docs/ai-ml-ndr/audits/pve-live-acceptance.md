@@ -159,3 +159,18 @@ Lệnh chạy thử: `python lab/pve/live_attacks.py --suite unseen --variants n
 | `nmap_fin` | D2 | chưa chạy | — | — |
 
 Trên 3 lượt: D2 1/1, D3 2/2; **ML-only 3, Suricata 0**; độ trễ alert trung vị 186,4 s, tối đa 261,6 s; 4 alert có 3 bản triage hợp lệ lúc chấm (trung vị 138,8 s). Một lượt/biến thể chỉ là thăm dò, không đủ để kết luận độ chính xác; trước khi chấm đợt 28/12 chưa có FP mới, thời gian sạch cho vòng 3 vẫn đang tích lũy.
+
+## 9. Mở rộng D1/D5/D6/D7 (2026-12-27)
+
+Theo yêu cầu vận hành lab, worker PVE được triển khai thêm D1, D5, D6, D7 (bỏ D4 malware). Bốn bundle `zeek-ml-v1` đã có sẵn từ lab-v3 được hiệu chỉnh lại trên 179 run benign report ngày 17–18/12 (7,46 ngày; không gồm tấn công), rồi ghép cùng D2/D3 trong root `models-live-all`. Với D6, QC nghiêm ngặt loại các run có log SMB thưa, nên hiệu chỉnh chấp nhận run benign có cờ QC cấu trúc; đây là ngoại lệ có chủ ý.
+
+| Detector | Model | Recalibration (179 benign run) | Trạng thái live lúc 00:46 27/12 | Hệ quả |
+|---|---|---|---:|---|
+| D1 | `anomaly_iforest` | threshold 0,99528; 7 901 cửa sổ; F=5/ngày | 44 detection, 0 alert | Chỉ bổ trợ; chưa có recall độc lập |
+| D5 | `beaconing_heuristic_iforest` | suspicion α 1,00e-4, confirmed α 4,98e-5; threshold 0,99995 | 217 detection, 0 alert (guard bật) | Lab-v3 report 2/4, FP 2,95/ngày; **chưa đạt hold** |
+| D6 | `lateral_rule` | threshold 0,99383; 810 cửa sổ; α 6,17e-3 | 2 detection, 0 alert (guard bật) | Lab-v3 supervised 0/14, iforest riêng 4/14; **chưa đạt hold** |
+| D7 | `dns_tunnel_lgbm` | threshold 0,99991; 53 441 cửa sổ; α 9,36e-5 | 36 detection, 0 alert mới (guard bật) | Lab-v3 report 2/6; ba alert giả cold-start trước khi bật guard |
+
+- **Cảm biến và telemetry:** `span.sh` và bộ lọc Zeek/Suricata thêm `10.77.0.40` (Windows/SMB) và `10.88.0.20` (C2); `filebeat-ml` chuyển thêm `dns.log`, `smb_mapping.log`, `smb_files.log`, `dce_rpc.log`. Đã thử TCP 445/139 tới `.40` và một lượt `smbclient` labuser: Zeek tạo `smb_mapping.log`/`smb_files.log`, worker chấm D6 (2 detection).
+- **Guard cold-start:** D5/D6/D7 được đánh dấu `live_emission_guard` trong metadata và `ndr/two_component.py` áp dụng guard phát hiện tương ứng khi cờ bật (D5 `beacon_guard`, D7 `dns_guard`, D6 theo các trường thực thi SMB/RPC). D2/D3 và fixture ml-only không bị ảnh hưởng; 21 test `test_ml_only_contract.py` (contract/low-count) đạt. Trước khi bật guard, D7 tạo 3 alert giả `dns_tunneling` lúc 00:32–00:34 do cửa sổ chỉ có 1 truy vấn `example.test`; các alert này nằm trước mốc sạch mới và được loại khỏi phép đo sau.
+- **Mốc đo mới:** clean start đặt lại lúc `2026-12-27T00:45:35+07:00`; 24 lượt nghiệm thu D2/D3 vẫn hẹn `2026-12-28T01:15:00+07:00`. Worker báo `missing_detectors=[]`, `scoring_errors=0`, `model_versions` đủ 6 model; D1/D5/D6/D7 ở trạng thái **thí nghiệm/demo**, không được tính là đã nghiệm thu theo §1–§3.

@@ -9,7 +9,7 @@ set -euo pipefail
 SOURCE=${SPAN_SOURCE:-vmbr1}
 SENSOR=${SPAN_SENSOR:-veth220i1}
 PREF=770
-HOSTS=(10.77.0.10/31 10.77.0.12/31 10.77.0.30/32)
+HOSTS=(10.77.0.10/31 10.77.0.12/31 10.77.0.30/32 10.77.0.40/32 10.88.0.20/32)
 
 clear_span() {
     tc filter del dev "$SOURCE" ingress pref "$PREF" 2>/dev/null || true
