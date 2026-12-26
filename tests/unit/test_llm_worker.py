@@ -464,6 +464,39 @@ def test_worker_uses_earliest_ingestion_cursor_and_pages_by_id(
     assert [r.alert.alert_id for r in provider.requests][-1] == "alrt-d"
 
 
+def test_results_are_dated_when_the_answer_arrives(
+    tmp_path: Path, fake_es: FakeES, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("ndr.llm.worker.time.monotonic", lambda: clock[0])
+
+    class SlowProvider(RecordingProvider):
+        def complete(self, request):
+            clock[0] += 120.0
+            if request.alert.alert_id == "alrt-c":
+                raise TimeoutError("slow")
+            return super().complete(request)
+
+    for i, name in enumerate("abc"):
+        fake_es.put_alert(
+            f"doc-{name}",
+            _doc(_event(f"alrt-{name}"), ingested=f"2026-12-21T10:00:0{i}Z"),
+        )
+    worker = _worker(tmp_path, fake_es, SlowProvider())
+
+    worker.run_once(now=MOMENT.timestamp())
+
+    delays = {
+        alert_id: datetime.fromisoformat(doc["@timestamp"]) - MOMENT
+        for alert_id, doc in fake_es.triage_docs().items()
+    }
+    assert {k: round(v.total_seconds()) for k, v in delays.items()} == {
+        "alrt-a": 120,
+        "alrt-b": 240,
+        "alrt-c:error": 360,
+    }
+
+
 def test_worker_does_not_reprocess_or_overwrite_success(
     tmp_path: Path, fake_es: FakeES
 ) -> None:

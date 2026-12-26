@@ -347,6 +347,7 @@ class TriageWorker:
         self.provider = provider
         self.state = state if state is not None else TriageState.load(config.state_dir)
         self.rule_lookup = rule_lookup
+        self._pass_started = time.monotonic()
 
     # -- rule refs ---------------------------------------------------------
 
@@ -444,10 +445,16 @@ class TriageWorker:
                 prior_attempts = raw_attempts
 
         digest = ""
+        failure: Exception | None = None
         try:
             ai, digest = self._call_provider(alert, rule_refs, provider_name)
         except Exception as exc:
-            error = _safe_error(exc)
+            failure = exc
+        # A local model takes minutes per alert, so results are dated when the
+        # answer arrived, not when the pass started.
+        now += timedelta(seconds=time.monotonic() - self._pass_started)
+        if failure is not None:
+            error = _safe_error(failure)
             attempts = prior_attempts + 1
             error_document = _build_triage_document(
                 alert,
@@ -785,6 +792,7 @@ class TriageWorker:
             "write_errors": 0,
         }
         self.state.passes += 1
+        self._pass_started = time.monotonic()
 
         retry_ids = self.state.due_retry_ids(now_epoch)
         for alert_id in retry_ids:
