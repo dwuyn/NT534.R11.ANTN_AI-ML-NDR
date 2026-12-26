@@ -116,6 +116,51 @@ def test_plan_has_24_runs_all_variants_and_safe_targets():
     assert [plan.run_id for plan in other] != [plan.run_id for plan in plans]
 
 
+def test_unseen_variants_have_safe_targets_and_distinct_commands():
+    plans = live.build_plan(
+        seed=20261228,
+        gap=300,
+        variants=live.UNSEEN_VARIANTS,
+        repeats=live.UNSEEN_REPEATS,
+    )
+    assert len(plans) == 4
+    assert {plan.variant for plan in plans} == set(live.UNSEEN_VARIANTS)
+    assert Counter(plan.detector for plan in plans) == {"D2": 2, "D3": 2}
+    by_variant = {plan.variant: plan for plan in plans}
+    assert "timeout 2 nc -w 1" in by_variant["nc_sweep"].guest_command
+    assert "nmap -sF" in by_variant["nmap_fin"].guest_command
+    assert "lab-wrong-spray" in by_variant["ssh_user_spray"].guest_command
+    assert "USER labraw" in by_variant["ftp_raw_slow"].guest_command
+    for plan in plans:
+        assert plan.client_ip not in plan.target_ips
+        assert set(plan.target_ips) <= live.LAB_IPS
+        assert plan.victim_ip in plan.target_ips
+
+
+def test_cli_unseen_dry_run_selects_requested_variants(capsys):
+    rc = live.main(
+        [
+            "--suite",
+            "unseen",
+            "--variants",
+            "nc_sweep,ssh_user_spray,ftp_raw_slow",
+            "--repeats",
+            "1",
+            "--seed",
+            "20261228",
+            "--gap",
+            "300",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count("pct exec ") == 3
+    for name in ("nc_sweep", "ssh_user_spray", "ftp_raw_slow"):
+        assert name in out
+    assert "nmap_fin" not in out
+
+
 def test_lab_targets_outside_the_five_ips_are_refused():
     with pytest.raises(ValueError):
         live.assert_lab_target("10.77.0.40")

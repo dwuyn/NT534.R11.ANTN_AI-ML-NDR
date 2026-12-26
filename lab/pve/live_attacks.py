@@ -70,6 +70,15 @@ VARIANTS = (
     "ssh_new_target",
     "ssh_openssh",
 )
+#: Provenance probes kept separate from the 24-run acceptance plan.  None of
+#: these tools/parameter combinations is present in the D2/D3 training data.
+UNSEEN_VARIANTS = (
+    "nc_sweep",
+    "nmap_fin",
+    "ssh_user_spray",
+    "ftp_raw_slow",
+)
+UNSEEN_REPEATS = 1
 VARIANT_DETECTOR = {
     "connect_ports": "D2",
     "service_sweep": "D2",
@@ -79,6 +88,10 @@ VARIANT_DETECTOR = {
     "ftp_users": "D3",
     "ssh_new_target": "D3",
     "ssh_openssh": "D3",
+    "nc_sweep": "D2",
+    "nmap_fin": "D2",
+    "ssh_user_spray": "D3",
+    "ftp_raw_slow": "D3",
 }
 DETECTOR_SCENARIO = {"D2": "port_scan", "D3": "brute_force"}
 
@@ -93,6 +106,10 @@ ESTIMATED_DURATION: dict[str, float] = {
     "ftp_users": 60.0,
     "ssh_new_target": 120.0,
     "ssh_openssh": 420.0,
+    "nc_sweep": 60.0,
+    "nmap_fin": 60.0,
+    "ssh_user_spray": 45.0,
+    "ftp_raw_slow": 45.0,
 }
 RUN_TIMEOUT: dict[str, float] = {
     "connect_ports": 600.0,
@@ -103,6 +120,10 @@ RUN_TIMEOUT: dict[str, float] = {
     "ftp_users": 600.0,
     "ssh_new_target": 900.0,
     "ssh_openssh": 900.0,
+    "nc_sweep": 300.0,
+    "nmap_fin": 300.0,
+    "ssh_user_spray": 300.0,
+    "ftp_raw_slow": 300.0,
 }
 VICTIM_BY_VARIANT = {
     "connect_ports": VICTIM_IP,
@@ -113,6 +134,10 @@ VICTIM_BY_VARIANT = {
     "ftp_users": VICTIM_IP,
     "ssh_new_target": SERVICE_IP,
     "ssh_openssh": VICTIM_IP,
+    "nc_sweep": VICTIM_IP,
+    "nmap_fin": VICTIM_IP,
+    "ssh_user_spray": VICTIM_IP,
+    "ftp_raw_slow": VICTIM_IP,
 }
 
 _RESULT_MARKER = "__NDR_LIVE_EXIT__="
@@ -313,12 +338,119 @@ def _ssh_openssh_command() -> str:
     )
 
 
+def _nc_sweep_command() -> str:
+    ports = " ".join(
+        str(port)
+        for port in (
+            23,
+            25,
+            53,
+            110,
+            111,
+            135,
+            139,
+            389,
+            445,
+            993,
+            995,
+            1433,
+            2375,
+            3306,
+            5432,
+            5900,
+            6379,
+            9200,
+            11211,
+            27017,
+        )
+    )
+    return (
+        "for host in 10.77.0.10 10.77.0.30; do\n"
+        f"  for port in {ports}; do\n"
+        "    timeout 2 nc -w 1 \"$host\" \"$port\" </dev/null >/dev/null 2>&1 || true\n"
+        "    sleep 0.1\n"
+        "  done\n"
+        "done\n"
+        "exit 0\n"
+    )
+
+
+def _nmap_fin_command() -> str:
+    return (
+        "nmap -sF -Pn -n -p "
+        "23,25,53,110,111,135,139,389,445,993,995,1433,2375,3306,5432,"
+        "5900,6379,9200,11211,27017 --max-retries 1 --host-timeout 90s "
+        "10.77.0.10 10.77.0.30"
+    )
+
+
+def _ssh_user_spray_command(seed: int, repeat: int) -> str:
+    rng = _rng(seed, "ssh_user_spray", repeat, "users")
+    users = [
+        f"labspray{index:02d}{rng.randrange(0x10000):04x}"
+        for index in range(1, 21)
+    ]
+    quoted_users = " ".join(shlex.quote(user) for user in users)
+    return (
+        "kh=$(mktemp)\n"
+        'trap \'rm -f "$kh"\' EXIT\n'
+        "rc=0\n"
+        f"for user in {quoted_users}; do\n"
+        "  sshpass -p \"lab-wrong-spray\" ssh -o PreferredAuthentications=password "
+        "-o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 "
+        "-o UserKnownHostsFile=\"$kh\" -o GlobalKnownHostsFile=/dev/null "
+        "-o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "
+        "\"$user@10.77.0.10\" true\n"
+        "  rc=$?\n"
+        "done\n"
+        'exit "$rc"\n'
+    )
+
+
+def _ftp_raw_slow_command() -> str:
+    script = (
+        "import socket, time\n"
+        "host = '10.77.0.10'\n"
+        "for i in range(1, 21):\n"
+        "    sock = None\n"
+        "    try:\n"
+        "        sock = socket.create_connection((host, 21), timeout=5)\n"
+        "        sock.settimeout(5)\n"
+        "        sock.recv(1024)\n"
+        "        sock.sendall(('USER labraw%02d\\r\\n' % i).encode())\n"
+        "        sock.recv(1024)\n"
+        "        sock.sendall(('PASS lab-wrong-ftp-raw-%d\\r\\n' % i).encode())\n"
+        "        sock.recv(1024)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        if sock is not None:\n"
+        "            sock.close()\n"
+        "    time.sleep(1.5)\n"
+    )
+    return f"python3 -c {shlex.quote(script)}"
+
+
 def _guest_command(
     variant: str, seed: int, repeat: int, source_ip: str
 ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     """Return ``(shell_command, targets, required_tools)`` for one variant."""
 
     match variant:
+        case "nc_sweep":
+            targets = (VICTIM_IP, SERVICE_IP)
+            return (_nc_sweep_command(), targets, ("timeout", "nc"))
+        case "nmap_fin":
+            targets = (VICTIM_IP, SERVICE_IP)
+            return (_nmap_fin_command(), targets, ("nmap",))
+        case "ssh_user_spray":
+            return (
+                _ssh_user_spray_command(seed, repeat),
+                (VICTIM_IP,),
+                ("sshpass", "ssh"),
+            )
+        case "ftp_raw_slow":
+            return (_ftp_raw_slow_command(), (VICTIM_IP,), ("python3",))
         case "connect_ports":
             return (
                 f"nmap -sT -Pn -n --top-ports 200 --scan-delay 1s {VICTIM_IP}",
@@ -372,15 +504,26 @@ def _guest_command(
             raise ValueError(f"unknown live variant: {other!r}")
 
 
-def build_plan(*, seed: int = 0, gap: float = DEFAULT_GAP) -> list[RunPlan]:
-    """Build the 24-run plan; shuffled by ``seed`` with clients rotating."""
+def build_plan(
+    *,
+    seed: int = 0,
+    gap: float = DEFAULT_GAP,
+    variants: Sequence[str] = VARIANTS,
+    repeats: int = REPEATS,
+) -> list[RunPlan]:
+    """Build the acceptance plan (24 runs) or a caller-selected variant set."""
 
     if gap < 0:
         raise ValueError("gap must be non-negative")
+    if repeats < 1:
+        raise ValueError("repeats must be at least 1")
+    unknown = [variant for variant in variants if variant not in VARIANT_DETECTOR]
+    if unknown:
+        raise ValueError(f"unknown live variant: {unknown[0]!r}")
     combinations = [
         (variant, repeat)
-        for variant in VARIANTS
-        for repeat in range(1, REPEATS + 1)
+        for variant in variants
+        for repeat in range(1, repeats + 1)
     ]
     random.Random(seed).shuffle(combinations)
 
@@ -613,6 +756,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--gap", type=float, default=DEFAULT_GAP)
     parser.add_argument(
+        "--suite",
+        choices=("acceptance", "unseen"),
+        default="acceptance",
+        help="acceptance: 24 frozen runs; unseen: generalization probes",
+    )
+    parser.add_argument(
+        "--variants",
+        help="comma-separated variant names to run instead of the suite list",
+    )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=None,
+        help="repeats per variant (default: acceptance=3, unseen=1)",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=Path("data/pve-live/attacks.jsonl"),
@@ -625,12 +784,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    suite_variants = UNSEEN_VARIANTS if args.suite == "unseen" else VARIANTS
+    default_repeats = UNSEEN_REPEATS if args.suite == "unseen" else REPEATS
+    variants: Sequence[str] = suite_variants
+    if args.variants:
+        variants = tuple(
+            name.strip() for name in args.variants.split(",") if name.strip()
+        )
+        if not variants:
+            parser.error("--variants must name at least one variant")
+    repeats = default_repeats if args.repeats is None else args.repeats
     try:
-        plans = build_plan(seed=args.seed, gap=args.gap)
+        plans = build_plan(
+            seed=args.seed,
+            gap=args.gap,
+            variants=variants,
+            repeats=repeats,
+        )
     except ValueError as exc:
         parser.error(str(exc))
     if args.dry_run:
-        print_plan(plans, gap=args.gap)
+        print_plan(plans, gap=args.gap, stream=sys.stdout)
         return 0
     if os.geteuid() != 0:
         parser.error("live attacks must run as root on the PVE host")
