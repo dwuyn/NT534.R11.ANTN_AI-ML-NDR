@@ -50,6 +50,17 @@ ML_ONLY_DETECTORS = ("D1", "D2", "D3", "D5", "D6", "D7")
 #: Feature names that copied a heuristic/rule predicate instead of measuring
 #: behaviour. They are excluded from the learned-only contract together with
 #: every ``l0_*`` rule-log column.
+#: D2's learned contract is the failure-destination shape only.  The legacy
+#: ratios, entropies, rate and interval terms let a benign client retrying a
+#: dead service outscore real scans after conformal calibration; the distinct
+#: failed (host, port) counts keep the boundary on the scan shape itself.
+_ML_ONLY_SELECTED_FEATURES = {
+    "D2": (
+        "scan_failed_targets",
+        "scan_failed_hosts",
+        "scan_failed_ports",
+    ),
+}
 _ML_ONLY_EXCLUDED_FEATURES = {
     "D2": frozenset({"scan_trw_alert"}),
     "D3": frozenset({"auth_success_after_burst"}),
@@ -186,11 +197,13 @@ def ml_only_features(detector: str) -> tuple[str, ...]:
         raise ValueError(
             f"detector {detector!r} has no {ML_ONLY_CONTRACT} feature contract"
         )
+    selected = _ML_ONLY_SELECTED_FEATURES.get(detector)
     excluded = _ML_ONLY_EXCLUDED_FEATURES[detector]
     return tuple(
         name
         for name in detector_features(detector)
-        if not name.startswith("l0_")
+        if (selected is None or name in selected)
+        and not name.startswith("l0_")
         and name not in excluded
         and not (detector in _NO_LOOK_BACK and name.startswith("lw"))
     )
