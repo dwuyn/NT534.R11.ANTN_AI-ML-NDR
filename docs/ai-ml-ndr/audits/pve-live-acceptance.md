@@ -1,6 +1,6 @@
 # Nghiệm thu D2/D3 trên PVE
 
-Môi trường đích là lab PVE, không phải VMware. Tiêu chí ở §1–§3 chốt ngày 2026-12-24, khi đợt thu benign chưa xong và chưa có số FP nào. Kết quả ghi ở §4; không sửa tiêu chí sau khi xem số.
+Môi trường đích là lab PVE, không phải VMware. Tiêu chí ở §1–§3 chốt ngày 2026-12-24, khi đợt thu benign chưa xong và chưa có số FP nào. Kết quả và phạm vi kiểm chứng ở §4–§7.
 
 Sửa cùng ngày, vẫn trước mọi kết quả: thêm khoảng cách theo máy nguồn và chỉ đo FP lúc sạch dư âm (§3). Lý do: đặc trưng D2/D3 nhìn lại 6 giờ; khi thử trên laptop, traffic bình thường của máy vừa tấn công vẫn bị báo sau khi tấn công kết thúc, nên giãn cách 20 phút làm recall của đợt sau cao giả tạo.
 
@@ -82,6 +82,58 @@ Số đợt, biến thể, thứ tự và cách tính khớp không đổi.
 
 Model D2 không dùng được ngoài lab: trên IoT-23 còn 1/2 và 18,5 FP/ngày.
 
-## 6. Kết quả chạy thật
+## 6. Kết quả chạy thật vòng 2
 
-Chưa có.
+### 6.1 Chạy thật trên PVE
+
+Chấm bằng `eval_live.py` trên Elasticsearch (alert ML, rule Suricata, triage) từ clean start `2026-12-26T00:22:34+07:00` đến `2026-12-26T15:47:00+07:00`. Cả 24/24 lượt tấn công ở §3 hoàn tất (`status=ok`), từ 11:03 đến 15:25. PVE dừng đột ngột lúc 15:47:05, không có bản ghi shutdown; khởi động lại lúc 23:36:59.
+
+| Chỉ số | Kết quả |
+|---|---:|
+| Recall D2 | 9/12 (0,750; Wilson 95% 0,468–0,911) |
+| Recall D3 | 9/12 (0,750; Wilson 95% 0,468–0,911) |
+| D2 theo biến thể | `service_sweep` 0/3; `connect_ports`, `python_slow`, `udp_ports` 3/3 |
+| D3 theo biến thể | `ssh_openssh` 0/3; `ftp_slow`, `ftp_users`, `ssh_new_target` 3/3; không tính `ssh_openssh` 9/9 |
+| FP trên thời gian sạch | 0 `port_scan`, 0 `brute_force`; thời gian sạch 38 530 s (0,45 ngày); 0/ngày, khoảng tin cậy 95% trên [0; 8,27]/ngày |
+| Alert ML / Suricata | ML-only 16, cả hai 2, chỉ Suricata 0, không bên nào 6 |
+| Độ trễ alert (bắt đầu đợt → event.created) | trung vị 195,5 s; tối đa 223,1 s (n=18) |
+| Triage | 28 alert, 28/28 hợp lệ; trễ trung vị 2 614,8 s |
+
+Thời gian sạch 10,7 giờ chưa đủ tiêu chí 24 giờ/3 ngày; vì vậy FP 0 chưa đủ kết luận, cận trên 95% còn 8,27 alert/ngày. PVE dừng trước khi đo xong. Nguyên nhân dừng chưa xác định: ngay trước lúc dừng không có OOM (dùng 9,3 GB, còn trống 6,2 GB, swap 1,5 GB, `memory pressure full` bằng 0), không có kernel panic mới; `last` đã ghi các lần boot kiểu `crash` trước đó (từ tháng 10, trước khi lab chạy). Đây có thể là lỗi phần cứng hoặc hệ điều hành của máy PVE, không phải do OOM của model.
+
+### 6.2 Đối chiếu trên log PVE đã lưu
+
+Chấm lại hai bundle bằng đúng phiên bản mã tương ứng trên cùng snapshot Zeek của vòng 2. Snapshot cục bộ có 19/24 lượt dự kiến, cả 19 có nhãn `ok`. Một lượt được tính là phát hiện nếu có cửa sổ cảnh báo đúng detector, đúng máy nguồn và giao với thời gian của lượt đó.
+
+| Detector | Bundle vòng 2 | Bundle vòng 3 | Khác biệt trên snapshot |
+|---|---:|---:|---|
+| D2 | 8/9 | 9/9 | `service_sweep`: 0/1 → 1/1 |
+| D3 | 7/10 | 10/10 | `ssh_openssh`: 0/3 → 3/3 |
+
+Bundle vòng 3 qua kiểm tra `SHA256SUMS` và được `load_models(..., ml_only=True)` chấp nhận. Các lượt trên snapshot đã dùng để phát triển vòng 3, nên đây là kiểm tra hồi quy, không phải recall độc lập. Không có cửa sổ cảnh báo không khớp nhãn trên snapshot, nhưng số đó không thay thế FP/ngày trên thời gian benign mới. Sau khi PVE khởi động lại, bundle vòng 3 đã được triển khai cho worker (`MODEL_ROOT=/data/models-live-r3`, ảnh worker xây lại, `load_models(..., ml_only=True)` chấp nhận) và đợt benign mới bắt đầu lúc 23:50:54 26/12; 24 lượt tấn công mới (seed 20261227) lên lịch 00:15:00 28/12 (+07). **Chưa có kết quả live vòng 3.**
+
+## 7. Vòng 3: sửa hai điểm mù của vòng 2
+
+Trên snapshot ở §6, D2 bỏ sót `service_sweep` và D3 bỏ sót `ssh_openssh`.
+
+- Trong thử nghiệm phát triển với hard negative, model D2 dùng 16 đặc trưng chấm một cửa sổ benign có hai đích lỗi cao hơn các cửa sổ quét đã lưu. Hiệu chuẩn có cửa sổ benign này làm giảm recall khi chấm lại snapshot. Đây là thử nghiệm hiệu chuẩn, không phải kết quả live của bundle vòng 2.
+- D3 không có đặc trưng nào nhìn phiên SSH có `auth_attempts=0`; Zeek không ghi verdict cho client OpenSSH hiện đại, nên 40 lần sai mật khẩu chỉ tạo 40 phiên unresolved, các cửa sổ D3 có 0 lần thất bại và không bao giờ mở cảnh báo.
+
+Thay đổi:
+
+- D2 `zeek-ml-v1` chỉ còn 3 đặc trưng `scan_failed_targets`, `scan_failed_hosts`, `scan_failed_ports` (số đích lỗi phân biệt). Các đặc trưng cũ vẫn tính cho heuristic/audit nhưng không đi vào model học. D3 thêm `ssh_unresolved_count` (số phiên SSH không có verdict trong cửa sổ); `load_auth_records(include_unresolved=True)` chỉ dùng trong hợp đồng ML-only.
+- Dữ liệu phát triển vòng 3: 30 block `result-v5` được bổ sung **4 đợt thử dịch vụ chết mỗi block** (cổng đóng 3306/8080 trên máy lab; 1–12 lần thử, 10% hai cổng cùng máy) trong train, calibration và holdout. Các block gốc đã có sẵn ~16 phiên SSH unresolved mỗi block (≈ tỷ lệ live 2,7 phiên/giờ), nên không bổ sung thêm unresolved; thử bổ sung gấp đôi đã tạo cụm 3 phiên/5 phút không có trong workload thật và gây 1 alert giả.
+- Train vòng 3 thêm 9 lượt D2 và 10 lượt D3 cắt từ snapshot vòng 2 (kèm bản ghép vào block fit). Các lượt đó chỉ dùng để kiểm tra hồi quy, không dùng để kết luận recall độc lập.
+- Workload benign live được thêm thử lại dịch vụ chết (curl cổng 3306/8080 đóng) để vừa tạo hard negative thật, vừa kiểm tra FP.
+
+| Đo trên dữ liệu phát triển | D2 (3 đặc trưng) | D3 (10 đặc trưng) |
+|---|---:|---:|
+| Cửa sổ calibration / alpha | 10 823 / 2,31e-4 | 5 007 / 4,99e-4 |
+| Alert trên holdout tăng cường (3 ngày) | 0 | 0 |
+| Alert trên holdout sạch (3 ngày) | 0 | 0 |
+| Run vòng 2 trên snapshot cục bộ | Xem §6 | Xem §6 |
+| Run report PVE đã lưu, chấm trực tiếp | 7/7 (masscan 3, nmap_horizontal 4) | 10/10 (hydra_ftp 4, spray 4, success_after_fail 2) |
+| Cửa sổ benign có lỗi/unresolved được chấm | 270 cửa sổ, 0 alert | 914 cửa sổ, 0 alert |
+| Alert không khớp nhãn trên snapshot vòng 2 | 0 | 0 |
+
+Giới hạn: D2 chỉ dùng số đích lỗi, nên quét chỉ toàn cổng mở (không sinh kết nối lỗi) có thể lọt; độ khái quát ngoài lab chưa đo lại (các số IoT-23 ở mục 5 thuộc model vòng 2 đầy đủ đặc trưng). Các block đánh giá đã được dùng để chọn model; bản tăng cường còn chứa hard negative tổng hợp. Để nghiệm thu vòng 3 cần log có nhãn chưa dùng để fit/chọn model và thời lượng benign mới đủ để đo FP theo tiêu chí ở §1–§3; kết quả sẽ được chấm sau đợt 28/12.
