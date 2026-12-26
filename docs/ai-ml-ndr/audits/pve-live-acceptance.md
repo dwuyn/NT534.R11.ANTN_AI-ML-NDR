@@ -72,6 +72,14 @@ Mở sau khi đã xem kết quả vòng 1. Giới hạn FP, recall, phạm vi (�
 
 **Các số này không phải kiểm chứng độc lập.** 12 block FP đã được xem nhiều lần khi so sánh cách train, và toàn bộ tấn công PVE đã nằm trong tập train. Kết luận chỉ dựa trên phần chạy thật: benign mới sau khi khóa model và 24 đợt tấn công ở §3.
 
+**Sửa lịch chạy thật, 2026-12-26 11:00**, khi chưa đợt tấn công nào chạy và benign đang có 0 FP sau 10,6 giờ. Khoảng cách 6 giờ 5 phút ở §3 đặt ra vì model vòng 1 nhìn lại 6 giờ. Model vòng 2 không còn phần đó: ghép 9 kiểu tấn công (18 lượt) vào benign, mọi cửa sổ sau khi tấn công kết thúc có điểm giống hệt khi không có tấn công. Do đó:
+
+- Các đợt cách nhau ít nhất 5 phút, cùng máy nguồn ít nhất 25 phút (đủ để không chung cửa sổ 5 phút hay nhóm alert 15 phút).
+- Thời gian sạch để đo FP là ngoài khoảng từ lúc đợt bắt đầu tới 20 phút sau khi kết thúc.
+- Bắt đầu tấn công ngay thay vì đợi đủ 24 giờ benign; phần benign còn lại đo tiếp sau đợt cuối, tổng vẫn ít nhất 24 giờ.
+
+Số đợt, biến thể, thứ tự và cách tính khớp không đổi.
+
 Model D2 không dùng được ngoài lab: trên IoT-23 còn 1/2 và 18,5 FP/ngày.
 
 ## 6. Kết quả chạy thật

@@ -20,9 +20,9 @@ the nearest ``start_ts`` to the alert's start (tie broken by ``run_id``) wins.
 Failed runs (``status: "failed"``) are excluded from recall but their matching
 alerts are reported as ``failed_run_alerts``.
 
-D2/D3 features look back 6 h, so a source stays suspicious long after its run.
 False positives are therefore counted only in clean time: outside
-``[run start, run end + 6 h 5 min]`` of every run.  Unmatched alerts inside that
+``[run start, run end + 20 min]`` of every run (one detection window plus one
+alert group).  Unmatched alerts inside that
 time are not FP but are listed as ``attack_unmatched`` (evidence overlaps a run
 of the same source), ``residue`` (same source, later) or ``other_source``.
 """
@@ -56,8 +56,8 @@ TRIAGE_INDEX = "ndr-ml-triage"
 
 DETECTOR_WINDOW_SECONDS: dict[str, float] = {"D2": 300.0, "D3": 300.0}
 DEFAULT_WINDOW_SECONDS = 300.0
-#: 6 h feature horizon plus one detection window.
-CONTAMINATION_SECONDS = 21900.0
+#: One 5 min detection window plus one 15 min alert group.
+CONTAMINATION_SECONDS = 1200.0
 SCENARIO_DETECTOR = {"port_scan": "D2", "brute_force": "D3"}
 SURICATA_END_SLACK_SECONDS = 60.0
 
@@ -594,7 +594,7 @@ def evaluate_live(
         },
     }
 
-    # (d) FP over clean time: no run, and no run still inside a 6 h lookback.
+    # (d) FP over clean time: no run, and none that a window or alert still holds.
     contaminated: list[tuple[datetime, datetime, str | None]] = [
         (
             record.run.start_ts,

@@ -147,9 +147,9 @@ def test_lab_targets_outside_the_five_ips_are_refused():
 
 def test_dry_run_prints_plan_and_estimated_total_without_executing():
     plans = live.build_plan(seed=4, gap=1200)
-    # Seven waits for the 6 h 5 min source gap dominate the 24-run schedule.
     total = live.estimated_total_seconds(plans, 1200)
-    assert 7 * live.SOURCE_GAP < total < 56 * 3600
+    assert 23 * 1200 < total < 12 * 3600
+    assert live.estimated_total_seconds(plans, live.DEFAULT_GAP) < 6 * 3600
     buffer = io.StringIO()
     live.print_plan(plans, gap=1200, stream=buffer)
     text = buffer.getvalue()
@@ -457,7 +457,7 @@ def test_match_requires_source_scenario_and_window():
             at(150),
             at(200),
         ),
-        # same source, window starts after the run but 6 h features still see it
+        # same source, window starts after the run but its alert group may still hold the run
         _alert(
             "a-outside",
             "10.77.0.11",
@@ -689,9 +689,9 @@ def test_suricata_nested_and_dotted_fields_and_ml_vs_rule_sets():
     }
 
 
-def test_fp_counts_only_time_clean_of_the_six_hour_lookback():
-    # Clean: 0..1800 before the run and the last 1000 s after end + 6 h 5 min.
-    start, end = at(0), at(2400 + 21900 + 1000)
+def test_fp_counts_only_time_no_attack_can_still_influence():
+    # Clean: 0..1800 before the run and the last 1000 s after end + 20 min.
+    start, end = at(0), at(2400 + 1200 + 1000)
     run = _record(
         "run-fp", "connect_ports", "D2", "10.77.0.11", at(1800), at(2400)
     )
@@ -699,9 +699,9 @@ def test_fp_counts_only_time_clean_of_the_six_hour_lookback():
         _alert("fp-before", "10.77.0.12", "port_scan", at(100), at(150)),
         _alert("hit", "10.77.0.11", "port_scan", at(2500), at(2550)),
         _alert("mixed", "10.77.0.11", "brute_force", at(2450), at(2500)),
-        _alert("residue", "10.77.0.11", "port_scan", at(20000), at(20050)),
-        _alert("other", "10.77.0.13", "port_scan", at(20000), at(20050)),
-        _alert("fp-after", "10.77.0.11", "port_scan", at(24400), at(24400)),
+        _alert("residue", "10.77.0.11", "port_scan", at(3000), at(3050)),
+        _alert("other", "10.77.0.13", "port_scan", at(3000), at(3050)),
+        _alert("fp-after", "10.77.0.11", "port_scan", at(4000), at(4000)),
     ]
     result = ev.evaluate_live([run], alerts, [], [], start=start, end=end)
     port = result["fp"]["port_scan"]

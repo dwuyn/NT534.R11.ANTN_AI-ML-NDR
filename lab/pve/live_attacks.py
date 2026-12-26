@@ -5,9 +5,9 @@ Eight variants from ``docs/ai-ml-ndr/audits/pve-live-acceptance.md`` section 3
 run three times each (24 runs) in an order shuffled by ``--seed``.  The source
 container rotates over CT 210/211/212 (10.77.0.11-13) and every run is
 executed through ``pct exec <vmid> --keep-env 0 -- ...`` on a client.  A new
-run starts at least ``--gap`` seconds (default 1200) after the previous run
-ends, and at least ``SOURCE_GAP`` after the previous run of the same source:
-D2/D3 look back 6 h, so an earlier run would otherwise help detect this one.
+run starts at least ``--gap`` seconds (default 300, one detection window)
+after the previous run ends, and at least ``SOURCE_GAP`` after the previous run
+of the same source, so two runs never share a window or a grouped alert.
 
 The output is an append-only JSONL file; each line is one run and is fsynced,
 so rerunning with the same seed and output file skips runs already recorded
@@ -54,9 +54,9 @@ LAB_ORDER = (VICTIM_IP, *CLIENT_IPS, SERVICE_IP)
 LAB_IPS = frozenset(LAB_ORDER)
 
 REPEATS = 3
-DEFAULT_GAP = 1200.0
-#: 6 h feature horizon plus one 5 min detection window.
-SOURCE_GAP = 21900.0
+DEFAULT_GAP = 300.0
+#: One 15 min alert group, one 5 min detection window and 5 min of slack.
+SOURCE_GAP = 1500.0
 SSH_USER = "labadmin"
 FAKE_PASSWORD_PREFIX = "lab-wrong"
 

@@ -59,7 +59,7 @@ Chỉ làm khi không có đợt thu benign nào đang chạy: cài đặt gây 
 
 ## Tấn công kiểm tra
 
-Trên host PVE, sau ít nhất 24 giờ chạy benign. Đợt chạy khoảng 2 ngày và chạy tiếp được nếu bị ngắt:
+Trên host PVE, khi workload benign đang chạy. Đợt chạy khoảng 4–5 giờ và chạy tiếp được nếu bị ngắt:
 
 ```sh
 python3 lab/pve/live_attacks.py --seed 20261226 --out /root/attacks.jsonl --dry-run
