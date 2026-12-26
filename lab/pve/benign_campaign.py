@@ -217,6 +217,30 @@ def workload(vmid, public_key, password, stop, counters, lock, smoke):
         ).returncode
         with lock:
             counters["http_ok" if rc == 0 else "http_error"] += 1
+        if smoke or rng.random() < 0.01:
+            # A client occasionally retries a service that is down.  Closed
+            # ports 3306/8080 on lab hosts yield refused connections (REJ):
+            # the benign hard negative for the scan model's failure shape.
+            target = rng.choice(("10.77.0.10", "10.77.0.30"))
+            port = rng.choice((3306, 8080))
+            for _ in range(rng.choice((1, 1, 2, 3))):
+                rc = guest(
+                    vmid,
+                    "curl",
+                    "-sS",
+                    "--max-time",
+                    "2",
+                    "-o",
+                    "/dev/null",
+                    f"http://{target}:{port}/",
+                    check=False,
+                ).returncode
+                with lock:
+                    counters[
+                        "dead_service" if rc != 0 else "dead_service_unexpected"
+                    ] += 1
+                if stop.wait(rng.uniform(3, 12)):
+                    return
         iteration += 1
         if smoke or stop.wait(rng.uniform(65, 160)):
             return
