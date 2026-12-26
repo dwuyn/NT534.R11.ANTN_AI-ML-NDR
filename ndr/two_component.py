@@ -958,7 +958,7 @@ def snapshots_for_run(
             _require_ml_profile_version(profile, model_dir / "baseline.json")
         return _finish(
             build_brute_snapshots(
-                load_auth_records(run_dir),
+                load_auth_records(run_dir, include_unresolved=ml_only),
                 profile,
                 min_events=int(training.get("min_events", BRUTE_MIN_EVENTS)),
                 window_sec=int(

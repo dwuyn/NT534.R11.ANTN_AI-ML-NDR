@@ -80,6 +80,11 @@ def test_golden_scan_window_features() -> None:
     assert features["scan_interval_cv"] == pytest.approx(0)
     assert features["scan_novel_dst_ratio"] == pytest.approx(0.5)
     assert features["scan_no_payload_ratio"] == pytest.approx(0.75)
+    # Nine failed contacts cover six distinct (host, port) targets on two
+    # hosts and six ports; repeated retries of one dead service stay at one.
+    assert features["scan_failed_targets"] == pytest.approx(6)
+    assert features["scan_failed_hosts"] == pytest.approx(2)
+    assert features["scan_failed_ports"] == pytest.approx(6)
     # First contact with 10.0.0.3 is a REJ failure; 10.0.0.2 is known from
     # the benign baseline and does not update the walk.
     assert features["scan_trw_llr"] == pytest.approx(math.log(4))
@@ -175,7 +180,7 @@ def test_build_scan_snapshots_entity_and_min_events() -> None:
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 4
     snapshot = snapshots[0]
     assert snapshot.snapshot_id == "fs-scan-720-300-10.0.0.1"
-    assert snapshot.feature_set_version == "v0.8.0"
+    assert snapshot.feature_set_version == "v0.9.0"
     assert snapshot.window.size_sec == 300
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"

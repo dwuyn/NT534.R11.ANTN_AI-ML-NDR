@@ -53,7 +53,7 @@ from ndr.zeek import ConnRecord
 SCAN_WINDOW_SECONDS = 300
 SCAN_WINDOW_HOP_SECONDS = 60
 SCAN_MIN_EVENTS = 10
-SCAN_FEATURE_SET_VERSION = "v0.8.0"
+SCAN_FEATURE_SET_VERSION = "v0.9.0"
 
 #: TRW steps: a failure multiplies the likelihood ratio by
 #: (1-theta1)/(1-theta0), a success by theta1/theta0.  The alert bound is the
@@ -81,6 +81,11 @@ SCAN_FEATURE_NAMES: tuple[str, ...] = (
     "scan_interval_cv",
     "scan_novel_dst_ratio",
     "scan_no_payload_ratio",
+    # Distinct failed destinations. Ratios cannot tell a client retrying one
+    # dead service from a scan, and normal traffic dilutes them.
+    "scan_failed_targets",
+    "scan_failed_hosts",
+    "scan_failed_ports",
     "scan_trw_llr",
     "scan_trw_alert",
 ) + LONG_WINDOW_CONN_FEATURES + LAYER0_ALL_FEATURES
@@ -196,7 +201,8 @@ def compute_scan_features(
     count = float(len(records))
     hosts = {record.resp_h for record in records}
     ports = {record.resp_p for record in records}
-    failed = sum(1 for record in records if is_failed_conn(record))
+    failures = [record for record in records if is_failed_conn(record)]
+    failed = len(failures)
     syn_only = sum(1 for record in records if record.conn_state == "S0")
     port_bits = port_entropy([record.resp_p for record in records])
     host_bits = port_entropy([record.resp_h for record in records])
@@ -234,6 +240,11 @@ def compute_scan_features(
             if record.orig_bytes == 0 and record.resp_bytes == 0
         )
         / count,
+        "scan_failed_targets": float(
+            len({(record.resp_h, record.resp_p) for record in failures})
+        ),
+        "scan_failed_hosts": float(len({record.resp_h for record in failures})),
+        "scan_failed_ports": float(len({record.resp_p for record in failures})),
         "scan_trw_llr": float(trw_llr),
         "scan_trw_alert": alert,
     }

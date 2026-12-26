@@ -54,6 +54,33 @@ def test_golden_ssh_window_features() -> None:
     assert features["ftp_530_ratio"] == pytest.approx(0.0)
     assert features["auth_fails_before_success"] == pytest.approx(6.0)
     assert features["auth_success_after_burst"] == pytest.approx(1.0)
+    assert features["ssh_unresolved_count"] == pytest.approx(0.0)
+
+
+def test_unresolved_ssh_sessions_are_counted_without_touching_attempts() -> None:
+    records = _ssh_records()
+    unresolved = [
+        _record(ts=float(i), uid=f"u{i}", attempts=0, failed=False, client="OpenSSH")
+        for i in range(7)
+    ]
+    features = compute_brute_features([*records, *unresolved], _baseline())
+
+    assert features["ssh_unresolved_count"] == pytest.approx(7.0)
+    assert features["auth_conn_count"] == pytest.approx(10.0)
+    assert features["auth_fail_count"] == pytest.approx(9.0)
+
+
+def test_only_unresolved_sessions_keep_the_window_scoreable() -> None:
+    # ML-only D3 must open a scored window for an OpenSSH brute force whose
+    # every session has no auth verdict; outcome counts stay zero.
+    records = [_record(attempts=0, failed=False)] * 5
+    features = compute_brute_features(records, _baseline())
+
+    assert features["ssh_unresolved_count"] == pytest.approx(5.0)
+    assert features["auth_conn_count"] == pytest.approx(0.0)
+    assert features["auth_fail_count"] == pytest.approx(0.0)
+    assert features["auth_fail_ratio"] == pytest.approx(0.0)
+    assert features["auth_interval_cv"] == pytest.approx(0.0)
 
 
 def test_success_before_failure_does_not_set_flag() -> None:
@@ -113,7 +140,7 @@ def test_build_brute_snapshots_drops_small_windows() -> None:
     assert {snapshot.window.type for snapshot in snapshots} == {"sliding"}
     assert len({snapshot.snapshot_id for snapshot in snapshots}) == 5
     snapshot = snapshots[0]
-    assert snapshot.feature_set_version == "v0.9.0"
+    assert snapshot.feature_set_version == "v0.10.0"
     assert snapshot.entity.type == "host"
     assert snapshot.entity.src_ip == "10.0.0.1"
     assert snapshot.context["service"] == "ssh"
@@ -264,6 +291,8 @@ def test_zero_attempt_ssh_records_are_not_auth_events(tmp_path: Path) -> None:
     )
 
     assert load_auth_records(run_dir) == []
+    kept = load_auth_records(run_dir, include_unresolved=True)
+    assert [(record.attempts, record.failed) for record in kept] == [(0, False)]
 
 
 def test_ftp_only_user_and_pass_commands_are_attempts(tmp_path: Path) -> None:

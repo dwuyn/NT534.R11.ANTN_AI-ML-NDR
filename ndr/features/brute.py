@@ -30,7 +30,7 @@ from ndr.zeek import ConnRecord, iter_conn_jsonl, iter_ftp_jsonl, iter_ssh_jsonl
 BRUTE_WINDOW_SECONDS = 300
 BRUTE_WINDOW_HOP_SECONDS = 60
 BRUTE_MIN_EVENTS = 5
-BRUTE_FEATURE_SET_VERSION = "v0.9.0"
+BRUTE_FEATURE_SET_VERSION = "v0.10.0"
 
 BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "auth_fail_count",
@@ -43,6 +43,7 @@ BRUTE_FEATURE_NAMES: tuple[str, ...] = (
     "ftp_530_ratio",
     "auth_fails_before_success",
     "auth_success_after_burst",
+    "ssh_unresolved_count",
 ) + LONG_WINDOW_CONN_FEATURES + LAYER0_ALL_FEATURES
 
 SSH_SERVICE = "ssh"
@@ -87,8 +88,15 @@ class AuthRecord:
         return float(max(0, self.attempts - (1 if self.success else 0)))
 
 
-def load_auth_records(run_dir: Path) -> list[AuthRecord]:
+def load_auth_records(
+    run_dir: Path, *, include_unresolved: bool = False
+) -> list[AuthRecord]:
     """Load SSH and FTP auth records from one run directory.
+
+    ``include_unresolved`` keeps SSH sessions for which Zeek reached no
+    verdict (``attempts == 0``). Zeek cannot tell a wrong password from a
+    closed session with recent OpenSSH, so a whole brute force looks like
+    this; the sessions only feed ``ssh_unresolved_count``.
 
     ``conn.jsonl`` is optional; when present it supplies ``orig_bytes``
     keyed by connection UID. Missing auth logs simply produce no records.
@@ -104,7 +112,7 @@ def load_auth_records(run_dir: Path) -> list[AuthRecord]:
     ssh_path = run_dir / "ssh.jsonl"
     if ssh_path.is_file():
         for record in iter_ssh_jsonl(ssh_path):
-            if record.auth_attempts <= 0:
+            if record.auth_attempts <= 0 and not include_unresolved:
                 # A connection that closed before authenticating is not an
                 # auth attempt; counting it inflates the benign failure rate.
                 continue
@@ -117,7 +125,7 @@ def load_auth_records(run_dir: Path) -> list[AuthRecord]:
                     dst_port=record.resp_p,
                     service=SSH_SERVICE,
                     success=record.auth_success,
-                    failed=not record.auth_success,
+                    failed=record.auth_attempts > 0 and not record.auth_success,
                     attempts=record.auth_attempts,
                     client=record.client,
                     reply_code=None,
@@ -188,6 +196,9 @@ def compute_brute_features(
     if not records:
         raise ValueError("cannot compute features for an empty auth window")
 
+    unresolved = sum(1 for record in records if record.attempts <= 0)
+    if unresolved:
+        records = [record for record in records if record.attempts > 0]
     count = float(len(records))
     failed_attempts = sum(record.failed_attempts for record in records)
     total_attempts = sum(max(0, record.attempts) for record in records)
@@ -241,6 +252,7 @@ def compute_brute_features(
         "auth_success_after_burst": (
             1.0 if fails_before_success >= SUCCESS_BURST_FAILURES else 0.0
         ),
+        "ssh_unresolved_count": float(unresolved),
     }
 
 
