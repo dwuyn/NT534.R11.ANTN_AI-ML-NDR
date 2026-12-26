@@ -110,7 +110,7 @@ Chấm lại hai bundle bằng đúng phiên bản mã tương ứng trên cùng
 | D2 | 8/9 | 9/9 | `service_sweep`: 0/1 → 1/1 |
 | D3 | 7/10 | 10/10 | `ssh_openssh`: 0/3 → 3/3 |
 
-Bundle vòng 3 qua kiểm tra `SHA256SUMS` và được `load_models(..., ml_only=True)` chấp nhận. Các lượt trên snapshot đã dùng để phát triển vòng 3, nên đây là kiểm tra hồi quy, không phải recall độc lập. Không có cửa sổ cảnh báo không khớp nhãn trên snapshot, nhưng số đó không thay thế FP/ngày trên thời gian benign mới. Sau khi PVE khởi động lại, bundle vòng 3 đã được triển khai cho worker (`MODEL_ROOT=/data/models-live-r3`, ảnh worker xây lại, `load_models(..., ml_only=True)` chấp nhận) và đợt benign mới bắt đầu lúc 23:50:54 26/12; 24 lượt tấn công mới (seed 20261227) lên lịch 00:15:00 28/12 (+07). **Chưa có kết quả live vòng 3.**
+Bundle vòng 3 qua kiểm tra `SHA256SUMS` và được `load_models(..., ml_only=True)` chấp nhận. Các lượt trên snapshot đã dùng để phát triển vòng 3, nên đây là kiểm tra hồi quy, không phải recall độc lập. Không có cửa sổ cảnh báo không khớp nhãn trên snapshot, nhưng số đó không thay thế FP/ngày trên thời gian benign mới. Sau khi PVE khởi động lại, bundle vòng 3 đã được triển khai cho worker (`MODEL_ROOT=/data/models-live-r3`, ảnh worker xây lại, `load_models(..., ml_only=True)` chấp nhận) và đợt benign mới bắt đầu lúc 23:50:54 26/12; 24 lượt tấn công mới (seed 20261227) lên lịch 01:15:00 28/12 (+07). Ba biến thể chưa từng train được chạy lúc 00:01–00:14 27/12 (§8) và ghi cùng file; timer dời từ 00:15 lên 01:15 để giữ ít nhất 24 giờ benign sạch sau dư âm của đợt chạy thử. **Chưa có kết quả live vòng 3.**
 
 ## 7. Vòng 3: sửa hai điểm mù của vòng 2
 
@@ -137,3 +137,25 @@ Thay đổi:
 | Alert không khớp nhãn trên snapshot vòng 2 | 0 | 0 |
 
 Giới hạn: D2 chỉ dùng số đích lỗi, nên quét chỉ toàn cổng mở (không sinh kết nối lỗi) có thể lọt; độ khái quát ngoài lab chưa đo lại (các số IoT-23 ở mục 5 thuộc model vòng 2 đầy đủ đặc trưng). Các block đánh giá đã được dùng để chọn model; bản tăng cường còn chứa hard negative tổng hợp. Để nghiệm thu vòng 3 cần log có nhãn chưa dùng để fit/chọn model và thời lượng benign mới đủ để đo FP theo tiêu chí ở §1–§3; kết quả sẽ được chấm sau đợt 28/12.
+
+## 8. Biến thể chưa từng train
+
+Bốn biến thể ngoài 8 kiểu của vòng 2/3 nằm trong `UNSEEN_VARIANTS` của `lab/pve/live_attacks.py`; chúng không có trong bất kỳ tập train nào và không làm đổi kế hoạch 24 lượt mặc định (`--suite acceptance`).
+
+| Detector | Biến thể | Hành vi |
+|---|---|---|
+| D2 | `nc_sweep` | `nc -w 1` quét 20 cổng đóng trên `10.77.0.10` và `10.77.0.30`, cách 0,1 s |
+| D2 | `nmap_fin` | `nmap -sF` quét FIN cùng 20 cổng và hai đích |
+| D3 | `ssh_user_spray` | 20 tài khoản ngẫu nhiên, một mật khẩu sai, bằng client OpenSSH |
+| D3 | `ftp_raw_slow` | socket Python gửi `USER`/`PASS` FTP 20 lần, cách 1,5 s |
+
+Lệnh chạy thử: `python lab/pve/live_attacks.py --suite unseen --variants nc_sweep,ssh_user_spray,ftp_raw_slow --repeats 1 --seed 20261228 --gap 300 --out /root/ndr-live-attacks.jsonl`. Đã chạy 1 lượt mỗi biến thể đầu tiên (chưa chạy `nmap_fin`):
+
+| Biến thể | Detector | Thời gian (+07) | Kết quả | Alert |
+|---|---|---|---:|---|
+| `nc_sweep` | D2 | 00:01:10–00:01:17 | 1/1 | 1 alert `port_scan` |
+| `ftp_raw_slow` | D3 | 00:06:17–00:07:48 | 1/1 | 1 alert `brute_force` |
+| `ssh_user_spray` | D3 | 00:12:49–00:13:50 | 1/1 | 2 alert `brute_force` (cửa sổ trượt) |
+| `nmap_fin` | D2 | chưa chạy | — | — |
+
+Trên 3 lượt: D2 1/1, D3 2/2; **ML-only 3, Suricata 0**; độ trễ alert trung vị 186,4 s, tối đa 261,6 s; 4 alert có 3 bản triage hợp lệ lúc chấm (trung vị 138,8 s). Một lượt/biến thể chỉ là thăm dò, không đủ để kết luận độ chính xác; trước khi chấm đợt 28/12 chưa có FP mới, thời gian sạch cho vòng 3 vẫn đang tích lũy.

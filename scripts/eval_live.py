@@ -510,6 +510,7 @@ def evaluate_live(
     # (a) Recall by variant and detector, with Wilson 95% intervals.
     variant_totals: Counter[str] = Counter()
     variant_detected: Counter[str] = Counter()
+    variant_detectors: dict[str, str] = {}
     detector_totals: Counter[str] = Counter()
     detector_detected: Counter[str] = Counter()
     d3_without_total = 0
@@ -517,6 +518,7 @@ def evaluate_live(
     for record in successful:
         run = record.run
         hit = run.run_id in detected_run_ids
+        variant_detectors.setdefault(record.variant, record.detector)
         variant_totals[record.variant] += 1
         detector_totals[record.detector] += 1
         if hit:
@@ -757,6 +759,7 @@ def evaluate_live(
             for record in failed
         ],
         "recall_by_variant": recall_by_variant,
+        "variant_detectors": variant_detectors,
         "recall_by_detector": recall_by_detector,
         "delay_seconds": delay_summary,
         "suricata": suricata_summary,
@@ -827,16 +830,7 @@ def format_table(result: Mapping[str, Any]) -> str:
     lines.append(
         "Variant                    Det  Detected/Total  Recall  Wilson95"
     )
-    detector_for_variant: dict[str, str] = {
-        "connect_ports": "D2",
-        "service_sweep": "D2",
-        "python_slow": "D2",
-        "udp_ports": "D2",
-        "ftp_slow": "D3",
-        "ftp_users": "D3",
-        "ssh_new_target": "D3",
-        "ssh_openssh": "D3",
-    }
+    detector_for_variant: dict[str, str] = result.get("variant_detectors", {})
     for variant, stats in result["recall_by_variant"].items():
         lines.append(
             f"{variant:<26} {detector_for_variant.get(variant, '?'):<4} "
