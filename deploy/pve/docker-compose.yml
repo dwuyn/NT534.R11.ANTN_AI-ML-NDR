@@ -121,10 +121,11 @@ services:
     restart: unless-stopped
     mem_limit: 1500m
 
-  # Chỉ nghe loopback; triage dùng chung network namespace nên không cần mở cổng.
+  # --cache-ram 0: bộ đệm prompt mặc định phình dần, đẩy trọng số model ra đĩa và mọi
+  # yêu cầu quá hạn. Chỉ nghe loopback; triage dùng chung network namespace nên không cần mở cổng.
   llm:
     image: ghcr.io/ggml-org/llama.cpp:server
-    command: ["-m", "/models/${LLM_FILE:?run setup.sh}", "--alias", "${LLM_NAME:?run setup.sh}", "--host", "127.0.0.1", "--port", "8000", "-c", "8192", "-np", "1", "-t", "${LLM_THREADS:-3}", "--reasoning-budget", "0"]
+    command: ["-m", "/models/${LLM_FILE:?run setup.sh}", "--alias", "${LLM_NAME:?run setup.sh}", "--host", "127.0.0.1", "--port", "8000", "-c", "4096", "--cache-ram", "0", "-np", "1", "-t", "${LLM_THREADS:-3}", "--reasoning-budget", "0"]
     volumes:
       - ${LLM_DIR:?run setup.sh}:/models:ro
     healthcheck:
@@ -133,7 +134,7 @@ services:
       timeout: 5s
       retries: 60
     restart: unless-stopped
-    mem_limit: 4g
+    mem_limit: 5g
 
   triage:
     image: ndr-ml:pve
