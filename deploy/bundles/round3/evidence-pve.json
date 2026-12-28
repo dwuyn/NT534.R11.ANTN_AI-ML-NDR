@@ -1,0 +1,7 @@
+{
+  "environment": "pve",
+  "detectors": {
+    "D2": {"bundle": "deploy/bundles/round3/scan", "fp_count": 0, "days": 3.0, "recall": [7, 7]},
+    "D3": {"bundle": "deploy/bundles/round3/brute", "fp_count": 0, "days": 3.0, "recall": [10, 10]}
+  }
+}

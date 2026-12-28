@@ -69,6 +69,8 @@ models/
 models-lab/
 models-public/
 models-lab-v3/
+# The bundle a teammate deploys from a clone; hashes are in its SHA256SUMS.
+!deploy/bundles/**/*.joblib
 .scratch/
 artifacts/smoke/
 

@@ -1,0 +1,33 @@
+{
+  "client_counts": {
+    "SSH-2.0-JSCH-0.1.51": 792,
+    "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4": 1173,
+    "SSH-2.0-libssh_0.11.5": 68
+  },
+  "feature_mean": {
+    "auth_bytes_per_attempt": 28166.34041863127,
+    "auth_conn_count": 1.2984790874524714,
+    "auth_fail_count": 0.14892268694550062,
+    "auth_fail_ratio": 0.014692880769111875,
+    "auth_fails_before_success": 0.0,
+    "auth_interval_cv": 0.0236345007208807,
+    "auth_unique_dst": 1.0,
+    "ftp_530_ratio": 0.008871989860583017,
+    "ssh_client_banner_rarity": 0.959285629164274,
+    "ssh_unresolved_count": 0.0
+  },
+  "feature_set_version": "zeek-ml-v1",
+  "feature_std": {
+    "auth_bytes_per_attempt": 747573.6951716205,
+    "auth_conn_count": 0.7572280974148432,
+    "auth_fail_count": 2.269933971190884,
+    "auth_fail_ratio": 0.12028280159047462,
+    "auth_fails_before_success": 1.0,
+    "auth_interval_cv": 0.18403854352231128,
+    "auth_unique_dst": 1.0,
+    "ftp_530_ratio": 0.0937724781398931,
+    "ssh_client_banner_rarity": 0.3948576876647469,
+    "ssh_unresolved_count": 1.0
+  },
+  "total_auth": 2049
+}
