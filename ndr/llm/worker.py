@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import ipaddress
 import json
 import logging
 import os
@@ -24,15 +23,16 @@ from urllib.parse import urlparse
 
 from ndr.contracts import AiSummary, AlertEvent
 from ndr.elk import ElkConfig
-from ndr.llm.audit import write_audit
-from ndr.llm.contracts import TriageRecord
+from ndr.llm.contracts import MinimalAlert, TriageRecord
 from ndr.llm.es_consumer import (
     ALERTS_INDEX,
+    RAW_INDEX,
     TRIAGE_INDEX,
     AlertDocError,
     AlertEnvelope,
     TriageWriteError,
     error_doc_id,
+    fetch_raw_records,
     hit_cursor,
     lookup_rule_refs,
     parse_alert_document,
@@ -40,21 +40,17 @@ from ndr.llm.es_consumer import (
     success_doc_id,
     write_triage_document,
 )
-from ndr.llm.guardrail import redact
-from ndr.llm.minimization import (
-    minimize_alert,
-    minimize_rule_refs,
-    playbook_for,
-    prompt_sha256,
-    validate_triage_output,
-)
+from ndr.llm.facts import build_facts, supported
+from ndr.llm.guardrail import ip_addresses, redact
+from ndr.llm.minimization import minimize_alert, minimize_rule_refs
 from ndr.llm.provider import (
     MockProvider,
     OpenAICompatibleProvider,
     TriageProvider,
-    TriageRequest,
-    hardened_loopback_transport,
+    hardened_transport,
+    is_loopback_url,
 )
+from ndr.llm.triage import ask
 from ndr.llm.triage_state import TriageState
 
 logger = logging.getLogger(__name__)
@@ -68,6 +64,9 @@ DEFAULT_OVERLAP_LOOKBACK_SEC = 3600.0
 DEFAULT_RESCAN_EVERY_PASSES = 60
 DEFAULT_RESCAN_MAX_PAGES = 5
 DEFAULT_RESCAN_LOOKBACK_SEC = 86400.0
+#: A growing alert is rewritten about every minute, at most 240 s after its
+#: ``last_seen`` (120 s lateness, 60 s batch, 60 s hop).
+DEFAULT_SETTLE_SEC = 300.0
 
 RuleLookup = Callable[[AlertEnvelope], Sequence[Mapping[str, Any]]]
 
@@ -87,6 +86,8 @@ class WorkerConfig:
     rescan_max_pages: int = DEFAULT_RESCAN_MAX_PAGES
     rescan_lookback_sec: float = DEFAULT_RESCAN_LOOKBACK_SEC
     rule_index: str | None = None
+    raw_index: str | None = RAW_INDEX
+    settle_sec: float = DEFAULT_SETTLE_SEC
     audit_path: Path | None = None
 
     def __post_init__(self) -> None:
@@ -106,6 +107,8 @@ class WorkerConfig:
             raise ValueError("rescan_every_passes must be >= 0")
         if self.rescan_max_pages < 1:
             raise ValueError("rescan_max_pages must be >= 1")
+        if self.settle_sec < 0:
+            raise ValueError("settle_sec must be >= 0")
         if self.rescan_lookback_sec < 0:
             raise ValueError("rescan_lookback_sec must be >= 0")
 
@@ -206,33 +209,25 @@ def _provider_identity(provider: TriageProvider) -> tuple[str, str]:
     return name, model
 
 
-def _is_loopback_host(host: str | None) -> bool:
-    if not host:
-        return False
-    try:
-        return ipaddress.ip_address(host.strip("[]")).is_loopback
-    except ValueError:
-        return False
+def validate_provider_egress(base_url: str, *, allowed_host: str | None = None) -> None:
+    """Allow loopback, or HTTPS to the one host the deployment names."""
 
-
-def is_loopback_url(base_url: str) -> bool:
-    parsed = urlparse(base_url)
-    return parsed.scheme in {"http", "https"} and _is_loopback_host(parsed.hostname)
-
-
-def validate_provider_egress(base_url: str, *, allow_external: bool = False) -> None:
-    """Worker egress is loopback-only; external egress is not an option."""
-
-    del allow_external
     parsed = urlparse(base_url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("provider base_url must start with http:// or https://")
     if not parsed.hostname:
         raise ValueError("provider base_url must include a host")
-    if not _is_loopback_host(parsed.hostname):
+    if is_loopback_url(base_url):
+        return
+    if not allowed_host or parsed.hostname != allowed_host.strip().lower():
         raise ValueError(
-            "provider base_url must be a numeric loopback address; "
-            "external egress is disabled for the triage worker"
+            "provider base_url must be a numeric loopback address or the host "
+            "named by --allow-host"
+        )
+    if parsed.scheme != "https" or parsed.port not in {None, 443} or parsed.username:
+        raise ValueError(
+            "external provider base_url must be plain https:// on port 443 "
+            "without credentials"
         )
 
 
@@ -245,13 +240,9 @@ def build_provider(
     timeout: float | None = None,
     max_tokens: int | None = None,
     json_mode: bool = True,
-    allow_external: bool = False,
+    allowed_host: str | None = None,
 ) -> TriageProvider:
-    """Build a loopback-only provider for the worker; fail closed.
-
-    ``allow_external`` is accepted for call-site compatibility but ignored:
-    this deployment path never sends alert data to non-loopback hosts.
-    """
+    """Build the worker's provider; any host not explicitly allowed fails closed."""
 
     name = (provider_name or "local").strip().lower()
     if name == "mock":
@@ -263,20 +254,22 @@ def build_provider(
         or os.environ.get("NDR_LLM_BASE_URL")
         or DEFAULT_LOCAL_BASE_URL
     )
-    validate_provider_egress(resolved_base, allow_external=allow_external)
+    validate_provider_egress(resolved_base, allowed_host=allowed_host)
     resolved_model = model or os.environ.get("NDR_LLM_MODEL")
     if not resolved_model or not resolved_model.strip():
         raise ValueError("NDR_LLM_MODEL or --model is required for an HTTP provider")
-    transport = hardened_loopback_transport()
-    return OpenAICompatibleProvider.from_env(
+    provider = OpenAICompatibleProvider.from_env(
         base_url=resolved_base,
         model=resolved_model,
         api_key=api_key,
         timeout=timeout,
         max_tokens=max_tokens,
         json_mode=json_mode,
-        transport=transport,
+        transport=hardened_transport(),
     )
+    if provider.api_key is None and not is_loopback_url(resolved_base):
+        raise ValueError("NDR_LLM_API_KEY is required for an external provider")
+    return provider
 
 
 def _build_triage_document(
@@ -290,6 +283,8 @@ def _build_triage_document(
     error: str | None,
     attempts: int,
     rule_refs: Sequence[Mapping[str, str]],
+    facts: Mapping[str, Any],
+    first_triaged_at: str | None = None,
 ) -> dict[str, Any]:
     timestamp = _iso(now)
     record = TriageRecord(
@@ -304,6 +299,9 @@ def _build_triage_document(
         error=error,
         attempts=max(1, int(attempts)),
         rule_refs=[dict(ref) for ref in rule_refs],
+        facts=dict(facts),
+        covers_until=alert.last_seen or alert.timestamp,
+        first_triaged_at=first_triaged_at or timestamp,
     ).model_dump(mode="json")
     record["timestamp"] = timestamp
     document: dict[str, Any] = {
@@ -319,7 +317,6 @@ def _build_triage_document(
             "id": alert.alert_id,
             "level": alert.level,
             "scenario": alert.scenario,
-            "risk": alert.risk,
         },
         "alert_id": alert.alert_id,
         "ndr.alert_id": alert.alert_id,
@@ -351,81 +348,45 @@ class TriageWorker:
 
     # -- rule refs ---------------------------------------------------------
 
-    def _rule_refs(self, envelope: AlertEnvelope) -> list[dict[str, str]]:
+    def _rule_refs(
+        self, envelope: AlertEnvelope, observed: MinimalAlert
+    ) -> list[dict[str, str]]:
         refs: Sequence[Mapping[str, Any]] = ()
-        if self.rule_lookup is not None:
-            try:
+        try:
+            if self.rule_lookup is not None:
                 refs = self.rule_lookup(envelope)
-            except Exception as exc:
-                logger.warning("optional rule reference lookup failed: %s", exc)
-                refs = ()
-        elif self.config.rule_index:
-            try:
+            elif self.config.rule_index:
                 refs = lookup_rule_refs(
                     envelope,
                     config=self.elk,
                     index=self.config.rule_index,
+                    start=observed.observed_from,
+                    destinations=ip_addresses(json.dumps(observed.facts)),
                 )
-            except Exception as exc:
-                logger.warning("optional rule reference lookup failed: %s", exc)
-                refs = ()
+        except Exception as exc:
+            logger.warning("optional rule reference lookup failed: %s", exc)
         return minimize_rule_refs(refs)
 
     # -- provider attempt --------------------------------------------------
 
-    def _call_provider(
-        self,
-        alert: AlertEvent,
-        rule_refs: Sequence[Mapping[str, str]],
-        provider_name: str,
-    ) -> tuple[AiSummary, str]:
-        minimal = minimize_alert(alert)
-        playbook = playbook_for(alert.scenario)
-        digest = prompt_sha256(minimal, playbook, rule_refs)
-        request = TriageRequest(
-            alert=minimal,
-            playbook=playbook,
-            rule_refs=tuple(dict(ref) for ref in rule_refs),
-        )
-        raw = self.provider.complete(request)
-        ai, _ = validate_triage_output(
-            raw,
-            minimal,
-            provider_name=provider_name,
-        )
-        return ai, digest
+    def _observe(self, alert: AlertEvent) -> MinimalAlert:
+        """Measure the alert's activity from the Zeek history index."""
 
-    def _audit(
-        self,
-        alert_id: str,
-        *,
-        provider_name: str,
-        ok: bool,
-        error: str | None,
-        prompt_digest: str,
-        now: datetime,
-    ) -> None:
-        if self.config.audit_path is None:
-            return
-        try:
-            write_audit(
-                self.config.audit_path,
-                {
-                    "timestamp": _iso(now),
-                    "alert_id": alert_id,
-                    "provider": provider_name,
-                    "ok": ok,
-                    "error": error,
-                    "prompt_sha256": prompt_digest,
-                },
-            )
-        except OSError as exc:
-            logger.warning("could not write LLM triage audit: %s", exc)
+        observed = minimize_alert(alert)
+        if not self.config.raw_index or not supported(alert.scenario):
+            return observed
+        records = fetch_raw_records(
+            self.elk,
+            self.config.raw_index,
+            start=observed.observed_from,
+            end=observed.observed_to,
+        )
+        facts = build_facts(alert.scenario, alert.entities.get("src_ip"), records)
+        return minimize_alert(alert, facts)
 
     def _triage_alert(
         self,
         envelope: AlertEnvelope,
-        rule_refs: Sequence[Mapping[str, str]],
         *,
         now_epoch: float,
         now: datetime,
@@ -434,9 +395,7 @@ class TriageWorker:
     ) -> None:
         alert = envelope.alert
         alert_id = alert.alert_id
-        if self.state.is_succeeded(alert_id):
-            summary["skipped_success"] += 1
-            return
+        refresh = self.state.succeeded.get(alert_id)
         provider_name, model = _provider_identity(self.provider)
         prior_attempts = 0
         if retry_record is not None:
@@ -444,15 +403,31 @@ class TriageWorker:
             if isinstance(raw_attempts, int) and raw_attempts >= 0:
                 prior_attempts = raw_attempts
 
-        digest = ""
+        facts: dict[str, Any] = {}
+        rule_refs: list[dict[str, str]] = []
         failure: Exception | None = None
         try:
-            ai, digest = self._call_provider(alert, rule_refs, provider_name)
+            observed = self._observe(alert)
+            facts = observed.facts
+            rule_refs = self._rule_refs(envelope, observed)
+            ai = ask(
+                self.provider,
+                observed,
+                rule_refs,
+                audit_path=self.config.audit_path,
+                timestamp=_iso(now),
+            )
         except Exception as exc:
             failure = exc
         # A local model takes minutes per alert, so results are dated when the
         # answer arrived, not when the pass started.
         now += timedelta(seconds=time.monotonic() - self._pass_started)
+        if failure is not None and refresh is not None:
+            # The earlier answer stays; try again while the alert is in reach.
+            refresh["refresh_failures"] = refresh.get("refresh_failures", 0) + 1
+            summary["refresh_errors"] += 1
+            logger.warning("could not refresh %s: %s", alert_id, _safe_error(failure))
+            return
         if failure is not None:
             error = _safe_error(failure)
             attempts = prior_attempts + 1
@@ -466,6 +441,7 @@ class TriageWorker:
                 error=error,
                 attempts=attempts,
                 rule_refs=rule_refs,
+                facts=facts,
             )
             try:
                 write_triage_document(
@@ -493,20 +469,11 @@ class TriageWorker:
                     alert_id,
                     alert=alert.model_dump(mode="json"),
                     community_ids=list(envelope.community_ids),
-                    rule_refs=[dict(ref) for ref in rule_refs],
                     error=error,
                     attempts=attempts,
                     next_retry_at=next_retry,
                     now=now,
                 )
-            self._audit(
-                alert_id,
-                provider_name=provider_name,
-                ok=False,
-                error=error,
-                prompt_digest=digest,
-                now=now,
-            )
             summary["errors"] += 1
             return
 
@@ -520,6 +487,8 @@ class TriageWorker:
             error=None,
             attempts=prior_attempts + 1,
             rule_refs=rule_refs,
+            facts=facts,
+            first_triaged_at=refresh and refresh.get("first_triaged_at"),
         )
         try:
             write_triage_document(
@@ -529,6 +498,10 @@ class TriageWorker:
                 success_document,
             )
         except TriageWriteError as exc:
+            if refresh is not None:
+                summary["write_errors"] += 1
+                logger.warning("could not write refreshed triage document: %s", exc)
+                return
             logger.warning("could not write triage success document; will retry: %s", exc)
             self.state.stage_pending_success(
                 alert_id,
@@ -537,31 +510,33 @@ class TriageWorker:
                 model=model,
                 now=now,
             )
-            self._audit(
-                alert_id,
-                provider_name=provider_name,
-                ok=True,
-                error=None,
-                prompt_digest=digest,
-                now=now,
-            )
             summary["pending_writes"] += 1
             return
         self.state.mark_succeeded(
             alert_id,
             provider=provider_name,
             model=model,
+            covers_until=success_document["covers_until"],
             now=now,
         )
-        self._audit(
-            alert_id,
-            provider_name=provider_name,
-            ok=True,
-            error=None,
-            prompt_digest=digest,
-            now=now,
+        summary["success" if refresh is None else "refreshed"] += 1
+
+    def _needs_refresh(self, alert: AlertEvent, now_epoch: float) -> bool:
+        """An alert keeps growing for minutes after its first triage.
+
+        Triage it once more when it has stopped changing, so the stored text
+        describes the whole activity and not its first window.
+        """
+
+        done = self.state.succeeded[alert.alert_id]
+        covered = done.get("covers_until")
+        last_seen = alert.last_seen or alert.timestamp
+        return (
+            isinstance(covered, str)
+            and last_seen > datetime.fromisoformat(covered)
+            and now_epoch >= last_seen.timestamp() + self.config.settle_sec
+            and done.get("refresh_failures", 0) < self.config.max_retry_attempts
         )
-        summary["success"] += 1
 
     # -- retries -----------------------------------------------------------
 
@@ -605,6 +580,7 @@ class TriageWorker:
                 alert_id,
                 provider=written_provider,
                 model=written_model,
+                covers_until=pending.get("covers_until"),
                 now=now,
             )
             summary["success"] += 1
@@ -626,7 +602,6 @@ class TriageWorker:
             for item in (record.get("community_ids") or [])
             if isinstance(item, str)
         )
-        rule_refs = minimize_rule_refs(record.get("rule_refs") or [])
         envelope = AlertEnvelope(
             alert=alert,
             ingested=None,
@@ -635,7 +610,6 @@ class TriageWorker:
         )
         self._triage_alert(
             envelope,
-            rule_refs,
             now_epoch=now_epoch,
             now=now,
             summary=summary,
@@ -689,9 +663,10 @@ class TriageWorker:
 
         alert_id = envelope.alert.alert_id
         if self.state.is_succeeded(alert_id):
-            summary["skipped_success"] += 1
-            return False
-        if self.state.is_exhausted(alert_id):
+            if not self._needs_refresh(envelope.alert, now_epoch):
+                summary["skipped_success"] += 1
+                return False
+        elif self.state.is_exhausted(alert_id):
             summary["skipped_exhausted"] += 1
             return False
         if alert_id in self.state.retry:
@@ -699,10 +674,8 @@ class TriageWorker:
             # (or awaits a later retry); never overwrite its success/state.
             summary["skipped_pending"] += 1
             return False
-        rule_refs = self._rule_refs(envelope)
         self._triage_alert(
             envelope,
-            rule_refs,
             now_epoch=now_epoch,
             now=now,
             summary=summary,
@@ -782,7 +755,9 @@ class TriageWorker:
             "new_processed": 0,
             "rescan_pages": 0,
             "success": 0,
+            "refreshed": 0,
             "errors": 0,
+            "refresh_errors": 0,
             "invalid": 0,
             "exhausted": 0,
             "skipped_success": 0,
@@ -926,6 +901,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional rule index for safe metadata enrichment; disabled by default",
     )
     parser.add_argument(
+        "--raw-index",
+        default=RAW_INDEX,
+        help=f"Zeek history measured for the prompt (default: {RAW_INDEX}; empty disables)",
+    )
+    parser.add_argument(
         "--audit",
         default=None,
         help="optional local JSONL audit path for triage provider attempts",
@@ -956,15 +936,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="{local,openai}",
         help=(
-            "local loopback server (default; model required) or approved "
-            "OpenAI-compatible server; MockProvider is not a CLI mode"
+            "local loopback server (default; model required) or the "
+            "OpenAI-compatible server on --allow-host; MockProvider is not a CLI mode"
         ),
     )
     provider.add_argument(
         "--base-url",
         default=None,
         help=(
-            "numeric loopback provider URL "
+            "loopback provider URL, or https:// on --allow-host "
             f"(default: NDR_LLM_BASE_URL or {DEFAULT_LOCAL_BASE_URL})"
         ),
     )
@@ -978,10 +958,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
     )
     provider.add_argument(
-        "--allow-external-egress",
-        action="store_true",
-        default=False,
-        help=argparse.SUPPRESS,
+        "--allow-host",
+        default=None,
+        help="the only non-loopback host alert data may be sent to (default: none)",
     )
     return parser
 
@@ -1016,6 +995,7 @@ def _config_from_args(args: argparse.Namespace) -> WorkerConfig:
         rescan_max_pages=args.rescan_max_pages,
         rescan_lookback_sec=args.rescan_lookback_sec,
         rule_index=args.rule_index,
+        raw_index=args.raw_index or None,
         audit_path=Path(args.audit) if args.audit else None,
     )
 
@@ -1038,7 +1018,7 @@ def _provider_from_args(args: argparse.Namespace) -> TriageProvider:
         timeout=args.timeout,
         max_tokens=args.max_tokens,
         json_mode=args.json_mode,
-        allow_external=False,
+        allowed_host=args.allow_host,
     )
 
 

@@ -1,14 +1,15 @@
 #!/bin/bash
 # Bật NDR ba lớp trong CT 220. Chạy lại được: giữ mật khẩu cũ, tạo lại API key.
 #
-#   MODEL_ROOT=/data/models-live LLM_FILE=qwen.gguf ./setup.sh
+#   MODEL_ROOT=/data/models-live ./setup.sh
+#
+# Lần đầu script hỏi API key của endpoint LLM. Đổi key: xóa .env.llm rồi chạy lại.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 
 if [ ! -s .env ]; then
     : "${MODEL_ROOT:?thư mục bundle đã duyệt (scan/, brute/, SHA256SUMS)}"
-    : "${LLM_FILE:?tên file GGUF trong LLM_DIR}"
     cat > .env <<EOF
 ELASTIC_PASSWORD=$(openssl rand -hex 16)
 KIBANA_PASSWORD=$(openssl rand -hex 16)
@@ -18,10 +19,6 @@ SENSOR_IFACE=${SENSOR_IFACE:-span0}
 MODEL_ROOT=$MODEL_ROOT
 SURICATA_SITE=${SURICATA_SITE:-/data/zeek-site}
 SURICATA_RULES=${SURICATA_RULES:-/data/rules/20261212}
-LLM_DIR=${LLM_DIR:-/data/llm}
-LLM_FILE=$LLM_FILE
-LLM_NAME=${LLM_NAME:-${LLM_FILE%.gguf}}
-LLM_THREADS=${LLM_THREADS:-3}
 EOF
 fi
 set -a
@@ -29,6 +26,18 @@ set -a
 . ./.env
 set +a
 [ -s "$MODEL_ROOT/SHA256SUMS" ] || { echo "$MODEL_ROOT chưa có bundle đã duyệt" >&2; exit 1; }
+
+# Key sai làm triage bỏ cuộc sau 5 lần thử mỗi alert, nên kiểm tra trước khi lưu.
+llm_url=https://llm.sunnydev.qzz.io/v1
+if [ ! -s .env.llm ]; then
+    read -rsp "API key cho $llm_url: " llm_key
+    echo
+    [[ $llm_key =~ ^[A-Za-z0-9._~+/=-]+$ ]] || { echo "API key trống hoặc có ký tự lạ" >&2; exit 1; }
+    printf 'header = "Authorization: Bearer %s"\n' "$llm_key" |
+        curl -fsS -m 30 -K - -o /dev/null "$llm_url/models" ||
+        { echo "Endpoint LLM từ chối key hoặc không truy cập được" >&2; exit 1; }
+    echo "NDR_LLM_API_KEY=$llm_key" > .env.llm
+fi
 
 docker compose up -d --wait elasticsearch redis
 
@@ -51,11 +60,11 @@ es PUT _index_template/ndr '{"index_patterns":["ndr-*"],"template":{
     "source":{"properties":{"ip":{"type":"ip"}}},
     "destination":{"properties":{"ip":{"type":"ip"}}}}}}}' >/dev/null
 
-# Worker chỉ đụng ndr-ml-{raw,detections,alerts,health}; triage chỉ đọc alert và rule.
+# Worker chỉ đụng ndr-ml-{raw,detections,alerts,health}; triage chỉ đọc alert, rule và log Zeek.
 write='"create_index","auto_configure","write","maintenance","read","view_index_metadata"'
 key=$(api_key ndr-worker "{\"index\":[{\"names\":[\"ndr-ml-raw\",\"ndr-ml-detections\",\"ndr-ml-alerts\",\"ndr-ml-health\"],\"privileges\":[$write]}]}")
 echo "NDR_ES_API_KEY=$(jq -r .encoded <<<"$key")" > .env.worker
-key=$(api_key ndr-triage "{\"index\":[{\"names\":[\"ndr-ml-alerts\",\"ndr-rule-suricata\"],\"privileges\":[\"read\"]},{\"names\":[\"ndr-ml-triage\"],\"privileges\":[$write]}]}")
+key=$(api_key ndr-triage "{\"index\":[{\"names\":[\"ndr-ml-alerts\",\"ndr-ml-raw\",\"ndr-rule-suricata\"],\"privileges\":[\"read\"]},{\"names\":[\"ndr-ml-triage\"],\"privileges\":[$write]}]}")
 printf 'NDR_ES_URL=http://elasticsearch:9200\nNDR_ES_API_KEY=%s\n' "$(jq -r .encoded <<<"$key")" > .env.triage
 key=$(api_key ndr-rules "{\"cluster\":[\"monitor\"],\"index\":[{\"names\":[\"ndr-rule-suricata\"],\"privileges\":[\"create_index\",\"auto_configure\",\"create_doc\",\"view_index_metadata\"]}]}")
 echo "ES_API_KEY=$(jq -r '"\(.id):\(.api_key)"' <<<"$key")" > .env.rules
@@ -65,7 +74,7 @@ for index in ndr-ml-raw ndr-ml-detections ndr-ml-alerts ndr-ml-health ndr-ml-tri
     es PUT "$index" >/dev/null 2>&1 || es GET "$index" >/dev/null
 done
 
-docker compose up -d --build
+docker compose up -d --build --remove-orphans
 
 echo "Chờ Kibana..."
 kibana() {

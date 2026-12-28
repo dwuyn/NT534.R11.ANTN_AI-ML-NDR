@@ -7,26 +7,22 @@ import ipaddress
 import json
 import re
 from collections.abc import Mapping, Sequence
+from datetime import timedelta
 from typing import Any
 
-from ndr.contracts import AiSummary, AlertEvent, Mitre
+from ndr.contracts import AiSummary, AlertEvent
 from ndr.llm.contracts import MinimalAlert, TriageOutput
-from ndr.llm.guardrail import ipv4_addresses, redact, validate_provider_output
+from ndr.llm.facts import WINDOW_SEC
+from ndr.llm.guardrail import (
+    ip_addresses,
+    known_numbers,
+    quoted_numbers,
+    redact,
+    replace_addresses,
+    validate_provider_output,
+)
 from ndr.llm.rag import PLAYBOOKS
 
-#: Evidence keys that are safe metadata/IDs for the provider.  Raw log
-#: payloads, rule destinations and any other evidence key never leave the
-#: consumer.
-EVIDENCE_KEYS: tuple[str, ...] = (
-    "detections",
-    "uids",
-    "models",
-    "rules",
-    "anomaly_detections",
-    "ml_anomalies",
-    "rule_alerts",
-    "top_features",
-)
 ENTITY_KEYS: tuple[str, ...] = (
     "src_ip",
     "dst_ip",
@@ -35,17 +31,19 @@ ENTITY_KEYS: tuple[str, ...] = (
     "domain",
 )
 
-MAX_EVIDENCE_ITEMS = 50
 MAX_EVIDENCE_ID_LEN = 256
 MAX_ENTITY_VALUE_LEN = 256
-MAX_REASON_ITEMS = 20
-MAX_REASON_LEN = 200
 MAX_SCENARIO_LEN = 100
 MAX_RULE_REFS = 5
 MAX_OUTPUT_TEXT_LEN = 4000
 MAX_OUTPUT_ITEM_LEN = 1000
+#: Citable like a fact when Suricata alerts were matched.
+RULE_REFS_FACT = "rule_refs"
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+#: RFC 2544 benchmark range: IPv4-shaped, so the output checks still apply.
+_ALIAS_BASE = ipaddress.IPv4Address("198.18.0.0")
 
 
 #: Completed containment. Triage has no response tools, so any such claim is
@@ -55,9 +53,13 @@ _RESPONSE_DONE_RE = re.compile(
     r"disabled|contained|mitigated)\b",
     re.IGNORECASE,
 )
+#: An instruction to the analyst ("Ensure the scanner is rate-limited") asks for
+#: the state, it does not claim it. "check" and "confirm" count only as the verb
+#: that opens the clause; elsewhere they are often nouns or reports.
 _NOT_DONE_RE = re.compile(
+    r"^\W*(?:verify|confirm|check)\b|"
     r"\b(?:should|must|could|can|cannot|may|might|to|if|whether|not|no|never|"
-    r"before|until|unless|recommend\w*|consider)\b",
+    r"before|until|unless|recommend\w*|consider|ensure)\b",
     re.IGNORECASE,
 )
 
@@ -76,73 +78,44 @@ def _clean_text(value: Any, *, limit: int) -> str:
     return value
 
 
-def minimize_alert(alert: AlertEvent) -> MinimalAlert:
+def minimize_alert(
+    alert: AlertEvent, facts: Mapping[str, Any] | None = None
+) -> MinimalAlert:
     """Build the strict allowlist view sent to an LLM provider.
 
-    The alert's ``response`` recommendation, raw evidence payloads, internal
-    identities and any unknown keys are intentionally absent.
+    Without log facts the model still gets the detector's own feature values;
+    scores, ids, the response recommendation and unknown keys never leave.
     """
 
-    evidence: dict[str, list[str]] = {}
-    for key in EVIDENCE_KEYS:
-        raw = alert.evidence.get(key)
-        if raw is None:
-            continue
-        if not isinstance(raw, list):
-            raise ValueError(f"evidence.{key} must be a list of strings")
-        cleaned: list[str] = []
-        for item in raw:
-            if not isinstance(item, str):
-                raise ValueError(f"evidence.{key} must contain only strings")
-            text = _clean_text(item, limit=MAX_EVIDENCE_ID_LEN)
-            if text:
-                cleaned.append(text)
-            if len(cleaned) >= MAX_EVIDENCE_ITEMS:
-                break
-        evidence[key] = cleaned
-
-    if "detections" not in evidence:
-        raise ValueError("alert evidence must include detections")
+    measured = dict(facts or {})
+    if not measured:
+        measured["model_features"] = [
+            _clean_text(item, limit=MAX_EVIDENCE_ID_LEN)
+            for item in alert.evidence.get("top_features", [])[:MAX_RULE_REFS]
+        ]
+    measured["alert_windows"] = alert.count
 
     entities: dict[str, str] = {}
     for key in ENTITY_KEYS:
-        raw = alert.entities.get(key)
-        if not isinstance(raw, str):
-            continue
-        text = _clean_text(raw, limit=MAX_ENTITY_VALUE_LEN)
+        text = _clean_text(alert.entities.get(key), limit=MAX_ENTITY_VALUE_LEN)
         if text:
             entities[key] = text
 
-    reasons = [
-        text
-        for text in (
-            _clean_text(item, limit=MAX_REASON_LEN) for item in alert.reasons[:MAX_REASON_ITEMS]
-        )
-        if text
-    ]
-
     return MinimalAlert(
-        alert_id=_clean_text(alert.alert_id, limit=MAX_EVIDENCE_ID_LEN),
-        timestamp=alert.timestamp,
-        first_seen=alert.first_seen,
-        last_seen=alert.last_seen,
-        risk=alert.risk,
-        level=alert.level,
-        scenario=_clean_text(alert.scenario or "default", limit=MAX_SCENARIO_LEN)
-        or "default",
-        count=alert.count,
-        confidence=alert.confidence,
-        reasons=reasons,
+        alert_id=alert.alert_id,
+        scenario=_clean_text(alert.scenario, limit=MAX_SCENARIO_LEN) or "default",
+        observed_from=(alert.first_seen or alert.timestamp) - timedelta(seconds=WINDOW_SEC),
+        observed_to=alert.last_seen or alert.timestamp,
         entities=entities,
-        evidence=evidence,
         mitre=alert.mitre,
+        facts=measured,
     )
 
 
 def minimize_rule_refs(refs: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
     """Allowlist the limited metadata of optional matching rule events."""
 
-    allowed = ("rule_id", "name", "timestamp", "matched_by", "community_id")
+    allowed = ("rule_id", "name", "timestamp", "matched_by", "count", "community_id")
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for ref in refs:
@@ -168,6 +141,42 @@ def minimize_rule_refs(refs: Sequence[Mapping[str, Any]]) -> list[dict[str, str]
     return result
 
 
+def alias_addresses(
+    alert: MinimalAlert, rule_refs: Sequence[Mapping[str, str]]
+) -> tuple[MinimalAlert, list[dict[str, str]], dict[str, str]]:
+    """Replace every IP with an alias before anything leaves the box.
+
+    Returns the alias-to-address map for :func:`restore_addresses`. Community
+    ids are dropped: they are an unsalted hash of the addresses.
+    """
+
+    aliases: dict[str, str] = {}
+
+    def swap(address: str) -> str:
+        return aliases.setdefault(address, str(_ALIAS_BASE + len(aliases) + 1))
+
+    aliased = MinimalAlert.model_validate_json(
+        replace_addresses(alert.model_dump_json(), swap)
+    )
+    refs = [
+        {
+            key: replace_addresses(value, swap)
+            for key, value in ref.items()
+            if key != "community_id"
+        }
+        for ref in rule_refs
+    ]
+    return aliased, refs, {alias: address for address, alias in aliases.items()}
+
+
+def restore_addresses(ai: AiSummary, aliases: Mapping[str, str]) -> AiSummary:
+    """Put the real addresses back into validated provider output."""
+
+    return AiSummary.model_validate_json(
+        replace_addresses(ai.model_dump_json(), lambda ip: aliases.get(ip, ip))
+    )
+
+
 def playbook_for(scenario: str | None) -> str:
     steps = PLAYBOOKS.get(scenario or "", PLAYBOOKS["default"])
     return "\n".join(f"- {step}" for step in steps)
@@ -177,70 +186,29 @@ def playbook_actions(scenario: str | None) -> list[str]:
     return list(PLAYBOOKS.get(scenario or "", PLAYBOOKS["default"]))
 
 
-def allowed_evidence_ids(alert: AlertEvent | MinimalAlert) -> set[str]:
-    ids: set[str] = set()
-    for key in ("detections", "uids"):
-        raw = alert.evidence.get(key) or []
-        ids.update(str(item) for item in raw if isinstance(item, str))
-    return ids
+def prompt_input(
+    alert: MinimalAlert, rule_refs: Sequence[Mapping[str, str]] = ()
+) -> str:
+    """The alert data exactly as the model reads it."""
+
+    payload = alert.model_dump(mode="json", exclude={"alert_id", "mitre"})
+    if rule_refs:
+        payload[RULE_REFS_FACT] = list(rule_refs)
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
-def _allowed_ips(alert: AlertEvent | MinimalAlert) -> set[str]:
-    allowed: set[str] = set()
-    for value in alert.entities.values():
-        if not isinstance(value, str):
-            continue
-        try:
-            allowed.add(str(ipaddress.ip_address(value)))
-        except ValueError:
-            pass
-    raw_rule_ips = alert.evidence.get("rule_dst_ips") or []
-    for value in raw_rule_ips:
-        if not isinstance(value, str):
-            continue
-        try:
-            allowed.add(str(ipaddress.ip_address(value)))
-        except ValueError:
-            pass
-    return allowed
+def citable_facts(
+    alert: MinimalAlert, rule_refs: Sequence[Mapping[str, str]] = ()
+) -> list[str]:
+    return [*alert.facts, *([RULE_REFS_FACT] if rule_refs else [])]
 
 
-def _validate_evidence_ids(output: TriageOutput, alert: AlertEvent | MinimalAlert) -> None:
-    allowed = allowed_evidence_ids(alert)
-    for item in output.evidence:
-        if not item.strip():
-            raise ProviderOutputError("provider evidence contains an empty id")
-        if item not in allowed:
-            raise ProviderOutputError(
-                f"provider cited evidence id not present in alert: {item[:80]!r}"
-            )
-
-
-def _validate_actions(output: TriageOutput, scenario: str | None) -> None:
-    allowed = set(playbook_actions(scenario))
-    for action in output.actions:
-        if action not in allowed:
-            raise ProviderOutputError(
-                f"provider action is not in the supplied playbook: {action[:80]!r}"
-            )
-
-
-def _validate_mitre(output: TriageOutput, alert: AlertEvent | MinimalAlert) -> None:
-    if output.mitre != alert.mitre:
-        raise ProviderOutputError("provider mitre does not match the alert")
-
-
-def _validate_ips(output: TriageOutput, alert: AlertEvent | MinimalAlert) -> None:
-    allowed = _allowed_ips(alert)
-    parts = [output.summary, *output.evidence, *output.hypotheses, *output.caveats]
-    found: set[str] = set()
-    for text in parts:
-        found.update(ipv4_addresses(text))
+def _reject_unknown(kind: str, found: set, allowed: set) -> None:
     unknown = found - allowed
     if unknown:
         raise ProviderOutputError(
-            "provider output contains addresses absent from the alert: "
-            + ", ".join(sorted(unknown)[:5])
+            f"provider output contains {kind} absent from the alert: "
+            + ", ".join(sorted(str(item)[:80] for item in unknown)[:5])
         )
 
 
@@ -257,10 +225,11 @@ def _validate_no_claimed_response(output: TriageOutput) -> None:
 
 def validate_triage_output(
     raw: str,
-    alert: AlertEvent | MinimalAlert,
+    alert: MinimalAlert,
     *,
     provider_name: str,
-) -> tuple[AiSummary, TriageOutput]:
+    rule_refs: Sequence[Mapping[str, str]] = (),
+) -> AiSummary:
     """Strictly validate provider JSON and return the safe ``AiSummary``."""
 
     try:
@@ -269,32 +238,26 @@ def validate_triage_output(
         raise ProviderOutputError(str(exc)) from exc
     if not output.summary.strip():
         raise ProviderOutputError("provider summary is empty")
-    _validate_mitre(output, alert)
-    _validate_evidence_ids(output, alert)
-    _validate_actions(output, alert.scenario)
-    _validate_ips(output, alert)
+    given = prompt_input(alert, rule_refs)
+    written = "\n".join([output.summary, *output.hypotheses, *output.caveats])
+    _reject_unknown("facts", set(output.evidence), set(citable_facts(alert, rule_refs)))
+    _reject_unknown("actions", set(output.actions), set(playbook_actions(alert.scenario)))
+    _reject_unknown("addresses", ip_addresses(written), ip_addresses(given))
+    _reject_unknown("numbers", quoted_numbers(written), known_numbers(given))
     _validate_no_claimed_response(output)
 
-    ai = AiSummary(
+    def items(values: Sequence[str]) -> list[str]:
+        return [_clean_text(value, limit=MAX_OUTPUT_ITEM_LEN) for value in values]
+
+    return AiSummary(
         summary=_clean_text(output.summary, limit=MAX_OUTPUT_TEXT_LEN),
         model=provider_name,
-        confidence=output.confidence,
-        evidence=[
-            _clean_text(item, limit=MAX_OUTPUT_ITEM_LEN)
-            for item in output.evidence
-        ],
-        hypotheses=[
-            _clean_text(item, limit=MAX_OUTPUT_ITEM_LEN)
-            for item in output.hypotheses
-        ],
+        evidence=list(output.evidence),
+        hypotheses=items(output.hypotheses),
         actions=list(output.actions),
-        mitre=output.mitre,
-        caveats=[
-            _clean_text(item, limit=MAX_OUTPUT_ITEM_LEN)
-            for item in output.caveats
-        ],
+        mitre=alert.mitre,
+        caveats=items(output.caveats),
     )
-    return ai, output
 
 
 def prompt_sha256(
@@ -302,12 +265,5 @@ def prompt_sha256(
     playbook: str,
     rule_refs: Sequence[Mapping[str, str]] = (),
 ) -> str:
-    payload = {
-        "alert": alert.model_dump(mode="json"),
-        "playbook": playbook,
-        "rule_refs": list(rule_refs),
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
-
-
+    text = f"{playbook}\n{prompt_input(alert, rule_refs)}"
+    return hashlib.sha256(text.encode()).hexdigest()

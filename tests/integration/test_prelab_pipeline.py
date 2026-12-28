@@ -27,9 +27,7 @@ def test_prelab_pipeline_end_to_end(prelab_run) -> None:
     ]
     assert triage["count"] == len(high_critical)
     assert triage["count"] > 0
-    assert triage["schema_valid_rate"] == 1.0
-    assert triage["mitre_accuracy"] == 1.0
-    assert triage["hallucination_rate"] == 0.0
+    assert triage["valid_rate"] == 1.0
 
     assert summary["response"]["allowed"] >= 1
 

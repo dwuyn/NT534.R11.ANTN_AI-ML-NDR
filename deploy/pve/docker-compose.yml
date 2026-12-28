@@ -3,7 +3,7 @@
 name: ndr-pve
 
 # Phạm vi đã hiệu chỉnh. Thiếu bộ lọc này, ML chấm cả gói IPv6 của chính card sensor.
-x-scope: &scope "(src host 10.77.0.10 or src host 10.77.0.11 or src host 10.77.0.12 or src host 10.77.0.13 or src host 10.77.0.30) and (dst host 10.77.0.10 or dst host 10.77.0.11 or dst host 10.77.0.12 or dst host 10.77.0.13 or dst host 10.77.0.30)"
+x-scope: &scope "(src host 10.77.0.10 or src host 10.77.0.11 or src host 10.77.0.12 or src host 10.77.0.13 or src host 10.77.0.30 or src host 10.77.0.40 or src host 10.88.0.20) and (dst host 10.77.0.10 or dst host 10.77.0.11 or dst host 10.77.0.12 or dst host 10.77.0.13 or dst host 10.77.0.30 or dst host 10.77.0.40 or dst host 10.88.0.20)"
 
 services:
   elasticsearch:
@@ -121,31 +121,17 @@ services:
     restart: unless-stopped
     mem_limit: 1500m
 
-  # --cache-ram 0: bộ đệm prompt mặc định phình dần, đẩy trọng số model ra đĩa và mọi
-  # yêu cầu quá hạn. Chỉ nghe loopback; triage dùng chung network namespace nên không cần mở cổng.
-  llm:
-    image: ghcr.io/ggml-org/llama.cpp:server
-    command: ["-m", "/models/${LLM_FILE:?run setup.sh}", "--alias", "${LLM_NAME:?run setup.sh}", "--host", "127.0.0.1", "--port", "8000", "-c", "4096", "--cache-ram", "0", "-np", "1", "-t", "${LLM_THREADS:-3}", "--reasoning-budget", "0"]
-    volumes:
-      - ${LLM_DIR:?run setup.sh}:/models:ro
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 60
-    restart: unless-stopped
-    mem_limit: 5g
-
+  # LLM ở ngoài lab. Chỉ được gọi đúng host trong --allow-host, qua HTTPS, và IP nội bộ
+  # được đổi thành bí danh trước khi gửi. API key do setup.sh hỏi, nằm trong .env.llm.
   triage:
     image: ndr-ml:pve
     entrypoint: ["python", "-m", "ndr.llm.worker"]
-    command: ["--provider", "local", "--base-url", "http://127.0.0.1:8000/v1", "--model", "${LLM_NAME:?run setup.sh}", "--timeout", "900", "--rule-index", "ndr-rule-suricata", "--state-dir", "/state", "--poll-sec", "30"]
-    env_file: [{path: .env.triage, required: false}]
-    network_mode: "service:llm"
+    command: ["--provider", "openai", "--base-url", "https://llm.sunnydev.qzz.io/v1", "--allow-host", "llm.sunnydev.qzz.io", "--model", "${LLM_MODEL:-gpt-6.1-terra}", "--rule-index", "ndr-rule-suricata", "--state-dir", "/state", "--audit", "/state/audit.jsonl", "--poll-sec", "30"]
+    env_file: [{path: .env.triage, required: false}, {path: .env.llm, required: false}]
     volumes:
       - triage-state:/state
     depends_on:
-      llm: {condition: service_healthy}
+      elasticsearch: {condition: service_healthy}
       worker: {condition: service_started}
     restart: unless-stopped
     mem_limit: 300m

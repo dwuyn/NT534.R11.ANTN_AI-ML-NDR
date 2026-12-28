@@ -24,9 +24,9 @@ def _utc_now(now: datetime | None = None) -> str:
 class TriageState:
     """Local durable success/cursor/retry bookkeeping.
 
-    Successes are permanent: a later provider failure for the same alert id
-    can never replace the success marker (nor the success document in
-    Elasticsearch, which uses a separate error document id).
+    A provider failure can never replace a success marker (nor the success
+    document in Elasticsearch, which uses a separate error document id); only
+    a new success that covers more of the same alert does.
     """
 
     def __init__(self, state_dir: Path) -> None:
@@ -133,14 +133,21 @@ class TriageState:
         *,
         provider: str,
         model: str,
+        covers_until: str | None = None,
         now: datetime | None = None,
     ) -> bool:
-        # Never overwrite an existing success marker.
-        if alert_id in self.succeeded:
+        previous = self.succeeded.get(alert_id)
+        # Only an answer about a longer stretch of the alert may replace one.
+        if previous is not None and (covers_until or "") <= (
+            previous.get("covers_until") or ""
+        ):
             self.retry.pop(alert_id, None)
             return False
+        triaged_at = _utc_now(now)
         self.succeeded[alert_id] = {
-            "triaged_at": _utc_now(now),
+            "triaged_at": triaged_at,
+            "first_triaged_at": (previous or {}).get("first_triaged_at", triaged_at),
+            "covers_until": covers_until,
             "provider": provider,
             "model": model,
         }
@@ -152,9 +159,6 @@ class TriageState:
         self,
         alert_id: str,
         *,
-        alert: Mapping[str, Any] | None = None,
-        community_ids: list[str] | None = None,
-        rule_refs: list[dict[str, str]] | None = None,
         triage_document: Mapping[str, Any],
         provider: str,
         model: str,
@@ -175,7 +179,6 @@ class TriageState:
         # until Elasticsearch accepts it instead of duplicating the alert.
         record.pop("alert", None)
         record.pop("community_ids", None)
-        record.pop("rule_refs", None)
         return True
 
     def stage_retry_failure(
@@ -184,7 +187,6 @@ class TriageState:
         *,
         alert: Mapping[str, Any],
         community_ids: list[str],
-        rule_refs: list[dict[str, str]],
         error: str,
         attempts: int,
         next_retry_at: float,
@@ -197,7 +199,6 @@ class TriageState:
             {
                 "alert": dict(alert),
                 "community_ids": list(community_ids),
-                "rule_refs": list(rule_refs),
                 "last_error": error[:1000],
                 "attempts": max(1, int(attempts)),
                 "next_retry_at": float(next_retry_at),

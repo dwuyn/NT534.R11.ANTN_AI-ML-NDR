@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
 from ndr.contracts import AlertEvent, Mitre, ResponseRecommendation
 from ndr.llm.contracts import TriageResult
-from ndr.llm.guardrail import ipv4_addresses
+from ndr.llm.minimization import ProviderOutputError
 from ndr.llm.provider import TriageProvider
-from ndr.llm.triage import triage_alerts
+from ndr.llm.triage import triage_alert
 from ndr.risk.engine import ALERT_RULES, risk_level
+
+logger = logging.getLogger(__name__)
 
 _EVAL_BASE = datetime(2026, 2, 1, tzinfo=timezone.utc)
 
@@ -69,66 +72,18 @@ def build_eval_alerts() -> list[AlertEvent]:
     return alerts
 
 
-def _result_text(ai) -> str:
-    return "\n".join(
-        [
-            ai.summary,
-            *ai.evidence,
-            *ai.hypotheses,
-            *ai.actions,
-            *ai.caveats,
-        ]
-    )
-
-
 def summarize_triage(
     alerts: Sequence[AlertEvent],
     results: Sequence[TriageResult],
 ) -> dict:
-    by_id = {alert.alert_id: alert for alert in alerts}
-    pairs = [
-        (by_id[result.alert_id], result)
-        for result in results
-        if result.alert_id in by_id
-    ]
-    total = len(results)
-    if total == 0:
-        return {
-            "schema_valid_rate": 0.0,
-            "mitre_accuracy": 0.0,
-            "evidence_coverage": 0.0,
-            "hallucination_rate": 0.0,
-            "actionability_rate": 0.0,
-            "triage_count": 0,
-        }
+    """Share of alerts with an accepted answer, and what those answers contain."""
 
-    schema_valid = 0
-    mitre_match = 0
-    evidence_match = 0
-    actionability = 0
-    hallucinated = 0
-    for alert, result in pairs:
-        ai = result.ai
-        schema_valid += 1
-        if ai.mitre == alert.mitre:
-            mitre_match += 1
-        detections = set(alert.evidence.get("detections", []))
-        if detections and detections & set(ai.evidence):
-            evidence_match += 1
-        if ai.actions:
-            actionability += 1
-        allowed = set(alert.entities.values())
-        if ipv4_addresses(_result_text(ai)) - allowed:
-            hallucinated += 1
-
-    denominator = len(pairs) if pairs else 1
+    count = len(results)
     return {
-        "schema_valid_rate": schema_valid / denominator,
-        "mitre_accuracy": mitre_match / denominator,
-        "evidence_coverage": evidence_match / denominator,
-        "hallucination_rate": hallucinated / denominator,
-        "actionability_rate": actionability / denominator,
-        "triage_count": total,
+        "triage_count": count,
+        "valid_rate": count / len(alerts) if alerts else 0.0,
+        "evidence_rate": sum(bool(r.ai.evidence) for r in results) / count if count else 0.0,
+        "action_rate": sum(bool(r.ai.actions) for r in results) / count if count else 0.0,
     }
 
 
@@ -136,5 +91,10 @@ def evaluate_triage(
     alerts: Sequence[AlertEvent],
     provider: TriageProvider,
 ) -> dict:
-    results = triage_alerts(alerts, provider)
+    results: list[TriageResult] = []
+    for alert in alerts:
+        try:
+            results.append(triage_alert(alert, provider))
+        except ProviderOutputError as exc:
+            logger.warning("%s: %s", alert.alert_id, exc)
     return summarize_triage(alerts, results)

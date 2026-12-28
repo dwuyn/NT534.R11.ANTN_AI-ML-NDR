@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 
 from ndr.contracts import AlertEvent, Mitre, ResponseRecommendation
-from ndr.llm.contracts import TriageOutput
 from ndr.llm.eval import build_eval_alerts, evaluate_triage, summarize_triage
 from ndr.llm.guardrail import redact, validate_provider_output
+from ndr.llm.minimization import minimize_alert, playbook_for
 from ndr.llm.provider import MockProvider, TriageRequest
-from ndr.llm.rag import PLAYBOOKS, retrieve_playbook
+from ndr.llm.rag import PLAYBOOKS
 from ndr.llm.triage import triage_alert, triage_alerts
 
 
@@ -57,13 +57,6 @@ class SecretProvider(MockProvider):
         return json.dumps(payload)
 
 
-class MitreMismatchProvider(MockProvider):
-    def complete(self, request: TriageRequest) -> str:
-        payload = json.loads(super().complete(request))
-        payload["mitre"] = {"tactic": ["TA9999"], "technique": ["T9999"]}
-        return json.dumps(payload)
-
-
 class InvalidJsonProvider(MockProvider):
     def complete(self, request: TriageRequest) -> str:
         return "not json"
@@ -80,71 +73,10 @@ class BadProvider(MockProvider):
         return json.dumps(payload)
 
 
-def test_mock_provider_schema_mitre_and_evidence() -> None:
-    alert = _alert()
-    request = TriageRequest(alert=alert, playbook=retrieve_playbook("port_scan"))
-    output = validate_provider_output(MockProvider().complete(request))
-
-    assert isinstance(output, TriageOutput)
-    assert output.mitre == alert.mitre
-    assert output.evidence == ["fs-1", "fs-2", "fs-3", "C-1", "C-2", "C-3"]
-    assert output.confidence == pytest.approx(0.97)
-    assert output.actions == list(PLAYBOOKS["port_scan"])
-    assert output.caveats == ["Synthetic mock provider; not a real LLM."]
-
-
-def test_triage_alert_builds_ai_summary() -> None:
-    alert = _alert()
-    result = triage_alert(alert, MockProvider())
-
-    assert result.alert_id == alert.alert_id
-    ai = result.ai
-    assert ai.model == "mock"
-    assert ai.mitre == alert.mitre
-    assert ai.confidence == pytest.approx(0.97)
-    assert ai.evidence == ["fs-1", "fs-2", "fs-3", "C-1", "C-2", "C-3"]
-    assert "port_scan" in ai.summary
-    assert alert.alert_id in ai.summary
-    assert "90" in ai.summary
-    assert "6 evidence items" in ai.summary
-    assert ai.actions == list(PLAYBOOKS["port_scan"])
-    assert ai.hypotheses == [
-        "Observed telemetry is consistent with port scan activity."
-    ]
-    assert ai.caveats
-
-
-def test_mock_confidence_falls_back_to_risk() -> None:
-    alert = _alert(confidence=None, risk=90)
-    result = triage_alert(alert, MockProvider())
-    assert result.ai.confidence == pytest.approx(0.9)
-
-
 @pytest.mark.parametrize("level", ["low", "medium"])
 def test_triage_rejects_non_high_levels(level: str) -> None:
     with pytest.raises(ValueError, match="high/critical"):
         triage_alert(_alert(level=level), MockProvider())
-
-
-def test_playbook_defaults_for_unknown_scenario() -> None:
-    for scenario in (
-        "c2_beaconing",
-        "dns_tunneling",
-        "port_scan",
-        "brute_force",
-        "malware_download",
-        "lateral_movement",
-    ):
-        assert scenario in PLAYBOOKS
-        assert retrieve_playbook(scenario) != ""
-    assert retrieve_playbook("other") == retrieve_playbook(None)
-    assert retrieve_playbook("other") == retrieve_playbook("")
-    assert "Preserve the alert evidence" in retrieve_playbook("other")
-
-    alert = _alert(scenario=None)
-    result = triage_alert(alert, MockProvider())
-    assert result.ai.actions == list(PLAYBOOKS["default"])
-    assert "default" in result.ai.summary
 
 
 def test_redact_secrets_but_keep_network_identifiers() -> None:
@@ -181,29 +113,12 @@ def test_validate_provider_output_rejects_extra_keys() -> None:
     alert = _alert()
     payload = json.loads(
         MockProvider().complete(
-            TriageRequest(alert=alert, playbook=retrieve_playbook("port_scan"))
+            TriageRequest(alert=minimize_alert(alert), playbook=playbook_for("port_scan"))
         )
     )
     payload["extra"] = "unexpected"
     with pytest.raises(ValueError, match="invalid triage output"):
         validate_provider_output(json.dumps(payload))
-
-
-def test_validate_provider_output_rejects_bad_confidence() -> None:
-    alert = _alert()
-    payload = json.loads(
-        MockProvider().complete(
-            TriageRequest(alert=alert, playbook=retrieve_playbook("port_scan"))
-        )
-    )
-    payload["confidence"] = 1.5
-    with pytest.raises(ValueError, match="invalid triage output"):
-        validate_provider_output(json.dumps(payload))
-
-
-def test_triage_rejects_mitre_mismatch() -> None:
-    with pytest.raises(ValueError, match="mitre mismatch"):
-        triage_alert(_alert(), MitreMismatchProvider())
 
 
 def test_triage_writes_success_audit(tmp_path: Path) -> None:
@@ -259,7 +174,7 @@ def test_triage_alerts_filters_and_sorts() -> None:
 def test_mock_provider_is_deterministic() -> None:
     alert = _alert()
     provider = MockProvider()
-    request = TriageRequest(alert=alert, playbook=retrieve_playbook("port_scan"))
+    request = TriageRequest(alert=minimize_alert(alert), playbook=playbook_for("port_scan"))
 
     assert provider.complete(request) == provider.complete(request)
     assert triage_alert(alert, provider) == triage_alert(alert, provider)
@@ -281,28 +196,28 @@ def test_eval_alerts_cover_all_scenarios() -> None:
     assert len({alert.alert_id for alert in alerts}) == 6
 
 
-def test_evaluate_triage_all_metrics_pass() -> None:
-    metrics = evaluate_triage(build_eval_alerts(), MockProvider())
+def test_triage_alert_attaches_the_alert_mitre_and_playbook() -> None:
+    alert = _alert()
+    ai = triage_alert(alert, MockProvider()).ai
 
-    assert metrics["triage_count"] == 6
-    assert metrics["schema_valid_rate"] == 1.0
-    assert metrics["mitre_accuracy"] == 1.0
-    assert metrics["evidence_coverage"] == 1.0
-    assert metrics["hallucination_rate"] == 0.0
-    assert metrics["actionability_rate"] == 1.0
-
-
-def test_evaluate_triage_detects_hallucination() -> None:
-    metrics = evaluate_triage(build_eval_alerts(), BadProvider())
-
-    assert metrics["triage_count"] == 6
-    assert metrics["mitre_accuracy"] == 1.0
-    assert metrics["hallucination_rate"] == 1.0
+    assert ai.mitre == alert.mitre
+    assert ai.confidence is None
+    assert ai.evidence == ["model_features", "alert_windows"]
+    assert ai.actions == list(PLAYBOOKS["port_scan"])
 
 
-def test_summarize_triage_empty_results() -> None:
-    metrics = summarize_triage(build_eval_alerts(), [])
+def test_unknown_scenario_uses_the_default_playbook() -> None:
+    result = triage_alert(_alert(scenario=None), MockProvider())
+    assert result.ai.actions == list(PLAYBOOKS["default"])
 
-    assert metrics["triage_count"] == 0
-    assert metrics["schema_valid_rate"] == 0.0
-    assert metrics["hallucination_rate"] == 0.0
+
+def test_evaluation_counts_rejected_answers() -> None:
+    alerts = build_eval_alerts()
+    assert evaluate_triage(alerts, MockProvider()) == {
+        "triage_count": 6,
+        "valid_rate": 1.0,
+        "evidence_rate": 1.0,
+        "action_rate": 1.0,
+    }
+    assert evaluate_triage(alerts, BadProvider())["valid_rate"] == 0.0
+    assert summarize_triage(alerts, [])["triage_count"] == 0

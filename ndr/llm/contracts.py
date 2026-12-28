@@ -1,9 +1,8 @@
-"""Strict contracts for the mock LLM triage boundary."""
+"""Strict contracts for the LLM triage boundary."""
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -11,12 +10,12 @@ from ndr.contracts import AiSummary, Mitre, StrictModel, UtcDatetime
 
 
 class TriageOutput(StrictModel):
+    """What the model writes. ``evidence`` names the facts it relied on."""
+
     summary: str
     evidence: list[str]
     hypotheses: list[str]
-    mitre: Mitre
     actions: list[str]
-    confidence: float = Field(ge=0.0, le=1.0)
     caveats: list[str]
 
 
@@ -26,21 +25,20 @@ class TriageResult(StrictModel):
 
 
 class MinimalAlert(StrictModel):
-    """The only alert fields a triage provider is allowed to receive."""
+    """Everything about an alert that a provider may receive.
+
+    The detector's score is left out on purpose: it is the same for every
+    alert of a detector, so it only pushes the model towards "severe".
+    ``alert_id`` is for bookkeeping and never put in the prompt.
+    """
 
     alert_id: str
-    timestamp: UtcDatetime
-    first_seen: UtcDatetime | None = None
-    last_seen: UtcDatetime | None = None
-    risk: int = Field(ge=0, le=100)
-    level: Literal["low", "medium", "high", "critical"]
     scenario: str
-    count: int = Field(default=1, ge=1)
-    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
-    reasons: list[str] = Field(default_factory=list)
+    observed_from: UtcDatetime
+    observed_to: UtcDatetime
     entities: dict[str, str]
-    evidence: dict[str, list[str]]
     mitre: Mitre = Field(default_factory=Mitre)
+    facts: dict[str, Any]
 
 
 class TriageRecord(StrictModel):
@@ -57,3 +55,7 @@ class TriageRecord(StrictModel):
     error: str | None = None
     attempts: int = Field(default=1, ge=1)
     rule_refs: list[dict[str, str]] = Field(default_factory=list)
+    #: Measured activity the text explains, and the alert time it covers.
+    facts: dict[str, Any] = Field(default_factory=dict)
+    covers_until: UtcDatetime | None = None
+    first_triaged_at: UtcDatetime | None = None

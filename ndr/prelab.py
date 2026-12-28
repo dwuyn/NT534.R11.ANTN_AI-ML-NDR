@@ -349,9 +349,7 @@ def run_prelab(
             "## Triage",
             "",
             f"- Triage count: {triage['triage_count']}",
-            f"- Schema valid rate: {triage['schema_valid_rate']:.2f}",
-            f"- MITRE accuracy: {triage['mitre_accuracy']:.2f}",
-            f"- Hallucination rate: {triage['hallucination_rate']:.2f}",
+            f"- Valid rate: {triage['valid_rate']:.2f}",
             "",
             "## Response",
             "",
@@ -372,9 +370,7 @@ def run_prelab(
         },
         "triage": {
             "count": triage["triage_count"],
-            "schema_valid_rate": triage["schema_valid_rate"],
-            "mitre_accuracy": triage["mitre_accuracy"],
-            "hallucination_rate": triage["hallucination_rate"],
+            "valid_rate": triage["valid_rate"],
         },
         "response": response,
     }

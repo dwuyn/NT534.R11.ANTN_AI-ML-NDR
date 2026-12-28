@@ -438,7 +438,10 @@ def _triage_alert_id(document: Mapping[str, Any]) -> str | None:
 
 def _triage_timestamp(document: Mapping[str, Any]) -> datetime | None:
     return _parse_timestamp(
-        _first(document, "timestamp", "@timestamp", "event.ingested")
+        # A growing alert is triaged again; the delay is to the first answer.
+        _first(
+            document, "first_triaged_at", "timestamp", "@timestamp", "event.ingested"
+        )
     )
 
 

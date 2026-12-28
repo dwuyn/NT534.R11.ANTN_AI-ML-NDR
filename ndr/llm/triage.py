@@ -1,41 +1,71 @@
-"""High/critical alert triage through a provider boundary."""
+"""Ask a provider about one alert, for the stream worker and the batch CLI."""
 
 from __future__ import annotations
 
-import hashlib
-from collections.abc import Sequence
+import logging
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from ndr.contracts import AiSummary, AlertEvent
 from ndr.llm.audit import write_audit
-from ndr.llm.contracts import TriageResult
-from ndr.llm.guardrail import redact, validate_provider_output
-from ndr.llm.provider import TriageProvider, TriageRequest
-from ndr.llm.rag import retrieve_playbook
+from ndr.llm.contracts import MinimalAlert, TriageResult
+from ndr.llm.minimization import (
+    alias_addresses,
+    minimize_alert,
+    playbook_for,
+    prompt_sha256,
+    restore_addresses,
+    validate_triage_output,
+)
+from ndr.llm.provider import TriageProvider, TriageRequest, is_loopback_url
+
+logger = logging.getLogger(__name__)
 
 TRIAGE_LEVELS = frozenset({"high", "critical"})
 
 
-def _prompt(request: TriageRequest) -> str:
-    return f"PLAYBOOK:\n{request.playbook}\nALERT:\n{request.alert.model_dump_json()}"
-
-
-def _audit_record(
-    alert: AlertEvent,
+def ask(
     provider: TriageProvider,
-    prompt_sha256: str,
+    alert: MinimalAlert,
+    rule_refs: Sequence[Mapping[str, str]] = (),
     *,
-    ok: bool,
-    error: str | None,
-) -> dict:
-    return {
-        "timestamp": alert.timestamp.isoformat(),
+    audit_path: Path | None = None,
+    timestamp: str | None = None,
+) -> AiSummary:
+    """One validated answer; raises on provider errors and rejected output."""
+
+    base_url = getattr(provider, "base_url", None)
+    aliases: dict[str, str] = {}
+    refs = [dict(ref) for ref in rule_refs]
+    # Internal addresses never leave the box; the answer is mapped back.
+    if base_url and not is_loopback_url(base_url):
+        alert, refs, aliases = alias_addresses(alert, refs)
+    playbook = playbook_for(alert.scenario)
+    record: dict[str, Any] = {
+        "timestamp": timestamp,
         "alert_id": alert.alert_id,
         "provider": provider.name,
-        "ok": ok,
-        "error": error,
-        "prompt_sha256": prompt_sha256,
+        "prompt_sha256": prompt_sha256(alert, playbook, refs),
     }
+    error: str | None = None
+    try:
+        raw = provider.complete(
+            TriageRequest(alert=alert, playbook=playbook, rule_refs=tuple(refs))
+        )
+        ai = validate_triage_output(
+            raw, alert, provider_name=provider.name, rule_refs=refs
+        )
+    except Exception as exc:
+        error = str(exc)
+        raise
+    finally:
+        if audit_path is not None:
+            try:
+                write_audit(audit_path, {**record, "ok": error is None, "error": error})
+            except OSError as exc:
+                logger.warning("could not write LLM triage audit: %s", exc)
+    return restore_addresses(ai, aliases)
 
 
 def triage_alert(
@@ -45,51 +75,12 @@ def triage_alert(
 ) -> TriageResult:
     if alert.level not in TRIAGE_LEVELS:
         raise ValueError("LLM triage only for high/critical")
-
-    playbook = retrieve_playbook(alert.scenario)
-    request = TriageRequest(alert=alert, playbook=playbook)
-    prompt_sha256 = hashlib.sha256(_prompt(request).encode("utf-8")).hexdigest()
-
-    try:
-        raw = provider.complete(request)
-        output = validate_provider_output(raw)
-        if output.mitre != alert.mitre:
-            raise ValueError("mitre mismatch")
-        ai = AiSummary(
-            summary=redact(output.summary),
-            model=provider.name,
-            confidence=output.confidence,
-            evidence=[redact(item) for item in output.evidence],
-            hypotheses=[redact(item) for item in output.hypotheses],
-            actions=list(output.actions),
-            mitre=output.mitre,
-            caveats=[redact(item) for item in output.caveats],
-        )
-    except Exception as exc:
-        if audit_path is not None:
-            write_audit(
-                audit_path,
-                _audit_record(
-                    alert,
-                    provider,
-                    prompt_sha256,
-                    ok=False,
-                    error=str(exc),
-                ),
-            )
-        raise
-
-    if audit_path is not None:
-        write_audit(
-            audit_path,
-            _audit_record(
-                alert,
-                provider,
-                prompt_sha256,
-                ok=True,
-                error=None,
-            ),
-        )
+    ai = ask(
+        provider,
+        minimize_alert(alert),
+        audit_path=audit_path,
+        timestamp=alert.timestamp.isoformat(),
+    )
     return TriageResult(alert_id=alert.alert_id, ai=ai)
 
 

@@ -40,10 +40,8 @@ def test_llm_triage_pipeline_end_to_end(tmp_path: Path) -> None:
 
     metrics = evaluate_triage(alerts, MockProvider())
     assert metrics == {
-        "schema_valid_rate": 1.0,
-        "mitre_accuracy": 1.0,
-        "evidence_coverage": 1.0,
-        "hallucination_rate": 0.0,
-        "actionability_rate": 1.0,
         "triage_count": 6,
+        "valid_rate": 1.0,
+        "evidence_rate": 1.0,
+        "action_rate": 1.0,
     }

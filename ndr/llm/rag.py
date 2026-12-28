@@ -1,4 +1,4 @@
-"""Static playbook retrieval for the mock LLM triage harness.
+"""Static triage playbooks.
 
 The playbooks are in-file data: no filesystem, vector store, or network is
 used. Unknown scenarios fall back to the generic playbook.
@@ -43,8 +43,3 @@ PLAYBOOKS: dict[str, tuple[str, ...]] = {
         "Escalate to an analyst before taking disruptive action.",
     ),
 }
-
-
-def retrieve_playbook(scenario: str | None) -> str:
-    steps = PLAYBOOKS.get(scenario or "", PLAYBOOKS["default"])
-    return "\n".join(f"- {step}" for step in steps)

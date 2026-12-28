@@ -8,6 +8,7 @@ flowchart LR
   N --> S[Suricata] --> FR[Filebeat] --> E[Elasticsearch]
   N --> Z[Zeek] --> FM[Filebeat] --> R[Redis] --> W[Worker ML] --> E
   E --> L[LLM triage] --> E
+  L <-->|HTTPS, IP đã đổi bí danh| X[llm.sunnydev.qzz.io]
   E --> K[Kibana]
 ```
 
@@ -36,11 +37,13 @@ Chỉ làm khi không có đợt thu benign nào đang chạy: cài đặt gây 
    .venv/bin/python scripts/promote_bundles.py evidence.json models-live
    ```
 
-3. Trong CT 220 (cần `docker compose`, `jq`, `openssl`), với repo và `models-live` đã chép vào `/data`:
+3. Trong CT 220 (cần `docker compose`, `jq`, `openssl`, `curl`), với repo và `models-live` đã chép vào `/data`:
 
    ```sh
-   MODEL_ROOT=/data/models-live LLM_FILE=qwen3-4b-q4_k_m.gguf ./setup.sh
+   MODEL_ROOT=/data/models-live ./setup.sh
    ```
+
+   Script hỏi API key của endpoint LLM, kiểm tra key rồi lưu vào `.env.llm`. Đổi key: xóa file đó và chạy lại. Đổi model: thêm `LLM_MODEL=...` vào `.env` rồi chạy lại.
 
    Kibana ở cổng 5601, tài khoản `elastic`, mật khẩu trong `.env`. Có sẵn data view cho `ndr-ml-alerts`, `ndr-ml-triage`, `ndr-rule-suricata`.
 
@@ -53,7 +56,8 @@ Chỉ làm khi không có đợt thu benign nào đang chạy: cài đặt gây 
 
 ## Kiểm tra
 
-- `docker compose ps`: `suricata`, `llm`, `elasticsearch` phải `healthy`.
+- `docker compose ps`: `suricata`, `elasticsearch` phải `healthy`.
+- `docker compose logs triage`: `errors`, `refresh_errors` và `exhausted` bằng 0. `refreshed` tăng khi một alert được triage lại sau khi ngừng lớn thêm. Alert đã `exhausted` (5 lần lỗi) không tự thử lại.
 - `ndr-ml-health` mới nhất: `lag_sec` nhỏ, `dropped_late`, `scoring_errors`, `dead_letters` bằng 0.
 - Alert ML ra sau khoảng 3 phút: worker chờ 120 giây cho log Zeek đến muộn rồi mới chốt cửa sổ. Rút ngắn `lateness_sec` làm mất log quét UDP, vì Zeek ghi chúng sau khoảng 60 giây.
 
@@ -71,7 +75,8 @@ Bỏ `--dry-run` để chạy thật. Chấm điểm bằng `scripts/eval_live.p
 
 - D2/D3 chỉ xét cửa sổ 5 phút. Quét chậm hơn vài kết nối mỗi 5 phút, hoặc kiểu quét khác hẳn tập train, có thể lọt.
 - LLM chỉ mô tả cho analyst. Bộ kiểm tra chặn ID, IP, hành động ngoài danh sách và câu khẳng định đã chặn/cô lập, nhưng không phát hiện được mọi chi tiết sai; luôn đối chiếu với alert.
-- Tham chiếu rule trong triage thường trống ở D2/D3 vì alert không gắn một đích duy nhất.
+- Alert rút gọn được gửi ra ngoài lab. IP được đổi thành bí danh; thời gian, UID Zeek, số đo, tên rule và cổng thì không. Mất Internet hoặc endpoint lỗi thì alert vẫn có, chỉ thiếu bản triage.
+- Số đo trong bản triage tính trên mọi traffic của máy nguồn trong khoảng thời gian của alert, gồm cả phần bình thường. `ftp_failed_logins` là mức tối thiểu vì Zeek ghi thiếu lần thử FTP.
 
 ## Gỡ bỏ
 

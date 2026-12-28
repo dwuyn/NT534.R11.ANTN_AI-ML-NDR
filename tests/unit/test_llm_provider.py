@@ -12,12 +12,12 @@ import pytest
 from ndr.cli import _build_parser
 from ndr.contracts import AlertEvent, Mitre, ResponseRecommendation
 from ndr.llm.contracts import TriageOutput
+from ndr.llm.minimization import minimize_alert, playbook_for
 from ndr.llm.provider import (
     MockProvider,
     OpenAICompatibleProvider,
     TriageRequest,
 )
-from ndr.llm.rag import retrieve_playbook
 from ndr.llm.triage import triage_alert
 
 
@@ -47,8 +47,8 @@ def _alert() -> AlertEvent:
 
 def _request() -> TriageRequest:
     return TriageRequest(
-        alert=_alert(),
-        playbook=retrieve_playbook("port_scan"),
+        alert=minimize_alert(_alert(), {"targets_refused": 40}),
+        playbook=playbook_for("port_scan"),
     )
 
 
@@ -117,16 +117,16 @@ def test_provider_posts_openai_chat_request(monkeypatch: pytest.MonkeyPatch) -> 
     schema = payload["response_format"]["json_schema"]["schema"]
     assert set(schema["required"]) == set(TriageOutput.model_fields)
     allowed = schema["properties"]
-    evidence = request.alert.evidence
-    assert set(allowed["evidence"]["items"]["enum"]) == {
-        *evidence.get("detections", []),
-        *evidence.get("uids", []),
-    }
-    assert allowed["mitre"]["const"] == request.alert.mitre.model_dump(mode="json")
+    assert allowed["evidence"]["items"]["enum"] == ["targets_refused", "alert_windows"]
+    assert allowed["hypotheses"]["minItems"] == 2
     assert payload["messages"][0]["role"] == "system"
     assert "TriageOutput" in payload["messages"][0]["content"]
     assert payload["messages"][1]["role"] == "user"
-    assert payload["messages"][1]["content"].startswith("PLAYBOOK:")
+    prompt = payload["messages"][1]["content"]
+    assert prompt.startswith("PLAYBOOK:")
+    # The detector score is constant, and ids mean nothing to the model.
+    for hidden in ("risk", "confidence", "level", "alert-1", "fs-1", "C-1"):
+        assert hidden not in prompt
 
 
 @pytest.mark.parametrize(
@@ -245,10 +245,12 @@ def test_openai_provider_goes_through_triage_guardrail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     alert = _alert()
-    content = MockProvider().complete(_request())
+    content = MockProvider().complete(
+        TriageRequest(alert=minimize_alert(alert), playbook="")
+    )
     _fake_urlopen(monkeypatch, body=_envelope(content))
     provider = OpenAICompatibleProvider(
-        base_url="https://abc.ngrok-free.app/v1",
+        base_url="http://127.0.0.1:8000/v1",
         model="Qwen/Qwen2.5-7B-Instruct",
     )
 
@@ -256,7 +258,6 @@ def test_openai_provider_goes_through_triage_guardrail(
 
     assert result.ai.model == "openai-compatible:Qwen/Qwen2.5-7B-Instruct"
     assert result.ai.mitre == alert.mitre
-    assert result.ai.evidence == ["fs-1", "fs-2", "fs-3", "C-1", "C-2", "C-3"]
 
 
 def test_from_env_reads_remote_settings(monkeypatch: pytest.MonkeyPatch) -> None:

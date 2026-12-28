@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ndr.contracts import AlertEvent, Mitre, ResponseRecommendation
@@ -17,11 +18,15 @@ logger = logging.getLogger(__name__)
 
 ALERTS_INDEX = "ndr-ml-alerts"
 TRIAGE_INDEX = "ndr-ml-triage"
+RAW_INDEX = "ndr-ml-raw"
+#: Elasticsearch's default result window; one search cannot return more.
+MAX_RAW_RECORDS = 10_000
 BULK_PATH = "_bulk?refresh=true"
 
 LEVELS = frozenset({"low", "medium", "high", "critical"})
 _NON_ML_MODULE = "not-ndr-ml"
 _MAX_NAME_LEN = 120
+_RULE_PAGE_SIZE = 500
 
 
 class AlertDocError(ValueError):
@@ -367,6 +372,40 @@ def search_alerts(
     return [hit for hit in hits if isinstance(hit, dict)]
 
 
+def fetch_raw_records(
+    config: ElkConfig, index: str, *, start: datetime, end: datetime
+) -> Iterator[dict[str, Any]]:
+    """Zeek records with ``start <= ts < end``, as the stream worker stored them.
+
+    The stored record is one unindexed string, so the caller matches the
+    source host. A span with more records than one search returns (a full port
+    scan) is read in halves.
+    """
+
+    body = {
+        "size": MAX_RAW_RECORDS,
+        "track_total_hits": False,
+        "query": {
+            "range": {"@timestamp": {"gte": start.isoformat(), "lt": end.isoformat()}}
+        },
+        "_source": ["record"],
+    }
+    raw = post_json(config, f"{index}/_search", json.dumps(body).encode("utf-8"))
+    try:
+        hits = json.loads(raw)["hits"]["hits"]
+        if len(hits) < MAX_RAW_RECORDS:
+            for hit in hits:
+                yield json.loads(hit["_source"]["record"])
+            return
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("invalid Zeek history response") from exc
+    if end - start < timedelta(seconds=1):
+        raise RuntimeError(f"more than {MAX_RAW_RECORDS} Zeek records in one second")
+    middle = start + (end - start) / 2
+    yield from fetch_raw_records(config, index, start=start, end=middle)
+    yield from fetch_raw_records(config, index, start=middle, end=end)
+
+
 def hit_cursor(hit: Mapping[str, Any]) -> list[Any] | None:
     sort_values = hit.get("sort")
     if isinstance(sort_values, list) and sort_values:
@@ -555,9 +594,9 @@ def rule_document_metadata(doc: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _time_overlap(
-    alert: AlertEvent, meta: Mapping[str, Any]
+    alert: AlertEvent, meta: Mapping[str, Any], start: datetime | None = None
 ) -> bool:
-    alert_start = alert.first_seen or alert.timestamp
+    alert_start = start or alert.first_seen or alert.timestamp
     alert_end = alert.last_seen or alert.timestamp
     rule_start = meta.get("first_seen") or meta.get("timestamp")
     rule_end = meta.get("last_seen") or meta.get("timestamp")
@@ -569,9 +608,17 @@ def _time_overlap(
 
 
 def match_rule_document(
-    envelope: AlertEnvelope, doc: Mapping[str, Any]
+    envelope: AlertEnvelope,
+    doc: Mapping[str, Any],
+    *,
+    start: datetime | None = None,
+    destinations: Collection[str] = (),
 ) -> dict[str, str] | None:
-    """Return safe metadata only for a reliable rule-event match."""
+    """Return safe metadata only for a reliable rule-event match.
+
+    ``destinations`` are the hosts the source is known to have contacted, for
+    alerts (scan, brute force) that have no single destination.
+    """
 
     meta = rule_document_metadata(doc)
     alert = envelope.alert
@@ -580,7 +627,7 @@ def match_rule_document(
     if not rule_id and not name:
         return None
 
-    if not _time_overlap(alert, meta):
+    if not _time_overlap(alert, meta, start):
         return None
 
     rule_community = meta.get("community_id")
@@ -599,10 +646,10 @@ def match_rule_document(
 
     if matched_by == "endpoint_time":
         alert_src = alert.entities.get("src_ip")
-        alert_dst = alert.entities.get("dst_ip")
-        if not alert_src or not alert_dst:
+        allowed = _destinations(alert, destinations)
+        if not alert_src or not allowed:
             return None
-        if meta.get("src_ip") != alert_src or meta.get("dst_ip") != alert_dst:
+        if meta.get("src_ip") != alert_src or meta.get("dst_ip") not in allowed:
             return None
 
     ref: dict[str, str] = {
@@ -627,6 +674,11 @@ def match_rule_document(
     return ref
 
 
+def _destinations(alert: AlertEvent, contacted: Collection[str]) -> list[str]:
+    single = alert.entities.get("dst_ip")
+    return [single] if single else sorted(set(contacted) - {alert.entities.get("src_ip")})
+
+
 SearchHook = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
@@ -641,16 +693,21 @@ def _default_rule_search(config: ElkConfig) -> SearchHook:
     return search
 
 
-def _rule_query_body(envelope: AlertEnvelope, size: int) -> dict[str, Any]:
+def _rule_query_body(
+    envelope: AlertEnvelope,
+    size: int,
+    start_at: datetime | None,
+    destinations: Collection[str],
+) -> dict[str, Any]:
     alert = envelope.alert
-    start = (alert.first_seen or alert.timestamp).isoformat().replace("+00:00", "Z")
+    start = (start_at or alert.first_seen or alert.timestamp).isoformat().replace("+00:00", "Z")
     end = (alert.last_seen or alert.timestamp).isoformat().replace("+00:00", "Z")
     filters: list[dict[str, Any]] = [
         {"range": {"@timestamp": {"gte": start, "lte": end}}}
     ]
     community_ids = list(envelope.community_ids)
     src = alert.entities.get("src_ip")
-    dst = alert.entities.get("dst_ip")
+    dst = _destinations(alert, destinations)
     match_clauses: list[dict[str, Any]] = []
     if community_ids:
         match_clauses.append(
@@ -686,11 +743,11 @@ def _rule_query_body(envelope: AlertEnvelope, size: int) -> dict[str, Any]:
                         {
                             "bool": {
                                 "should": [
-                                    {"term": {"destination.ip.keyword": dst}},
-                                    {"term": {"destination.ip": dst}},
-                                    {"term": {"dst_ip.keyword": dst}},
-                                    {"term": {"dst_ip": dst}},
-                                    {"term": {"id.resp_h": dst}},
+                                    {"terms": {"destination.ip.keyword": dst}},
+                                    {"terms": {"destination.ip": dst}},
+                                    {"terms": {"dst_ip.keyword": dst}},
+                                    {"terms": {"dst_ip": dst}},
+                                    {"terms": {"id.resp_h": dst}},
                                 ],
                                 "minimum_should_match": 1,
                             }
@@ -747,14 +804,19 @@ def lookup_rule_refs(
     index: str | None = None,
     search: SearchHook | None = None,
     max_refs: int = 5,
+    start: datetime | None = None,
+    destinations: Collection[str] = (),
 ) -> list[dict[str, str]]:
-    """Best-effort optional rule references; never raises into triage."""
+    """Matching rule alerts, one entry per signature; never raises into triage.
+
+    ``count`` is limited to the events of one search page.
+    """
 
     if search is None:
         if config is None or not index:
             return []
         search = _default_rule_search(config)
-    body = _rule_query_body(envelope, max_refs * 3)
+    body = _rule_query_body(envelope, _RULE_PAGE_SIZE, start, destinations)
     if not body:
         return []
     query_index = index or ""
@@ -769,8 +831,8 @@ def lookup_rule_refs(
     hits = hits_block.get("hits") if isinstance(hits_block, dict) else None
     if not isinstance(hits, list):
         return []
-    refs: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    refs: dict[tuple[str | None, str | None], dict[str, str]] = {}
+    counts: Counter[tuple[str | None, str | None]] = Counter()
     for hit in hits:
         if not isinstance(hit, dict):
             continue
@@ -778,17 +840,18 @@ def lookup_rule_refs(
         if not isinstance(source, Mapping):
             continue
         try:
-            ref = match_rule_document(envelope, source)
+            ref = match_rule_document(
+                envelope, source, start=start, destinations=destinations
+            )
         except Exception as exc:
             logger.warning("skipping malformed optional rule hit: %s", exc)
             continue
         if ref is None:
             continue
-        identity = (ref.get("rule_id", ""), ref.get("timestamp", ""))
-        if identity in seen:
-            continue
-        seen.add(identity)
-        refs.append(ref)
-        if len(refs) >= max_refs:
-            break
-    return refs
+        signature = (ref.get("rule_id"), ref.get("name"))
+        refs.setdefault(signature, ref)
+        counts[signature] += 1
+    return [
+        {**refs[signature], "count": str(count)}
+        for signature, count in counts.most_common(max_refs)
+    ]

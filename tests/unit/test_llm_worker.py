@@ -13,24 +13,23 @@ import pytest
 
 from ndr.contracts import AlertEvent, Mitre, ResponseRecommendation
 from ndr.elk import ElkConfig
-from ndr.llm.contracts import MinimalAlert, TriageOutput
 from ndr.llm.es_consumer import (
     ALERTS_INDEX,
+    RAW_INDEX,
     TRIAGE_INDEX,
     AlertDocError,
     AlertEnvelope,
     error_doc_id,
+    fetch_raw_records,
     lookup_rule_refs,
     match_rule_document,
     parse_alert_document,
 )
 from ndr.llm.guardrail import validate_provider_output
 from ndr.llm.minimization import (
-    EVIDENCE_KEYS,
     minimize_alert,
     minimize_rule_refs,
     playbook_for,
-    validate_triage_output,
 )
 from ndr.llm.provider import (
     MockProvider,
@@ -39,7 +38,7 @@ from ndr.llm.provider import (
     TriageRequest,
 )
 from ndr.llm.rag import PLAYBOOKS
-from ndr.llm.triage_state import MAX_SUCCEEDED_ENTRIES, TriageState
+from ndr.llm.triage_state import TriageState
 from ndr.llm.worker import (
     DEFAULT_LOCAL_BASE_URL,
     TriageWorker,
@@ -133,6 +132,7 @@ class FakeES:
         self.reject_ids: dict[str, int] = {}
         self.rule_hits: list[dict[str, Any]] = []
         self.rule_error: Exception | None = None
+        self.raw_records: list[dict[str, Any]] = []
         self.urlopen_calls = 0
 
     @property
@@ -160,6 +160,8 @@ class FakeES:
             self.search_requests.append((index, body))
             if index == ALERTS_INDEX:
                 return _Response(self._search_alerts(body))
+            if index == RAW_INDEX:
+                return _Response(self._search_raw(body))
             if index not in {ALERTS_INDEX, TRIAGE_INDEX}:
                 if self.rule_error is not None:
                     raise urllib.error.URLError("forbidden")
@@ -167,6 +169,15 @@ class FakeES:
                     json.dumps({"hits": {"hits": list(self.rule_hits)}}).encode()
                 )
         raise AssertionError(f"unexpected Elasticsearch request: {request.full_url}")
+
+    def _search_raw(self, body: dict[str, Any]) -> bytes:
+        span = body["query"]["range"]["@timestamp"]
+        start, end = (
+            datetime.fromisoformat(span[key]).timestamp() for key in ("gte", "lt")
+        )
+        found = [r for r in self.raw_records if start <= r["ts"] < end]
+        hits = [{"_source": {"record": json.dumps(r)}} for r in found[: body["size"]]]
+        return json.dumps({"hits": {"hits": hits}}).encode()
 
     def _search_alerts(self, body: dict[str, Any]) -> bytes:
         docs = self.docs.get(ALERTS_INDEX, {})
@@ -596,59 +607,6 @@ def test_timeout_and_malformed_output_do_not_block_next_alert(
     assert fake_es.triage_docs()["alrt-c"] == success_c
 
 
-@pytest.mark.parametrize(
-    ("mutate", "expected"),
-    [
-        (lambda p: p.__setitem__("extra", "unexpected"), "invalid triage output"),
-        (
-            lambda p: p.__setitem__("evidence", ["fs-not-in-alert"]),
-            "evidence id not present",
-        ),
-        (
-            lambda p: p.__setitem__("actions", ["Turn off the firewall"]),
-            "not in the supplied playbook",
-        ),
-        (
-            lambda p: p.__setitem__(
-                "mitre", {"tactic": ["TA9999"], "technique": ["T9999"]}
-            ),
-            "mitre does not match",
-        ),
-        (
-            lambda p: p.__setitem__(
-                "summary", p["summary"] + " Contact 203.0.113.250"
-            ),
-            "addresses absent",
-        ),
-        (lambda p: p.__setitem__("confidence", 1.5), "invalid triage output"),
-        (lambda p: p.__setitem__("summary", ""), "summary is empty"),
-    ],
-)
-def test_provider_output_validation_rejects_invalid_content(
-    mutate, expected: str
-) -> None:
-    alert = _event(evidence={"detections": ["fs-1"], "uids": ["C-1"]})
-    minimal = minimize_alert(alert)
-    provider = ScriptedProvider({"alrt-1": _bad_output(mutate)})
-    raw = provider.complete(
-        TriageRequest(alert=minimal, playbook="- preserve evidence")
-    )
-    with pytest.raises(ValueError, match=expected):
-        validate_triage_output(raw, minimal, provider_name="scripted")
-
-
-def test_provider_output_validation_accepts_mock_minimal_alert() -> None:
-    alert = _event()
-    minimal = minimize_alert(alert)
-    raw = MockProvider().complete(
-        TriageRequest(alert=minimal, playbook="- preserve evidence")
-    )
-    ai, output = validate_triage_output(raw, minimal, provider_name="mock")
-    assert ai.model == "mock"
-    assert ai.evidence == ["fs-1", "fs-2", "C-1", "C-2"]
-    assert output.mitre == alert.mitre
-
-
 def test_minimization_strips_response_secrets_and_extra_evidence() -> None:
     alert = _event(
         evidence={
@@ -667,29 +625,16 @@ def test_minimization_strips_response_secrets_and_extra_evidence() -> None:
         },
         reasons=["ml_port_scan token=abc123"],
     )
-    minimal = minimize_alert(alert)
+    minimal = minimize_alert(alert, {"targets_refused": 40})
 
-    assert isinstance(minimal, MinimalAlert)
-    payload = minimal.model_dump()
-    assert "response" not in payload
-    assert set(minimal.evidence) <= set(EVIDENCE_KEYS)
-    assert "rule_dst_ips" not in minimal.evidence
-    assert "raw_payload" not in minimal.evidence
-    assert "internal_user" not in minimal.entities
+    assert minimal.facts == {"targets_refused": 40, "alert_windows": 1}
+    assert set(minimal.entities) == {"src_ip", "dst_ip"}
     serialized = minimal.model_dump_json()
-    for secret in ("hunter2", "abc123", "token=abc", "internal_user", "bob"):
+    for secret in ("hunter2", "abc123", "10.9.9.9", "fs-1", "C-1", "internal_user", "bob"):
         assert secret not in serialized
 
 
-def test_minimization_caps_evidence_and_rule_refs() -> None:
-    alert = _event(
-        evidence={
-            "detections": [f"fs-{i}" for i in range(100)],
-            "uids": [],
-        }
-    )
-    minimal = minimize_alert(alert)
-    assert len(minimal.evidence["detections"]) == 50
+def test_minimization_caps_rule_refs() -> None:
     refs = minimize_rule_refs(
         [
             {
@@ -926,6 +871,7 @@ def test_lookup_rule_refs_is_best_effort_and_limited() -> None:
     refs = lookup_rule_refs(envelope, index="ndr-rule", search=search)
     assert len(refs) == 1
     assert refs[0]["matched_by"] == "community_id"
+    assert refs[0]["count"] == "2"
     assert seen_bodies and seen_bodies[0]["size"] > 0
 
     def broken(index: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -1046,12 +992,10 @@ def _triage_provider_handler(
 ) -> None:
     content = json.dumps(
         {
-            "summary": "port_scan alert alrt-a risk 90; review evidence.",
-            "evidence": ["fs-1", "fs-2", "C-1", "C-2"],
-            "hypotheses": ["Observed telemetry is consistent with port scan activity."],
-            "mitre": {"tactic": ["TA0007"], "technique": ["T1046"]},
+            "summary": "A port scan; review evidence.",
+            "evidence": ["alert_windows"],
+            "hypotheses": ["A port scan.", "An inventory job."],
             "actions": list(PLAYBOOKS["port_scan"]),
-            "confidence": 0.9,
             "caveats": ["Local test double."],
         }
     )
@@ -1087,8 +1031,18 @@ def test_egress_policy_requires_numeric_loopback_and_fails_closed(
         validate_provider_egress("http://localhost:8000/v1")
     with pytest.raises(ValueError, match="loopback"):
         validate_provider_egress("https://example.com/v1")
-    with pytest.raises(ValueError, match="loopback"):
-        validate_provider_egress("https://example.com/v1", allow_external=True)
+
+    validate_provider_egress("https://example.com/v1", allowed_host="example.com")
+    for url in (
+        "https://example.com.evil.net/v1",
+        "https://sub.example.com/v1",
+        "https://example.com@evil.net/v1",
+        "http://example.com/v1",
+        "https://example.com:8443/v1",
+        "https://user@example.com/v1",
+    ):
+        with pytest.raises(ValueError, match="provider base_url"):
+            validate_provider_egress(url, allowed_host="example.com")
 
     monkeypatch.delenv("NDR_LLM_BASE_URL", raising=False)
     monkeypatch.setenv("NDR_LLM_MODEL", "local-model")
@@ -1110,22 +1064,141 @@ def test_egress_policy_requires_numeric_loopback_and_fails_closed(
             base_url="http://localhost:8000/v1",
             model="m",
         )
-    with pytest.raises(ValueError, match="loopback"):
-        build_provider(
-            "local",
-            base_url="https://example.com/v1",
-            model="m",
-            allow_external=True,
-        )
-    with pytest.raises(ValueError, match="loopback"):
+    monkeypatch.delenv("NDR_LLM_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="NDR_LLM_API_KEY"):
         build_provider(
             "openai",
             base_url="https://example.com/v1",
             model="m",
-            allow_external=True,
+            allowed_host="example.com",
         )
     # Production CLI has no mock default and no mock choice.
     assert build_parser().parse_args([]).provider is None
+
+
+def _conn(ts: float, src: str, dst: str, port: int, state: str) -> dict[str, Any]:
+    return {
+        "_ndr_log_type": "conn",
+        "ts": ts,
+        "uid": f"C{ts}{port}",
+        "id.orig_h": src,
+        "id.orig_p": 40000,
+        "id.resp_h": dst,
+        "id.resp_p": port,
+        "proto": "tcp",
+        "conn_state": state,
+    }
+
+
+@pytest.mark.parametrize("source", ["10.77.0.1", "fe80::1"])
+def test_external_provider_sees_aliases_and_analyst_sees_addresses(
+    tmp_path: Path, fake_es: FakeES, source: str
+) -> None:
+    destination = f"{source}1"  # shares a prefix with the source
+    fake_es.put_alert("doc-a", _doc(_event("alrt-a", entities={"src_ip": source})))
+    fake_es.raw_records = [
+        _conn(MOMENT.timestamp() - 60 + port, source, destination, port, "REJ")
+        for port in range(1, 41)
+    ]
+
+    class ExternalProvider(RecordingProvider):
+        base_url = "https://example.com/v1"
+
+        def complete(self, request: TriageRequest) -> str:
+            payload = json.loads(super().complete(request))
+            host = request.alert.facts["per_host"][0]["host"]
+            payload["summary"] = f"{request.alert.entities['src_ip']} probed {host}."
+            return json.dumps(payload)
+
+    provider = ExternalProvider()
+    assert _worker(tmp_path, fake_es, provider).run_once()["success"] == 1
+
+    assert source not in provider.requests[0].alert.model_dump_json()
+    doc = fake_es.triage_docs()["alrt-a"]
+    assert doc["ai"]["summary"] == f"{source} probed {destination}."
+    assert doc["facts"]["targets_refused"] == 40
+    assert doc["facts"]["per_host"][0]["host"] == destination
+
+
+def test_growing_alert_is_triaged_again_once_it_settles(
+    tmp_path: Path, fake_es: FakeES
+) -> None:
+    alert = _event("alrt-a", entities={"src_ip": "10.77.0.11"})
+    fake_es.put_alert("doc-a", _doc(alert))
+    start = MOMENT.timestamp() - 100
+    fake_es.raw_records = [
+        _conn(start + 10 * port, "10.77.0.11", "10.77.0.10", port, "REJ")
+        for port in range(1, 41)
+    ]
+    provider = ScriptedProvider()
+    worker = _worker(tmp_path, fake_es, provider, settle_sec=300)
+
+    assert worker.run_once(now=MOMENT.timestamp())["success"] == 1
+    first = fake_es.triage_docs()["alrt-a"]
+    assert first["facts"]["targets_refused"] == 9
+
+    grown = alert.model_copy(
+        update={"last_seen": MOMENT + timedelta(seconds=400), "count": 7}
+    )
+    fake_es.put_alert("doc-a", _doc(grown))
+    settled = grown.last_seen.timestamp() + 300
+    assert worker.run_once(now=settled - 1)["skipped_success"] == 1
+
+    # A failed refresh keeps the first answer and is tried again.
+    provider.outcomes["alrt-a"] = TimeoutError("down")
+    assert worker.run_once(now=settled)["refresh_errors"] == 1
+    assert fake_es.triage_docs() == {"alrt-a": first}
+
+    provider.outcomes.clear()
+    assert worker.run_once(now=settled + 30)["refreshed"] == 1
+    second = fake_es.triage_docs()["alrt-a"]
+    assert second["facts"]["targets_refused"] == 40
+    assert second["first_triaged_at"] == first["first_triaged_at"]
+    assert second["covers_until"] > first["covers_until"]
+    assert worker.run_once(now=settled + 60)["skipped_success"] == 1
+
+
+def test_zeek_history_larger_than_one_search_is_read_completely(
+    fake_es: FakeES, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ndr.llm.es_consumer.MAX_RAW_RECORDS", 10)
+    begin = MOMENT.timestamp()
+    fake_es.raw_records = [
+        _conn(begin + port, "10.77.0.11", "10.77.0.10", port, "REJ") for port in range(95)
+    ]
+    records = fetch_raw_records(
+        fake_es.config, RAW_INDEX, start=MOMENT, end=MOMENT + timedelta(seconds=95)
+    )
+    assert [record["id.resp_p"] for record in records] == list(range(95))
+
+    fake_es.raw_records = [_conn(begin, "a", "b", port, "REJ") for port in range(10)]
+    with pytest.raises(RuntimeError, match="one second"):
+        list(
+            fetch_raw_records(
+                fake_es.config, RAW_INDEX, start=MOMENT, end=MOMENT + timedelta(seconds=9)
+            )
+        )
+
+
+def test_rule_alerts_match_the_hosts_a_scan_contacted() -> None:
+    envelope = AlertEnvelope(
+        alert=_event(entities={"src_ip": "192.168.217.132"}), ingested=None
+    )
+    # Before first_seen: detections are stamped with the end of their window.
+    during = _rule_doc(timestamp="2026-12-21T09:57:00Z")
+    response = {"hits": {"hits": [{"_source": during}, {"_source": during}]}}
+
+    def lookup(destinations: set[str]) -> list[dict[str, str]]:
+        return lookup_rule_refs(
+            envelope,
+            index="ndr-rule",
+            search=lambda index, body: response,
+            start=MOMENT - timedelta(seconds=330),
+            destinations=destinations,
+        )
+
+    assert lookup({"192.168.217.10", "192.168.217.132"})[0]["count"] == "2"
+    assert lookup({"192.168.217.11"}) == []
 
 
 def test_loopback_provider_blocks_redirect_and_does_not_leak_credentials() -> None:
@@ -1180,7 +1253,7 @@ def test_loopback_provider_ignores_proxy_environment(
             playbook=playbook_for("port_scan"),
         )
         raw = provider.complete(request)
-        assert validate_provider_output(raw).confidence == pytest.approx(0.9)
+        assert validate_provider_output(raw).evidence == ["alert_windows"]
         assert len(provider_http.requests) == 1
         assert provider_http.requests[0][1].get("authorization") == "Bearer secret-token"
         assert proxy_trap.requests == []
@@ -1405,6 +1478,7 @@ def test_rule_metadata_handles_epoch_millis_and_bad_hits_per_record() -> None:
             "rule_id": "suricata:2000001",
             "name": "ET SCAN suspicious",
             "community_id": "1:abc",
+            "count": "1",
         }
     ]
 
