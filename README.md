@@ -5,7 +5,7 @@
 - **ML** đọc log Zeek và phát hiện hành vi tấn công, độc lập với rule.
 - **LLM triage** giải thích alert ML cho analyst. LLM không phát hiện và không chặn.
 
-> Cập nhật 2026-12-28. Mã mới nhất nằm ở nhánh **`lab-v3`**.
+> Cập nhật 2026-12-28.
 
 ## Bắt đầu từ đâu
 

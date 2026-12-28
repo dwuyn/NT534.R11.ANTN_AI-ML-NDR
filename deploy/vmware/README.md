@@ -59,7 +59,7 @@ sudo apt-get install -y git curl jq openssl libgomp1 docker.io docker-compose-v2
 sudo usermod -aG docker "$USER"      # đăng xuất rồi đăng nhập lại
 curl -LsSf https://astral.sh/uv/install.sh | sh
 sudo install -d -o "$USER" /opt/ndr
-git clone -b lab-v3 https://github.com/dwuyn/NT534.R11.ANTN_AI-ML-NDR.git /opt/ndr/src
+git clone https://github.com/dwuyn/NT534.R11.ANTN_AI-ML-NDR.git /opt/ndr/src
 cd /opt/ndr/src && uv sync --frozen
 ```
 
