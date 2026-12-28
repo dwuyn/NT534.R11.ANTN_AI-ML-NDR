@@ -173,8 +173,58 @@ Theo yêu cầu vận hành lab, worker PVE được triển khai thêm D1, D5, 
 
 - **Cảm biến và telemetry:** `span.sh` và bộ lọc Zeek/Suricata thêm `10.77.0.40` (Windows/SMB) và `10.88.0.20` (C2); `filebeat-ml` chuyển thêm `dns.log`, `smb_mapping.log`, `smb_files.log`, `dce_rpc.log`. Đã thử TCP 445/139 tới `.40` và một lượt `smbclient` labuser: Zeek tạo `smb_mapping.log`/`smb_files.log`, worker chấm D6 (2 detection).
 - **Guard:** D5/D6/D7 được đánh dấu `live_emission_guard` trong metadata và `ndr/two_component.py` áp dụng guard tương ứng (D5 `beacon_guard`, D7 `dns_guard`, D6 theo các trường thực thi SMB/RPC). Guard là luật ngưỡng đếm, không phải ML. D2/D3 không dùng guard; 21 test `test_ml_only_contract.py` (contract/low-count) đạt. Trước khi bật guard, D7 tạo 3 alert giả `dns_tunneling` lúc 00:32–00:34 từ truy vấn bình thường `example.test`.
-- **D7 chưa phân biệt được tấn công với benign trên live:** từ 00:43 đến 00:52, cả 25/25 cửa sổ `example.test` bình thường (1–3 truy vấn) có score 0,99996, vượt ngưỡng 0,99991 và bằng đúng score của lượt thử 30 truy vấn `exfil.test` lúc 00:48. Lỗi kéo dài suốt thời gian quan sát, không chỉ lúc khởi động. Alert 00:49 cho `10.77.0.11` có được vì `dns_guard` (≥ 10 tên con khác nhau) cho cửa sổ đó qua, nên không tính là ML phát hiện. Nguyên nhân chưa xác định.
+- **D7 chưa phân biệt được tấn công với benign trên live:** từ 00:43 đến 00:52, cả 25/25 cửa sổ `example.test` bình thường (1–3 truy vấn) có score 0,99996, vượt ngưỡng 0,99991 và bằng đúng score của lượt thử 30 truy vấn `exfil.test` lúc 00:48. Lỗi kéo dài suốt thời gian quan sát, không chỉ lúc khởi động. Alert 00:49 cho `10.77.0.11` có được vì `dns_guard` (≥ 10 tên con khác nhau) cho cửa sổ đó qua, nên không tính là ML phát hiện. Nguyên nhân ở §10.3.
 - **D6 trượt `impacket-wmiexec` lúc 00:48:** `dce_rpc.log` có đủ `ExecMethod`, nhưng các cửa sổ tấn công chỉ đạt 0,933, dưới ngưỡng 0,99383 và thấp hơn một lượt `smbclient` liệt kê thư mục bình thường (0,99753, vượt ngưỡng, bị guard chặn).
 - **D5 chưa thử tấn công thật:** 232 cửa sổ nền, 0 vượt ngưỡng.
 - **Giới hạn của số lab-v3:** recall/FP trong bảng đo trước khi hiệu chỉnh lại. Tập benign ngày 17–18/12 nay đã dùng để hiệu chỉnh, nên bundle đang chạy chưa có số FP độc lập. Các bundle được hiệu chỉnh lại, không train lại phần LightGBM.
 - **Mốc đo mới:** clean start đặt lại lúc `2026-12-27T00:52:37+07:00`; 24 lượt nghiệm thu D2/D3 vẫn hẹn `2026-12-28T01:15:00+07:00`. Worker báo `missing_detectors=[]`, `scoring_errors=0`, `model_versions` đủ 6 model; D1/D5/D6/D7 ở trạng thái **thí nghiệm/demo**, không được tính là đã nghiệm thu theo §1–§3.
+
+## 10. Kết quả chạy thật vòng 3
+
+### 10.1 24 lượt nghiệm thu
+
+Chấm bằng `eval_live.py` từ clean start `2026-12-27T00:52:37+07:00` đến `2026-12-28T20:34:00+07:00`. Cả 24/24 lượt hoàn tất, từ 01:15 đến 05:33 ngày 28/12. Bundle D2/D3 trong `models-live-all` có hash trùng `models-live-r3`.
+
+| Chỉ số | Kết quả |
+|---|---:|
+| Recall D2 | 12/12 (Wilson 95% 0,757–1,000) |
+| Recall D3 | 12/12 (Wilson 95% 0,757–1,000) |
+| FP trên thời gian sạch | 0 `port_scan`, 0 `brute_force` trong 1,63 ngày; khoảng tin cậy 95% [0; 2,27]/ngày |
+| Alert ML / Suricata | ML-only 21, cả hai 3 (`udp_ports`), chỉ Suricata 0, không bên nào 0 |
+| Độ trễ alert | trung vị 201,4 s; tối đa 250,5 s (n=24) |
+| Triage (bản cũ, `qwen3-4b` cục bộ) | 38/38 hợp lệ; trễ trung vị 148,9 s; 12 lần trả lời bị từ chối rồi thử lại |
+
+**Phạm vi của kết quả.** Đây là lượt chạy mới, nhưng tám biến thể đều đã có trong tập train vòng 3 (§7). Recall vì vậy chỉ nói về kiểu đã biết trong chính lab này. FP bằng 0 nhưng thời gian sạch chưa đủ 3 ngày như tiêu chí ở §1.
+
+### 10.2 Biến thể chưa từng train
+
+Thêm 6 lượt tối 28/12, sau khi chuyển worker về `models-live-r3`, ghi ở `/root/ndr-live-attacks-demo.jsonl`. Tính cả 3 lượt ở §8:
+
+| Biến thể | Detector | Bắt được |
+|---|---|---:|
+| `nc_sweep` | D2 | 2/2 |
+| `nmap_fin` | D2 | 2/2 |
+| `ssh_user_spray` | D3 | 3/3 |
+| `ftp_raw_slow` | D3 | 2/2 |
+
+Suricata không sinh alert khớp ở lượt nào. Chín lượt vẫn là mẫu nhỏ, cùng lab và cùng máy nguồn.
+
+### 10.3 D5, D6, D7 trong cùng thời gian
+
+| Detector | Cửa sổ đã chấm | Vượt ngưỡng | Được báo động sau guard |
+|---|---:|---:|---:|
+| D5 | 52 696 | 2 | 2 |
+| D6 | 6 | 0 | 0 |
+| D7 | 8 658 | 7 856 | 1 (dư âm lượt thử `exfil.test` ở §9) |
+
+- **D5:** cả hai alert `c2_beaconing` (02:35 và 05:20 ngày 28/12, đích `10.77.0.10:22`) là báo động giả, vì không có beacon nào được chạy.
+- **D7:** LightGBM dựa 93,7% gain vào `subdomain_rarity_mean`, nên thực chất chấm "domain có trong baseline hay không". `example.test` không có trong baseline nên luôn nhận xác suất gần 1. Thay riêng feature này bằng giá trị của `microsoft.com`, xác suất giảm còn 7,6e-6; thay từng feature trong năm feature khác đã thử thì không đổi. Cần sửa feature rồi train lại.
+- **D6:** LightGBM dựa 93,2% gain vào `lw21600_max_gap_ratio`, một feature nhìn lại 6 giờ cùng nhóm đã gây lỗi ở D2/D3 (§4).
+
+D1, D5, D6, D7 trước đó được đặt `stage = production` bằng script riêng, không qua `promote_bundles.py`. Tối 28/12, worker được chuyển về `models-live-r3`, chỉ còn D2 và D3.
+
+### 10.4 Triage bản mới
+
+Thiết kế LLM mới (commit `3ed8ffb`, `8655739`) được triển khai tối 28/12. Trên 9 alert của 6 lượt ở §10.2: 9/9 hợp lệ, 15/15 lần gọi được chấp nhận ngay, trễ trung vị 20,5 s.
+
+Đối chiếu nội dung lộ hai lỗi, đã sửa ở `8655739`: cổng đóng trong quét FIN bị đếm là "đã mở", và prompt gọi phiên SSH không có verdict là lần đăng nhập sai. Hai lượt chạy lại sau khi sửa cho nội dung khớp số đo.

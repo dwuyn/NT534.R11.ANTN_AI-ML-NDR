@@ -47,6 +47,8 @@ Thư mục này là bộ tài liệu thiết kế cho việc bổ sung lớp AI/
 | [`09-ml-redesign.md`](./09-ml-redesign.md) | Thiết kế lại lớp ML v2: score theo benign-percentile, ngưỡng theo FP/ngày, heuristic-first, giao thức đánh giá, nguồn dữ liệu | Kỹ sư triển khai, người review |
 | [`10-public-models.md`](./10-public-models.md) | Bộ model public D1–D7: nguồn, scorer + lý do, metric report split, hạn chế, quy trình triển khai | Kỹ sư triển khai, người review |
 | [`11-lab-ml.md`](./11-lab-ml.md) | Lab PVE lab-v3: topology/capture/replay, benign + biến thể né ngưỡng, cửa sổ dài + lớp 0, hai thành phần + calibration, `ndr stream`, D8, đánh giá, bàn giao VMware | Kỹ sư triển khai, người review |
+| [`12-ml-llm-design.md`](./12-ml-llm-design.md) | **Đọc trước:** thiết kế ML và LLM hiện hành, bằng chứng, vấn đề còn mở, phần nào của tài liệu cũ hết hiệu lực | Nhóm đồ án, giảng viên, kỹ sư triển khai |
+| [`13-demo-ghi-hinh.md`](./13-demo-ghi-hinh.md) | Kịch bản quay demo D2/D3 live: phân cảnh, lệnh, số liệu được phép nói, phương án dự phòng | Nhóm đồ án |
 | [`audits/`](./audits/) | Audit §6.4 từng detector: probe, LOFO/LOSO, heuristic vs learned, quyết định, report split | Người review |
 
 ## 4. Phạm vi tối thiểu (MVP) và bản đầy đủ
