@@ -31,10 +31,10 @@ Chỉ làm khi không có đợt thu benign nào đang chạy: cài đặt gây 
    systemctl enable --now ndr-span
    ```
 
-2. Máy có bundle đã hiệu chỉnh, duyệt model theo tiêu chí §1. Script từ chối bundle chưa hiệu chỉnh trên mạng đích, vượt ngân sách FP hoặc giảm recall:
+2. Tại thư mục gốc repo, duyệt model theo tiêu chí §1. Bundle đang chạy trên PVE nằm trong [`deploy/bundles/round3`](../bundles/round3). Script từ chối bundle chưa hiệu chỉnh trên mạng đích, vượt ngân sách FP hoặc giảm recall:
 
    ```sh
-   .venv/bin/python scripts/promote_bundles.py evidence.json models-live
+   .venv/bin/python scripts/promote_bundles.py deploy/bundles/round3/evidence-pve.json models-live
    ```
 
 3. Trong CT 220 (cần `docker compose`, `jq`, `openssl`, `curl`), với repo và `models-live` đã chép vào `/data`:

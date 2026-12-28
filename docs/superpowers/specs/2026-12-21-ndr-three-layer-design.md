@@ -1,6 +1,6 @@
 # NDR: tách lớp rule, ML và LLM triage
 
-Ngày 2026-12-21 · Mã và replay offline đã có; **chưa triển khai live**. Xem [handoff và quyết định](../../../deploy/vmware/ml-only-handoff.md).
+Ngày 2026-12-21 · D2/D3 và triage chạy live trên PVE từ 2026-12-28; chưa triển khai lên VMware. Xem [tình trạng hiện tại](../../../README.md) và [hướng dẫn triển khai VMware](../../../deploy/vmware/README.md).
 
 Đặc tả này thay các quyết định về feature lớp 0, guard phát hiện, fallback, D8/risk fusion, hợp đồng triển khai và đánh giá ML trong [thiết kế lab-v3 ngày 12-12](./2026-12-12-ml-lab-streaming-design.md). Không sửa `qth24/NDR`, cấu hình đang chạy hay kết quả lịch sử. Phạm vi model: D1, D2, D3, D5, D6, D7; không thêm D4.
 

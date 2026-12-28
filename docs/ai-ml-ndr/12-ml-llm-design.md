@@ -267,7 +267,7 @@ Ba nhóm số dưới đây đo trên các phiên bản khác nhau, không so tr
 
 ### 7.1 Bundle `zeek-ml-v1` đầu tiên (2026-12-21)
 
-41 lượt tấn công và 7,46 ngày benign lưu sẵn trên PVE. Nguồn: [handoff VMware](../../deploy/vmware/ml-only-handoff.md).
+41 lượt tấn công và 7,46 ngày benign lưu sẵn trên PVE. Nguồn: [handoff VMware cũ](https://github.com/dwuyn/NT534.R11.ANTN_AI-ML-NDR/blob/f036c33/deploy/vmware/ml-only-handoff.md).
 
 | Detector | Hai model: bắt được | Báo động giả | Isolation Forest riêng: bắt được | Báo động giả |
 |---|---:|---:|---:|---:|

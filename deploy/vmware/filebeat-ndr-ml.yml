@@ -1,52 +1,37 @@
-# Filebeat thứ hai: log thô trên sensor -> Redis list `ndr:raw` trên ML VM.
-#
-# Đây là instance độc lập với Filebeat hiện có (đang ghi Elasticsearch):
-#   systemctl edit filebeat-ndr-ml  ->  ExecStart=... \
-#     -c /etc/filebeat/filebeat-ndr-ml.yml \
-#     --path.data /var/lib/filebeat-ndr-ml \
-#     --path.logs /var/log/filebeat-ndr-ml
-# Giữ nguyên telemetry Zeek gốc, không gửi notice/intel hoặc Suricata.
-filebeat:
-  # Registry riêng để không đụng pipeline Filebeat -> ES đang chạy.
-  registry.path: /var/lib/filebeat-ndr-ml/registry
-  inputs:
-    - type: filestream
-      id: ndr-zeek-raw
-      enabled: true
-      paths:
-        - /opt/zeek/logs/current/conn.log
-        - /opt/zeek/logs/current/dns.log
-        - /opt/zeek/logs/current/http.log
-        - /opt/zeek/logs/current/ssl.log
-        - /opt/zeek/logs/current/ssh.log
-        - /opt/zeek/logs/current/ftp.log
-        - /opt/zeek/logs/current/smb_mapping.log
-        - /opt/zeek/logs/current/smb_files.log
-        - /opt/zeek/logs/current/dce_rpc.log
-      parsers:
-        - ndjson:
-            target: ""
+# Filebeat thứ hai trên sensor: log giao thức Zeek -> Redis trên ML VM.
+# Chạy bằng filebeat-ndr-ml.service với registry riêng, không đụng Filebeat đang ghi Elasticsearch.
+# Không thêm notice, intel hoặc Suricata: ML phải độc lập với lớp rule.
+filebeat.inputs:
+  - type: filestream
+    id: ndr-ml-zeek
+    paths:
+      - /opt/zeek/logs/current/conn.log
+      - /opt/zeek/logs/current/ssh.log
+      - /opt/zeek/logs/current/ftp.log
+    # Mặc định Filebeat bỏ qua file dưới 1024 byte, nên ssh.log và ftp.log ít dòng sẽ bị trễ
+    # hoặc mất khi Zeek xoay log mỗi giờ. 64 byte đầu đã chứa ts và uid nên vẫn phân biệt được file.
+    prospector.scanner.fingerprint.length: 64
+    prospector.scanner.check_interval: 5s
+    parsers:
+      - ndjson:
+          target: ""
+    processors:
+      # D3 chỉ cần lệnh và mã trả lời, không cần danh tính hay mật khẩu FTP.
+      - drop_fields:
+          fields: [user, password, arg]
+          ignore_missing: true
 
-queue.disk:
-  max_size: 2GB
-  path: /var/lib/filebeat-ndr-ml/queue
+queue.disk.max_size: 1GB
 
-output:
-  redis:
-    # Mac dinh: Filebeat chay tren ML VM, Redis publish 127.0.0.1:6379.
-    # Neu Filebeat chay tren sensor .130: doi thanh "192.168.230.133:6379"
-    # va mo compose/ufw theo runbook muc 7.
-    hosts: ["127.0.0.1:6379"]
-    key: "ndr:raw"
-    db: 0
-    datatype: list
-    timeout: 5
-    max_retries: 3
+output.redis:
+  hosts: ["192.168.230.133:6379"]
+  # Đặt trong /etc/filebeat/ndr-ml.env; giá trị là REDIS_PASSWORD trong deploy/vmware/.env của ML VM.
+  password: "${NDR_REDIS_PASSWORD}"
+  key: ndr:raw
+  datatype: list
 
 logging.level: info
 logging.to_files: true
 logging.files:
   path: /var/log/filebeat-ndr-ml
-  name: filebeat-ndr-ml
   keepfiles: 7
-  permissions: 0640

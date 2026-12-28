@@ -94,10 +94,9 @@ Giai đoạn lab-v3 **không triển khai `models-public/`** — đây là quy�
 chính sách (model triển khai là bundle `models-lab-v3` train trên corpus lab),
 không phải vì mọi model public đều lệch version: `anomaly` (v0.3.1) và
 `malware` (v0.8.0) hiện khớp `feature_set_version`, còn `beacon`, `brute`,
-`dns`, `lateral`, `scan` lệch nên `ndr recalibrate` từ chối. Đường triển khai
-duy nhất là bundle `models-lab-v3/` (kèm `SHA256SUMS`) copy sang ML VM, verify
-sums, rồi `ndr recalibrate` trên benign mạng đích — xem runbook
-`deploy/vmware/runbook.md` và [`11-lab-ml.md`](./11-lab-ml.md) §6.3/§9.
+`dns`, `lateral`, `scan` lệch nên `ndr recalibrate` từ chối. Từ 2026-12-28, model
+triển khai là bundle D2/D3 trong `deploy/bundles/round3/`, hiệu chỉnh lại trên benign
+mạng đích theo [hướng dẫn VMware](../../deploy/vmware/README.md).
 
 `models-public/` chỉ giữ để so sánh/kiểm tra feature; mọi số trong tài liệu này
 là calibration public, không phải ngưỡng triển khai.

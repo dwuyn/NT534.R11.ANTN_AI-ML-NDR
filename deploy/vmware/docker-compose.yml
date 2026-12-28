@@ -1,46 +1,56 @@
-# ML VM 192.168.230.133 - Redis (bus) + `ndr stream` worker.
-#
-# Redis chỉ publish ra loopback. Nếu Filebeat thứ hai chạy trên sensor .130,
-# đổi mapping thành "192.168.230.133:6379:6379" và giới hạn firewall MGMT
-# (xem runbook, mục "Redis và Filebeat thứ hai").
+# Lớp ML và triage trên ML VM, ghi vào Elasticsearch đang có của NDR.
+# Chạy `./setup.sh`, không `up` trực tiếp: setup tạo mật khẩu Redis và API key quyền tối thiểu.
+name: ndr-ml
+
 services:
+  # Filebeat thứ hai trên sensor đẩy log vào đây nên phải mở cổng, chỉ trên IP MGMT và có mật khẩu.
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "1gb", "--maxmemory-policy", "noeviction"]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?run setup.sh}", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
     ports:
-      - "127.0.0.1:6379:6379"
+      - "${MGMT_IP:?run setup.sh}:6379:6379"
     volumes:
-      - redis-data-zeek-ml-v1:/data
+      - redis-data:/data
     restart: unless-stopped
+    mem_limit: 700m
 
   worker:
     build:
       context: ../..
-      dockerfile: Dockerfile
-    image: ndr-ml:zeek-ml-v1
+    image: ndr-ml:vmware
     command: ["stream", "--config", "/etc/ndr/stream.toml"]
-    env_file:
-      - /etc/ndr/stream.env
+    env_file: [{path: .env.worker, required: false}]
     environment:
-      # `NDR_ES_INDEX` là tên trong hợp đồng bàn giao; worker thực tế đọc
-      # `NDR_ES_INDEX_ALERTS` (StreamConfig), nên đặt cả hai cùng giá trị.
-      NDR_ES_INDEX: ndr-ml-alerts
-      NDR_ES_INDEX_ALERTS: ndr-ml-alerts
-      NDR_ES_INDEX_DETECTIONS: ndr-ml-detections
-      NDR_ES_INDEX_HEALTH: ndr-ml-health
-      NDR_REDIS_URL: redis://redis:6379/0
-    depends_on:
-      - redis
-    restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          memory: 6g
-          cpus: "3.0"
+      NDR_ES_URL: ${ES_URL:?run setup.sh}
+      NDR_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
     volumes:
-      - /etc/ndr:/etc/ndr:ro
-      - /opt/ndr/models:/models:ro
-      - /opt/ndr/state-zeek-ml-v1:/var/lib/ndr-stream
+      - ./stream.toml:/etc/ndr/stream.toml:ro
+      - ${ES_CA:?run setup.sh}:/etc/ndr/http_ca.crt:ro
+      - ${MODEL_ROOT:?run setup.sh}:/models:ro
+      - worker-state:/var/lib/ndr-stream
+    depends_on: [redis]
+    restart: unless-stopped
+    mem_limit: 1500m
+
+  # Chỉ bật khi có .env.llm. Chỉ được gọi đúng host trong --allow-host, qua HTTPS, và IP nội bộ
+  # được đổi thành bí danh trước khi gửi.
+  triage:
+    profiles: [triage]
+    image: ndr-ml:vmware
+    entrypoint: ["python", "-m", "ndr.llm.worker"]
+    command: ["--provider", "openai", "--base-url", "https://llm.sunnydev.qzz.io/v1", "--allow-host", "llm.sunnydev.qzz.io", "--model", "${LLM_MODEL:-gpt-6.1-terra}", "--state-dir", "/state", "--audit", "/state/audit.jsonl", "--poll-sec", "30"]
+    env_file: [{path: .env.triage, required: false}, {path: .env.llm, required: false}]
+    environment:
+      NDR_ES_URL: ${ES_URL}
+      NDR_ES_CA_CERT: /etc/ndr/http_ca.crt
+    volumes:
+      - ${ES_CA}:/etc/ndr/http_ca.crt:ro
+      - triage-state:/state
+    depends_on: [worker]
+    restart: unless-stopped
+    mem_limit: 300m
 
 volumes:
-  redis-data-zeek-ml-v1:
+  redis-data:
+  worker-state:
+  triage-state:

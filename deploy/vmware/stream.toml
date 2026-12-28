@@ -1,0 +1,9 @@
+# URL Redis và Elasticsearch do docker-compose.yml đặt; API key nằm trong .env.worker.
+model_root = "/models"
+workdir = "/var/lib/ndr-stream"
+batch_sec = 60
+lateness_sec = 120
+horizon_sec = 21600
+
+[es]
+ca_cert = "/etc/ndr/http_ca.crt"

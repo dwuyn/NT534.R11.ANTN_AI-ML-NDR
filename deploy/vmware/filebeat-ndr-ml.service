@@ -1,0 +1,12 @@
+[Unit]
+Description=Second Filebeat: Zeek protocol logs to the NDR ML VM
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/filebeat/ndr-ml.env
+ExecStart=/usr/share/filebeat/bin/filebeat --environment systemd -c /etc/filebeat/filebeat-ndr-ml.yml --path.home /usr/share/filebeat --path.config /etc/filebeat --path.data /var/lib/filebeat-ndr-ml --path.logs /var/log/filebeat-ndr-ml
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

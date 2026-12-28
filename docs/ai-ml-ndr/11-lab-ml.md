@@ -3,7 +3,7 @@
 > Ngày: 2026-12-12. Thiết kế: [`../superpowers/specs/2026-12-12-ml-lab-streaming-design.md`](../superpowers/specs/2026-12-12-ml-lab-streaming-design.md).
 > Thay lớp ML public ([`10-public-models.md`](./10-public-models.md)) trong giai đoạn này. Số liệu report lấy từ `data/lab-v3/eval/eval.json`, `data/lab-v3/eval/eval-matched.json` và `models-lab-v3/*/metadata.json`; probe benign VMware chưa đo.
 >
-> **Báo cáo lịch sử của pipeline lai**, không phải hướng dẫn triển khai đích. [Thiết kế ba lớp](../superpowers/specs/2026-12-21-ndr-three-layer-design.md) bỏ guard và feature lớp 0 khỏi ML; không diễn giải các số bên dưới là kết quả ML độc lập.
+> **Báo cáo lịch sử của pipeline lai**, không phải hướng dẫn triển khai đích. [Thiết kế ba lớp](../superpowers/specs/2026-12-21-ndr-three-layer-design.md) bỏ guard và feature lớp 0 khỏi ML; không diễn giải các số bên dưới là kết quả ML độc lập. Rule Kibana, response policy và runbook VMware nhắc trong tài liệu này đã gỡ khỏi repo; bản lưu ở commit [`f036c33`](https://github.com/dwuyn/NT534.R11.ANTN_AI-ML-NDR/tree/f036c33/deploy/vmware).
 
 ## 1. Mục tiêu và phạm vi
 
@@ -163,7 +163,7 @@ Zeek/Suricata (sensor) → Filebeat#2 (disk queue, raw fields)
 ```
 
 - Filebeat#2 là instance riêng (registry, `path.data`, queue disk riêng), `filestream` + `ndjson` giữ **trường Zeek gốc** (`ts`, `id.orig_h`, `note`...), không dùng `modules.d/ECS` để kết quả trùng replay; bỏ event `stats` của Suricata.
-- Cấu hình worker: TOML `--config` (`deploy/vmware/stream.example.toml`) + env `NDR_*`; Redis chỉ publish loopback hoặc giới hạn firewall MGMT.
+- Cấu hình worker: TOML `--config` ([`stream.toml`](../../deploy/vmware/stream.toml)) + env `NDR_*`; Redis chỉ mở trên IP MGMT và có mật khẩu.
 
 ### 6.2 Trạng thái và xử lý
 
@@ -263,23 +263,7 @@ Không đạt → báo cáo "không đạt" kèm lý do và chuyển dự phòng
 
 ## 9. Bàn giao VMware
 
-Bộ `deploy/vmware/` (không sửa repo teammate):
-
-| File | Dùng cho |
-|---|---|
-| `filebeat-ndr-ml.yml` | Filebeat#2: raw Zeek + `eve.json`, registry/queue riêng |
-| `docker-compose.yml` | Redis (`appendonly`, loopback) + worker image |
-| `stream.example.toml` | cấu hình worker (Redis, ES, model root, batch/lateness/horizon); biến `NDR_*` đặt trong `/etc/ndr/stream.env` |
-| `kibana-rule-ndr-ml.json` | payload rule `ndr-ml-high-risk` (`ndr.risk >= 60`, `timestamp_override: event.ingested`, tag `ndr-alert-only`); runbook dùng rule tổng **hoặc** bốn rule theo kịch bản, không cả hai |
-| `kibana-rule-ndr-ml-health.json` | rule Kibana Alerting `.index-threshold`: `ndr-ml-health` mất heartbeat > 5 phút |
-| `response-policy-snippet.toml` | tham khảo alert-only, toàn bộ comment; **không append mặc định** |
-| `response-policy-optin.toml` | ví dụ blocking active (opt-in): WAN `ndr-auto-block`, LAN endpoint `alert_only` không `direction`, C2 `Isolate` không `source_ip` |
-| `runbook.md` | thứ tự cài, smoke check, rollback |
-
-Thứ tự: tạo ML VM `.133` → Docker + repo → `/etc/ndr` (stream.toml/env, CA) → build image → **benign ≥ 3 ngày + `ndr recalibrate` trên ML VM** → Redis + worker → Filebeat#2 → import Kibana rule (mặc định alert-only) → smoke (`ndr-ml-*` indices, heartbeat < 60 s, `rebuild_ok=true`) → đo FP/ngày trên benign không dùng recalibrate + ngày tấn công bằng runner Kali. Chỉ bật blocking sau khi chọn entry từ `response-policy-optin.toml`, điền placeholder và gắn tag.
-
-- `ndr recalibrate --model <model_dir> --runs <benign dirs> --out <model_dir> --fp-budget 1`: một phần ba số run benign đích đầu (sort theo `run_id`, cần **≥ 2 run**) refit Isolation Forest, phần còn lại calibration; model ghi `calibration_source=target`. Toàn bộ corpus cần ≥ 3 ngày benign.
-- Rollback: dừng Filebeat#2 → dừng Redis/worker (giữ volume nếu cần điều tra) → xóa index `ndr-ml-*` → xóa rule Kibana ML → nếu đã bật opt-in thì khôi phục `response-policy.toml` và restart response worker. Không ảnh hưởng Filebeat → ES, rule NDR cũ hay response cũ.
+Phần này đã được thay bằng [hướng dẫn triển khai VMware](../../deploy/vmware/README.md) cho kiến trúc ba lớp: không có rule Kibana hay response policy cho alert ML.
 
 ## 10. Giới hạn
 
