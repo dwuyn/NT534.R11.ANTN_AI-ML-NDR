@@ -32,6 +32,7 @@ from ndr.features.calibration import (
     calibrate_benign,
     zero_window_floor,
 )
+from ndr.features.lateral import LateralEvent, is_service_event
 from ndr.lab_models import BENIGN_GROUP, LabDataset, train_supervised
 from ndr.lateral.train import train_lateral
 from ndr.reporting.model_card import write_model_card
@@ -146,6 +147,10 @@ class LabTrainingRefused(ValueError):
     Raised for documented data refusals (no labelled attacks, no positive
     windows) so callers can skip the detector without masking trainer bugs.
     """
+
+
+class _D6TrainingRefused(LabTrainingRefused):
+    """D6 cannot fit with the corroborated telemetry in its train split."""
 
 
 def load_lab_manifest(path: Path) -> list[GroundTruthRun]:
@@ -415,12 +420,13 @@ def _write_sha256sums(out_dir: Path) -> None:
 def train_or_skip(
     split: RunSplit, out_dir: Path, train_fn, **train_kwargs
 ) -> tuple[ModelMetadata | None, dict]:
-    """Train one detector, or report why its calibration sample is too small.
+    """Train one detector, or report why it cannot be packaged.
 
     A corpus shorter than ``max(2, components) / alpha`` benign windows cannot
-    resolve the production FP budget. That resolution failure skips the
-    detector with the measured counts instead of fabricating a model; every
-    other error propagates.
+    resolve the production FP budget. Documented training refusals (such as a
+    D6 split with no corroborated positives) also skip the detector with an
+    intelligible reason instead of fabricating a model; every other error
+    propagates.
     """
 
     try:
@@ -432,6 +438,11 @@ def train_or_skip(
                 "insufficient benign windows for calibration: "
                 f"{exc.got} < {exc.need}"
             ),
+        }
+    except _D6TrainingRefused as exc:
+        return None, {
+            "status": "skipped",
+            "reason": str(exc),
         }
     return model, {
         "model": model.model_name,
@@ -834,10 +845,57 @@ def _train_ml_only_baseline(
     return metadata
 
 
+def _event_in_run_and_window(
+    event_ts: float,
+    run: GroundTruthRun,
+    snapshot,
+) -> bool:
+    run_start = run.start_ts.timestamp()
+    run_end = run.end_ts.timestamp()
+    window_start = snapshot.window.start.timestamp()
+    window_end = snapshot.window.end.timestamp()
+    return (
+        run_start <= event_ts < run_end
+        and window_start <= event_ts < window_end
+    )
+
+
+def _is_relevant_share_record(event: LateralEvent) -> bool:
+    if event.kind not in {"mapping", "file"}:
+        return False
+    path = (event.path or "").upper()
+    return bool(path) and "IPC$" not in path
+
+
+def _d6_has_direct_evidence(
+    run: GroundTruthRun,
+    snapshot,
+    events: Sequence[LateralEvent],
+) -> bool:
+    if run.attacker_ip is None or run.victim_ip is None:
+        return False
+    requires_share = run.variant == "smb_valid_account"
+    for event in events:
+        if event.src_ip != run.attacker_ip or event.dst_ip != run.victim_ip:
+            continue
+        if not _event_in_run_and_window(event.ts, run, snapshot):
+            continue
+        if requires_share:
+            if _is_relevant_share_record(event):
+                return True
+        elif event.kind == "dce_rpc" and is_service_event(event):
+            return True
+    return False
+
+
 def _ml_only_row_label(
     snapshot,
     attack_runs: Sequence[GroundTruthRun],
-) -> tuple[int, str | None]:
+    *,
+    detector: str | None = None,
+    current_run: GroundTruthRun | None = None,
+    current_events: Sequence[LateralEvent] | None = None,
+) -> tuple[int, str | None] | None:
     """Label a window by overlapping attack evidence on the same entity.
 
     A window is positive only when its entity source is an attack run's
@@ -845,7 +903,38 @@ def _ml_only_row_label(
     Windows from an attack run belonging to other sources stay benign, and a
     benign-run window that genuinely overlaps attack evidence is not leaked as
     benign.
+
+    D6 additionally verifies inert telemetry from the current run directory:
+    the current run identity, attacker source, victim and event time inside
+    both the run interval and the snapshot window must match, with directly
+    relevant RPC (execution labels) or share (SMB-only labels) evidence.
+    Overlapping D6 windows that cannot be verified return ``None`` so they are
+    excluded rather than mislabelled benign; snapshots from unrelated entities
+    remain eligible negatives.
     """
+
+    if detector == "D6":
+        candidates = [
+            run
+            for run in attack_runs
+            if run.attacker_ip is not None
+            and snapshot.entity.src_ip == run.attacker_ip
+            and snapshot.window.start < run.end_ts
+            and snapshot.window.end > run.start_ts
+        ]
+        if not candidates:
+            return 0, None
+        for run in candidates:
+            if (
+                current_run is not None
+                and current_run.kind == "attack"
+                and run.run_id == current_run.run_id
+                and _d6_has_direct_evidence(
+                    run, snapshot, current_events or ()
+                )
+            ):
+                return 1, run.variant
+        return None
 
     for run in attack_runs:
         if run.attacker_ip is None or snapshot.entity.src_ip != run.attacker_ip:
@@ -881,6 +970,10 @@ def _lab_rows(
     if not benign:
         raise InsufficientBenignWindows(detector, 1, 0)
     if not attacks and (not ml_only or require_attacks):
+        if ml_only and detector == "D6":
+            raise _D6TrainingRefused(
+                "D6: supervised model unavailable: no labelled attack runs"
+            )
         raise LabTrainingRefused(
             f"{detector}: train split has no labelled attack runs; "
             "the supervised component needs both classes"
@@ -901,9 +994,29 @@ def _lab_rows(
             metadata,
             level=level,
         )
+        lateral_events: Sequence[LateralEvent] = ()
+        if (
+            ml_only
+            and detector == "D6"
+            and snapshots
+            and run.kind == "attack"
+            and detector in run.expected_detection
+        ):
+            from ndr.features.lateral import load_lateral_events
+
+            lateral_events = load_lateral_events(data_path.parent)
         for snapshot in snapshots:
             if ml_only:
-                label, variant = _ml_only_row_label(snapshot, attack_records)
+                result = _ml_only_row_label(
+                    snapshot,
+                    attack_records,
+                    detector=detector,
+                    current_run=run,
+                    current_events=lateral_events,
+                )
+                if result is None:
+                    continue
+                label, variant = result
                 group = variant if label == 1 and variant else BENIGN_GROUP
             else:
                 label = (
@@ -922,6 +1035,12 @@ def _lab_rows(
             labels.append(label)
             groups.append(group)
     if require_attacks and not any(label == 1 for label in labels):
+        if ml_only and detector == "D6":
+            raise _D6TrainingRefused(
+                "D6: supervised model unavailable: no corroborated positive "
+                "windows in train split (matching in-run RPC or share "
+                "telemetry is required)"
+            )
         raise LabTrainingRefused(
             f"{detector}: no attack window overlaps an attack run's "
             "attacker entity; refusing a supervised model without positives"
@@ -1312,6 +1431,8 @@ def train_lab_detector(
     if detector not in LAB_TWO_COMPONENT_DETECTORS:
         raise ValueError(f"unsupported lab detector {detector!r}")
     if ml_only:
+        if detector == "D6":
+            _ensure_empty_directory(out_dir, "D6 model directory")
         if iforest_only:
             _train_ml_only_baseline(
                 detector,
@@ -1350,6 +1471,16 @@ def train_lab_detector(
                 ml_only=True,
             ).metadata
         except LabTrainingRefused as exc:
+            if detector == "D6":
+                # D6 has no corroborated positives on the archived corpus.
+                # Do not silently package an Isolation Forest model built on
+                # unverified labels; callers may still ask for the explicit
+                # experimental IF-only path with iforest_only=True.
+                # _lab_rows refuses before any component files are written.
+                (out_dir / "metadata.json").unlink(missing_ok=True)
+                (out_dir / "lateral_baseline.json").unlink(missing_ok=True)
+                out_dir.rmdir()
+                raise
             # No matched positive windows on this archived train split:
             # package the independently calibrated m=1 Isolation Forest
             # fallback instead of weakening label matching or dropping the

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from two_component_helpers import (
+    ATTACK_SRC,
     BASE_TS,
     BENIGN_SRC,
+    VICTIM,
     build_training_corpus,
     train_detector_fixture,
     write_run,
@@ -26,9 +29,18 @@ from ndr.features.brute import BRUTE_FEATURE_NAMES, load_brute_profile
 from ndr.features.baseline import load_profile
 from ndr.features.dns import DNS_FEATURE_NAMES
 from ndr.features.dns_baseline import load_dns_profile
-from ndr.features.lateral import LATERAL_FEATURE_NAMES, load_lateral_profile
+from ndr.features.lateral import (
+    LATERAL_FEATURE_NAMES,
+    load_lateral_events,
+    load_lateral_profile,
+)
 from ndr.features.scan import SCAN_FEATURE_NAMES
-from ndr.lab import _ml_only_row_label, train_lab_detector, train_lab_models
+from ndr.lab import (
+    LabTrainingRefused,
+    _ml_only_row_label,
+    train_lab_detector,
+    train_lab_models,
+)
 from ndr.recalibrate import recalibrate_model
 from ndr.runtime import run_infer, score_snapshots
 from ndr.splits import RunSplit
@@ -514,6 +526,413 @@ def test_ml_only_labels_respect_entity_and_window_overlap() -> None:
         snapshot("10.77.0.11", "2026-03-01T10:02:00Z", "2026-03-01T10:07:00Z"),
         [attack],
     ) == (0, None)
+
+
+def _d6_snapshot(src: str, start: float, end: float) -> FeatureSnapshot:
+    return FeatureSnapshot(
+        snapshot_id=f"snap-d6-{src}-{int(start)}",
+        feature_set_version=ML_ONLY_CONTRACT,
+        window=Window(
+            start=datetime.fromtimestamp(start, UTC),
+            end=datetime.fromtimestamp(end, UTC),
+            size_sec=int(end - start),
+            type="sliding",
+        ),
+        entity=Entity(src_ip=src),
+        features={},
+    )
+
+
+def _d6_run(
+    root: Path,
+    run_id: str,
+    variant: str,
+    *,
+    start: float = BASE_TS,
+    duration: float = 10.0,
+    step: float | None = None,
+    attack: bool = True,
+    source: str | None = None,
+) -> tuple[GroundTruthRun, Path]:
+    run_dir = write_run(
+        root,
+        run_id,
+        "D6",
+        kind="attack" if attack else "benign",
+        variant=variant,
+        start=start,
+        duration=duration,
+        attack=attack,
+        source=source,
+        step=step,
+    )
+    run = GroundTruthRun.model_validate_json(
+        (run_dir / "run.json").read_text(encoding="utf-8")
+    )
+    return run, run_dir
+
+
+def _d6_template(run_dir: Path, name: str) -> dict:
+    line = next(
+        line
+        for line in (run_dir / f"{name}.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    )
+    return json.loads(line)
+
+
+def _write_jsonl(path: Path, records: list[dict]) -> None:
+    path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records),
+        encoding="utf-8",
+    )
+
+
+def test_d6_ml_only_label_requires_in_run_correlated_evidence(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "runs"
+    attack, attack_dir = _d6_run(root, "D6-rpc", "psexec")
+    events = load_lateral_events(attack_dir)
+    snapshot = _d6_snapshot(ATTACK_SRC, BASE_TS, BASE_TS + 600)
+
+    # Direct RPC behavior from the same run, source, victim and window.
+    assert _ml_only_row_label(
+        snapshot,
+        [attack],
+        detector="D6",
+        current_run=attack,
+        current_events=events,
+    ) == (1, "psexec")
+
+    # Same-source overlapping benign SMB uploads are not execution evidence.
+    rpc_template = _d6_template(attack_dir, "dce_rpc")
+    mapping = _d6_template(attack_dir, "smb_mapping")
+    file_event = _d6_template(attack_dir, "smb_files")
+    mapping.update(
+        ts=BASE_TS + 1,
+        path="\\\\10.77.0.10\\share",
+        uid="M-upload",
+    )
+    file_event.update(
+        ts=BASE_TS + 2,
+        path="\\\\10.77.0.10\\share",
+        name="upload-deadbeef.txt",
+        action="SMB::FILE_OPEN",
+        size=12,
+        uid="F-upload",
+    )
+    _write_jsonl(attack_dir / "smb_mapping.jsonl", [mapping])
+    _write_jsonl(attack_dir / "smb_files.jsonl", [file_event])
+    _write_jsonl(attack_dir / "dce_rpc.jsonl", [])
+    assert _ml_only_row_label(
+        snapshot,
+        [attack],
+        detector="D6",
+        current_run=attack,
+        current_events=load_lateral_events(attack_dir),
+    ) is None
+
+    # Wrong peer RPC (source or victim) is not corroboration either.
+    for run_id, field, value in (
+        ("D6-wrong-src", "id.orig_h", "10.99.0.9"),
+        ("D6-wrong-dst", "id.resp_h", "10.99.0.9"),
+    ):
+        wrong_run, wrong_dir = _d6_run(
+            root, run_id, "psexec", start=BASE_TS + 20000
+        )
+        rpc = dict(rpc_template)
+        rpc.update(ts=BASE_TS + 20002)
+        rpc[field] = value
+        _write_jsonl(wrong_dir / "dce_rpc.jsonl", [rpc])
+        assert _ml_only_row_label(
+            _d6_snapshot(ATTACK_SRC, BASE_TS + 20000, BASE_TS + 20600),
+            [wrong_run],
+            detector="D6",
+            current_run=wrong_run,
+            current_events=load_lateral_events(wrong_dir),
+        ) is None
+
+    # Unrelated entities and benign administrative operations stay eligible
+    # negatives instead of being excluded or promoted.
+    assert _ml_only_row_label(
+        _d6_snapshot("10.77.0.99", BASE_TS, BASE_TS + 600),
+        [attack],
+        detector="D6",
+        current_run=attack,
+        current_events=load_lateral_events(attack_dir),
+    ) == (0, None)
+    benign, benign_dir = _d6_run(
+        root,
+        "D6-benign",
+        "browsing",
+        start=BASE_TS,
+        attack=False,
+        source=BENIGN_SRC,
+    )
+    assert _ml_only_row_label(
+        _d6_snapshot(BENIGN_SRC, BASE_TS, BASE_TS + 600),
+        [attack, benign],
+        detector="D6",
+        current_run=benign,
+        current_events=load_lateral_events(benign_dir),
+    ) == (0, None)
+
+
+def test_d6_ml_only_label_requires_event_inside_run_and_window(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "runs"
+    # RPC inside the run but before the snapshot window that overlaps the run.
+    attack, attack_dir = _d6_run(
+        root,
+        "D6-late-window",
+        "psexec",
+        start=BASE_TS,
+        duration=1800.0,
+        step=1800.0,
+    )
+    assert _ml_only_row_label(
+        _d6_snapshot(ATTACK_SRC, BASE_TS + 600, BASE_TS + 1200),
+        [attack],
+        detector="D6",
+        current_run=attack,
+        current_events=load_lateral_events(attack_dir),
+    ) is None
+
+    # RPC inside the window but after the run interval.
+    attack2, attack2_dir = _d6_run(
+        root, "D6-late-event", "psexec", start=BASE_TS + 20000
+    )
+    rpc = _d6_template(attack2_dir, "dce_rpc")
+    rpc.update(ts=BASE_TS + 20000 + 20, uid="R-late")
+    _write_jsonl(attack2_dir / "dce_rpc.jsonl", [rpc])
+    assert _ml_only_row_label(
+        _d6_snapshot(ATTACK_SRC, BASE_TS + 20000, BASE_TS + 20600),
+        [attack2],
+        detector="D6",
+        current_run=attack2,
+        current_events=load_lateral_events(attack2_dir),
+    ) is None
+
+
+def test_d6_ml_only_label_respects_current_run_identity(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "runs"
+    run_a, dir_a = _d6_run(
+        root, "D6-a", "psexec", start=BASE_TS, duration=20.0, step=20.0
+    )
+    run_b, dir_b = _d6_run(
+        root,
+        "D6-b",
+        "smbexec",
+        start=BASE_TS + 15.0,
+        duration=20.0,
+        step=20.0,
+    )
+    events_a = load_lateral_events(dir_a)
+    events_b = load_lateral_events(dir_b)
+    overlapping = _d6_snapshot(ATTACK_SRC, BASE_TS, BASE_TS + 600)
+
+    assert _ml_only_row_label(
+        overlapping,
+        [run_a, run_b],
+        detector="D6",
+        current_run=run_a,
+        current_events=events_a,
+    ) == (1, "psexec")
+    assert _ml_only_row_label(
+        overlapping,
+        [run_a, run_b],
+        detector="D6",
+        current_run=run_b,
+        current_events=events_b,
+    ) == (1, "smbexec")
+
+    # A window from run A's folder that overlaps only run B must not inherit
+    # run B's variant, and overlapping unverifiable traffic is not negative.
+    b_only = _d6_snapshot(ATTACK_SRC, BASE_TS + 25.0, BASE_TS + 625.0)
+    assert _ml_only_row_label(
+        b_only,
+        [run_a, run_b],
+        detector="D6",
+        current_run=run_a,
+        current_events=events_a,
+    ) is None
+
+    # A benign-run snapshot overlapping a same-source attack run is likewise
+    # excluded instead of becoming a negative label.
+    benign, benign_dir = _d6_run(
+        root,
+        "D6-benign-overlap",
+        "browsing",
+        start=BASE_TS,
+        duration=20.0,
+        step=20.0,
+        attack=False,
+        source=ATTACK_SRC,
+    )
+    assert _ml_only_row_label(
+        overlapping,
+        [run_a, run_b],
+        detector="D6",
+        current_run=benign,
+        current_events=load_lateral_events(benign_dir),
+    ) is None
+
+
+def test_d6_smb_only_label_requires_matching_share_records(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "runs"
+    attack, attack_dir = _d6_run(
+        root, "D6-smb", "smb_valid_account", duration=20.0
+    )
+    mapping = _d6_template(attack_dir, "smb_mapping")
+    file_event = _d6_template(attack_dir, "smb_files")
+    ipc = dict(
+        mapping,
+        ts=BASE_TS + 1,
+        path="\\\\10.77.0.10\\IPC$",
+        uid="M-ipc",
+    )
+    share = dict(
+        mapping,
+        ts=BASE_TS + 2,
+        path="\\\\10.77.0.10\\share",
+        uid="M-share",
+    )
+    share_file = dict(
+        file_event,
+        ts=BASE_TS + 3,
+        path="\\\\10.77.0.10\\share",
+        name="<share_root>",
+        action="SMB::FILE_OPEN",
+        size=0,
+        uid="F-share",
+    )
+    _write_jsonl(attack_dir / "smb_mapping.jsonl", [ipc, share])
+    _write_jsonl(attack_dir / "smb_files.jsonl", [share_file])
+    _write_jsonl(attack_dir / "dce_rpc.jsonl", [])
+    snapshot = _d6_snapshot(ATTACK_SRC, BASE_TS, BASE_TS + 600)
+    assert _ml_only_row_label(
+        snapshot,
+        [attack],
+        detector="D6",
+        current_run=attack,
+        current_events=load_lateral_events(attack_dir),
+    ) == (1, "smb_valid_account")
+
+    # Only IPC$ pipe mapping is not a relevant share record.
+    _write_jsonl(attack_dir / "smb_mapping.jsonl", [ipc])
+    _write_jsonl(attack_dir / "smb_files.jsonl", [])
+    assert _ml_only_row_label(
+        snapshot,
+        [attack],
+        detector="D6",
+        current_run=attack,
+        current_events=load_lateral_events(attack_dir),
+    ) is None
+
+    # Same share record with the wrong victim peer is not corroboration.
+    wrong = dict(share)
+    wrong["id.resp_h"] = "10.77.0.99"
+    _write_jsonl(attack_dir / "smb_mapping.jsonl", [wrong])
+    assert _ml_only_row_label(
+        snapshot,
+        [attack],
+        detector="D6",
+        current_run=attack,
+        current_events=load_lateral_events(attack_dir),
+    ) is None
+
+
+def test_d6_ml_only_refusal_reports_skipped_without_aborting_batch(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "runs"
+    d2_benign, d2_attacks, d2_calibration = build_training_corpus(
+        root, "D2"
+    )
+    d6_benign, d6_attacks, d6_calibration = build_training_corpus(
+        root, "D6"
+    )
+    for attack in d6_attacks:
+        # Archived train attack folders only contain unrelated share traffic.
+        (attack / "dce_rpc.jsonl").write_text("", encoding="utf-8")
+    d6_split = RunSplit(
+        train=d6_benign + d6_attacks,
+        calibration=d6_calibration,
+        report=[],
+    )
+    with pytest.raises(
+        LabTrainingRefused,
+        match=r"D6: supervised model unavailable.*corroborated positive",
+    ):
+        train_lab_detector(
+            "D6", d6_split, tmp_path / "direct-d6", ml_only=True
+        )
+    assert not (tmp_path / "direct-d6").exists()
+
+    existing = tmp_path / "existing-d6"
+    existing.mkdir()
+    metadata_path = existing / "metadata.json"
+    metadata_path.write_text("existing bundle", encoding="utf-8")
+    with pytest.raises(ValueError, match="D6 model directory must be empty"):
+        train_lab_detector("D6", d6_split, existing, ml_only=True)
+    assert metadata_path.read_text(encoding="utf-8") == "existing bundle"
+
+    explicit_iforest = train_lab_detector(
+        "D6",
+        d6_split,
+        tmp_path / "iforest-d6",
+        fp_budget_per_day=1000.0,
+        ml_only=True,
+        iforest_only=True,
+    )
+    assert explicit_iforest.scorer == IFOREST_SCORER
+    assert explicit_iforest.calibration["m"] == 1
+    assert explicit_iforest.training["iforest_only"] is True
+    assert explicit_iforest.training["supervised_supported"] is False
+    assert not (tmp_path / "iforest-d6" / "supervised.joblib").exists()
+    validate_ml_only(tmp_path / "iforest-d6", explicit_iforest)
+
+    splits = tmp_path / "splits.json"
+    splits.write_text(
+        json.dumps(
+            {
+                "D2": {
+                    "train": [
+                        path.name for path in d2_benign + d2_attacks
+                    ],
+                    "calibration": [path.name for path in d2_calibration],
+                    "report": [],
+                },
+                "D6": {
+                    "train": [
+                        path.name for path in d6_benign + d6_attacks
+                    ],
+                    "calibration": [path.name for path in d6_calibration],
+                    "report": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "models"
+    manifest = train_lab_models(root, splits, out, ml_only=True)
+    lateral = manifest["models"]["lateral"]
+    assert lateral["status"] == "skipped"
+    assert "D6" in lateral["reason"]
+    assert "supervised model unavailable" in lateral["reason"]
+    assert "corroborated positive windows" in lateral["reason"]
+    assert not (out / "lateral").exists()
+    assert manifest["models"]["scan"]["scorer"] == TWO_COMPONENT_SCORER
+    assert (out / "scan" / "metadata.json").is_file()
+    assert (out / "SHA256SUMS").is_file()
 
 
 def test_d1_ml_only_reuses_anomaly_with_contract_marker(tmp_path: Path) -> None:
