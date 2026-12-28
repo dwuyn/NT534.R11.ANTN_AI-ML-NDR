@@ -51,6 +51,9 @@ def _outcome(record: ConnRecord) -> str:
         return "refused"
     if record.resp_bytes > 0:
         return "answered"
+    # A FIN scan opens nothing: Zeek logs a closed port as RSTR, a silent one as SH.
+    if record.proto == "tcp" and record.history and set(record.history) <= {"F", "r"}:
+        return "refused" if "r" in record.history else "no_answer"
     if record.conn_state in {"S0", "RSTOS0"}:
         return "no_answer"
     if record.conn_state in {"SF", "S1", "S2", "S3", "RSTO", "RSTR"}:

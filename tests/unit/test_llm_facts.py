@@ -77,6 +77,24 @@ def test_scan_counts_each_target_once_by_its_best_outcome() -> None:
     assert facts["unanswered_ports_sample"] == [23, 161]
 
 
+def test_fin_scan_of_closed_ports_is_not_reported_as_opened() -> None:
+    facts = scan_facts(
+        SRC,
+        [
+            _conn(0, "10.77.0.10", 23, "RSTR") | {"history": "Fr"},
+            _conn(1, "10.77.0.10", 53, "SH") | {"history": "F"},
+            _conn(2, "10.77.0.10", 80, "RSTR") | {"history": "ShAr"},
+        ],
+    )
+
+    assert (
+        facts["targets_refused"],
+        facts["targets_no_answer"],
+        facts["targets_opened_no_data"],
+    ) == (1, 1, 1)
+    assert facts["unanswered_ports_sample"] == [23, 53]
+
+
 def test_login_success_is_split_around_the_first_failure_on_that_target() -> None:
     facts = auth_facts(
         SRC,
